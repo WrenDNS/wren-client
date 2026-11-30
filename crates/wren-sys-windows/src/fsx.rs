@@ -325,15 +325,17 @@ pub fn delete_on_close(file: &File) -> io::Result<()> {
 /// `SetFileInformationByHandle` refuses a root folder handle (ERROR_INVALID_PARAMETER, found by test), and
 /// the name must be relative to the folder that was checked, not to a path.
 pub fn rename_into(file: &File, folder: &File, name: &str) -> io::Result<()> {
-    let record = rename_record(folder.as_raw_handle() as usize, &wide(name))
+    let bytes = rename_record(folder.as_raw_handle() as usize, &wide(name))
         .ok_or_else(|| io::Error::other("name too long"))?;
-    let Ok(len) = u32::try_from(record.len()) else {
+    // The record holds a handle, so it starts on a boundary the width of a pointer.
+    let record = aligned_words(&bytes);
+    let Ok(len) = u32::try_from(bytes.len()) else {
         return Err(io::Error::other("record too long"));
     };
     // SAFETY: `IO_STATUS_BLOCK` is a plain C struct, and the zero value is valid for it.
     let mut block: IO_STATUS_BLOCK = unsafe { zeroed() };
     // SAFETY: the handle is live for the call, `block` lives for the call and is written by it, and
-    // `record` is valid for `len` bytes for the call. The class is the rename class of the system.
+    // `record` holds at least `len` bytes (`bytes.len()` rounded up to whole words), aligned, for the call. The class is the rename class of the system.
     let status = unsafe {
         NtSetInformationFile(
             file.as_raw_handle(),
@@ -350,6 +352,20 @@ pub fn rename_into(file: &File, folder: &File, name: &str) -> io::Result<()> {
             "the rename failed with status {status:#x}"
         )))
     }
+}
+
+/// The bytes as 64-bit words in memory order, so that the buffer starts on an 8-byte boundary and the
+/// handle inside a record is aligned. The last word is padded with zero bytes. Windows runs on little
+/// endian processors only, so the words hold the bytes in order.
+fn aligned_words(bytes: &[u8]) -> Vec<u64> {
+    bytes
+        .chunks(8)
+        .map(|chunk| {
+            let mut word = [0_u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            u64::from_le_bytes(word)
+        })
+        .collect()
 }
 
 /// The length in bytes of a name of `units` UTF-16 units, as the record's length field holds it. `None`
@@ -504,6 +520,18 @@ mod tests {
             RENAME_NAME_AT, 20,
             "the name starts at byte 20 on a 64-bit system"
         );
+    }
+
+    #[test]
+    fn the_rename_record_is_copied_into_an_aligned_buffer_with_every_byte_in_order() {
+        let record = rename_record(0x1234_5678_9abc, &wide("xdr-presence.json")).expect("fits");
+        let words = aligned_words(&record);
+        assert_eq!(words.as_ptr() as usize % 8, 0, "aligned on 8 bytes");
+        assert_eq!(words.len(), record.len().div_ceil(8));
+        // SAFETY: the words are `words.len() * 8` initialised bytes of one allocation.
+        let seen = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), record.len()) };
+        assert_eq!(seen, &record[..], "the bytes are the record's, in order");
+        assert!(aligned_words(&[]).is_empty());
     }
 
     #[test]

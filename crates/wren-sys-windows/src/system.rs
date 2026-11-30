@@ -120,26 +120,29 @@ impl LocalTime for WindowsLocalTime {
 /// environment variable (design 10.3). `None` when the system does not give an absolute path.
 pub fn known_folder(id: &GUID) -> Option<PathBuf> {
     let mut path = null_mut();
-    // SAFETY: `id` is valid for the call, and `path` is written only on success, with memory the system
-    // allocates. The token argument is null: the current user.
+    // SAFETY: `id` is valid for the call, and `path` is written by it, with memory the system allocates.
+    // The token argument is null: the current user.
     let status = unsafe { SHGetKnownFolderPath(id, 0, null_mut(), &mut path) };
-    if status != 0 || path.is_null() {
+    if path.is_null() {
         return None;
     }
-    // SAFETY: the system returned a NUL-terminated wide string in `path`, which is alive until it is freed
-    // below. The length is found by reading up to the terminator.
+    // The system's own rule: the string is freed with `CoTaskMemFree` whether the call succeeded or not.
+    // SAFETY: `path` came from `SHGetKnownFolderPath`, is read only up to its NUL terminator, and is
+    // freed once, here, after its units are copied.
     let text = unsafe {
-        let mut len = 0_usize;
-        while *path.add(len) != 0 {
-            len += 1;
-        }
-        let units = slice::from_raw_parts(path, len);
-        let text = OsString::from_wide(units);
-        // SAFETY: `path` came from `SHGetKnownFolderPath` and is freed once, here.
+        let text = if status == 0 {
+            let mut len = 0_usize;
+            while *path.add(len) != 0 {
+                len += 1;
+            }
+            Some(OsString::from_wide(slice::from_raw_parts(path, len)))
+        } else {
+            None
+        };
         CoTaskMemFree(path.cast_const().cast());
         text
     };
-    let path = PathBuf::from(text);
+    let path = PathBuf::from(text?);
     path.is_absolute().then_some(path)
 }
 
@@ -195,6 +198,17 @@ mod tests {
     fn a_time_before_the_file_time_epoch_has_no_offset_and_does_not_panic() {
         assert_eq!(WindowsLocalTime.offset_secs(-11_644_473_601), None);
         assert!(WindowsLocalTime.offset_secs(i64::MAX).is_none());
+    }
+
+    #[test]
+    fn a_folder_id_the_system_does_not_know_has_no_path() {
+        let nothing = GUID {
+            data1: 0,
+            data2: 0,
+            data3: 0,
+            data4: [0; 8],
+        };
+        assert_eq!(known_folder(&nothing), None);
     }
 
     #[test]
