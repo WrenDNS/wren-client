@@ -362,3 +362,67 @@ fn posix_access_list_that_gives_a_user_write_on_the_folder_is_untrusted() {
     }
     assert_eq!(outcome(&files), Outcome::Untrusted(Reason::Owner));
 }
+
+#[test]
+fn a_user_who_swaps_the_folder_name_during_reads_never_gets_a_good_read() {
+    root_only!();
+    // The planted case: the status folder's name is in a folder a normal user can write. (On Linux
+    // the real name is in /run, which only root can write.) The user swaps the name between a link
+    // to a good folder that root made, a folder of their own with a good file, and a folder of
+    // their own whose file is a link to root's good file. No read may be a good read: the folder
+    // and the file are checked on their handles, and no link is followed (design 4.1).
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let scratch = Scratch::new("status-race");
+    let good = scratch.join("good");
+    tw::write_status(&good, &good_bytes(), 0o755, 0o644, 0).expect("root's folder");
+    let parent = scratch.join("parent");
+    fs::create_dir(&parent).expect("mkdir");
+    let own = parent.join("own");
+    tw::write_status(&own, &good_bytes(), 0o755, 0o644, USER_UID).expect("the user's folder");
+    let own_with_link = parent.join("own-with-link");
+    fs::create_dir(&own_with_link).expect("mkdir");
+    tw::symlink(
+        &good.join(tw::STATUS_NAME),
+        &own_with_link.join(tw::STATUS_NAME),
+    )
+    .expect("link");
+    tw::chown(&own_with_link, USER_UID).expect("chown");
+    let status = parent.join("status");
+    let files = LinuxNoticeFiles::new(status.clone(), None);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let swapper = {
+        let (stop, parent, good) = (Arc::clone(&stop), parent.clone(), good.clone());
+        std::thread::spawn(move || {
+            let link = parent.join("link");
+            while !stop.load(Ordering::Relaxed) {
+                let _ = fs::remove_file(&link);
+                let _ = tw::symlink(&good, &link);
+                let _ = fs::rename(&link, &status);
+                let _ = fs::remove_file(&status);
+                for folder in [&own, &own_with_link] {
+                    let _ = fs::rename(folder, &status);
+                    std::thread::yield_now();
+                    let _ = fs::rename(&status, folder);
+                }
+            }
+        })
+    };
+    let started = std::time::Instant::now();
+    let (mut reads, mut untrusted) = (0_u32, 0_u32);
+    while started.elapsed() < Duration::from_secs(2) {
+        match outcome(&files) {
+            Outcome::Good(_) => panic!("a good read from a name the user controls"),
+            Outcome::Untrusted(_) => untrusted += 1,
+            Outcome::NotFound | Outcome::ReadError => {}
+        }
+        reads += 1;
+    }
+    stop.store(true, Ordering::Relaxed);
+    swapper.join().expect("the swapper ends");
+    assert!(
+        reads > 0 && untrusted > 0,
+        "the reads met the swapped names"
+    );
+}

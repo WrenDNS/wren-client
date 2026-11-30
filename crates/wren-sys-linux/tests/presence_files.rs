@@ -326,3 +326,69 @@ fn runtime_folder_with_a_set_id_or_sticky_bit_is_not_mode_0700_and_is_refused() 
         assert!(!run.join("wren").exists(), "nothing is made, mode {mode:o}");
     }
 }
+
+#[test]
+fn links_swapped_in_during_writes_never_lead_a_write_outside_the_folder() {
+    user_only!();
+    // Another program of the same user swaps the `wren` folder for a link to a folder elsewhere,
+    // and plants links to a file elsewhere at the presence name and at the temporary name, while
+    // the tray writes, reads and deletes. A write may fail. Nothing may ever be made in the
+    // folder elsewhere, and the file elsewhere may never change (design 4.2: no link is followed).
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let scratch = Scratch::new("write-race");
+    let run = runtime(&scratch);
+    let victim_dir = scratch.join("victim-dir");
+    fs::create_dir(&victim_dir).expect("mkdir");
+    fs::set_permissions(&victim_dir, fs::Permissions::from_mode(0o700)).expect("mode");
+    let victim_file = scratch.join("victim.txt");
+    fs::write(&victim_file, b"keep me").expect("victim file");
+    let parked = scratch.join("parked-wren");
+    let files = files_for(&run);
+    let bytes = presence_bytes(me());
+    files.write_presence(&bytes).expect("first write");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let swapper = {
+        let (stop, run) = (Arc::clone(&stop), run.clone());
+        let (victim_dir, victim_file) = (victim_dir.clone(), victim_file.clone());
+        std::thread::spawn(move || {
+            let wren = run.join("wren");
+            let link = run.join("link");
+            let tmp = format!("xdr-presence.json.{}.tmp", std::process::id());
+            while !stop.load(Ordering::Relaxed) {
+                // The folder's name becomes a link to the folder elsewhere, then the folder again.
+                let _ = fs::remove_file(&link);
+                let _ = tw::symlink(&victim_dir, &link);
+                let _ = fs::rename(&wren, &parked);
+                let _ = fs::rename(&link, &wren);
+                std::thread::yield_now();
+                let _ = fs::remove_file(&wren);
+                let _ = fs::rename(&parked, &wren);
+                // Links to the file elsewhere, at the two names the write uses.
+                let _ = fs::remove_file(wren.join("xdr-presence.json"));
+                let _ = tw::symlink(&victim_file, &wren.join("xdr-presence.json"));
+                let _ = tw::symlink(&victim_file, &wren.join(&tmp));
+            }
+        })
+    };
+    let started = std::time::Instant::now();
+    let mut written = 0_u32;
+    while started.elapsed() < Duration::from_secs(2) {
+        if files.write_presence(&bytes).is_ok() {
+            written += 1;
+        }
+        let _ = files.read_presence();
+        let _ = files.delete_own_presence(me());
+    }
+    stop.store(true, Ordering::Relaxed);
+    swapper.join().expect("the swapper ends");
+
+    assert!(written > 0, "some writes went through between the swaps");
+    assert_eq!(
+        fs::read_dir(&victim_dir).expect("list").count(),
+        0,
+        "nothing was made through the link to the folder elsewhere"
+    );
+    assert_eq!(fs::read(&victim_file).expect("victim file"), b"keep me");
+}
