@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # Wren
 
 Wren is a small desktop program for Windows, macOS and Linux. It lives in the system

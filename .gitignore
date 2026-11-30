@@ -1,5 +1,7 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 target/
 *.log
 .DS_Store
 Thumbs.db
 .superpowers/
+__pycache__/
