@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The few system calls std does not give: opens that follow no link, and names relative to a
 //! folder handle (design section 4.1 step 4 and section 4.2). Each `unsafe` block is one call.
+//!
+//! Every open here has `O_CLOEXEC` and `O_NOCTTY`. A name that the tray opens may be a terminal
+//! device where a file should be, and a process that leads a session and has no terminal would
+//! take that device as its controlling terminal by opening it. `O_NOCTTY` rules that out.
 
 use std::ffi::CString;
 use std::fs::File;
@@ -28,13 +32,14 @@ fn own(fd: libc::c_int) -> io::Result<File> {
 /// `ELOOP`. Earlier components are followed, as the system does for every path.
 pub fn open_dir(path: &Path) -> io::Result<File> {
     let name = cstr(path.as_os_str().as_bytes())?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let flags =
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY;
     // SAFETY: `name` is a NUL-terminated string that lives for the whole call.
     own(unsafe { libc::open(name.as_ptr(), flags) })
 }
 
-/// Opens `name` inside the folder `dir`, with `flags` added to `O_CLOEXEC`. A link as the last
-/// component fails with `ELOOP` when `flags` has `O_NOFOLLOW`.
+/// Opens `name` inside the folder `dir`, with `flags` added to `O_CLOEXEC` and `O_NOCTTY`. A link
+/// as the last component fails with `ELOOP` when `flags` has `O_NOFOLLOW`.
 pub fn open_at(
     dir: &File,
     name: &CString,
@@ -47,7 +52,7 @@ pub fn open_at(
         libc::openat(
             dir.as_raw_fd(),
             name.as_ptr(),
-            flags | libc::O_CLOEXEC,
+            flags | libc::O_CLOEXEC | libc::O_NOCTTY,
             mode,
         )
     })
