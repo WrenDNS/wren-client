@@ -236,16 +236,42 @@ pub fn breaks_the_rule(entry: &Entry, allowed: &[Who]) -> bool {
     }
 }
 
+/// Whether every entry of `list` passes. `resolve` gives the system's identifier of a user, for each
+/// uid of `allowed_uids`. An entry that gives a write right passes only for one of those users.
+///
+/// The identifiers are asked for only when an allow entry gives a write right. A file with no list,
+/// or with entries that give no write right, is judged without asking the system anything, so a
+/// user database that does not answer cannot make such a file untrusted.
+fn list_passes(
+    list: &[Entry],
+    allowed_uids: &[libc::uid_t],
+    resolve: &mut dyn FnMut(libc::uid_t) -> Result<Who, ()>,
+) -> bool {
+    let mut allowed: Option<Vec<Who>> = None;
+    for entry in list {
+        if entry.tag == ACL_EXTENDED_ALLOW && entry.rights & WRITE_CLASS != 0 && allowed.is_none() {
+            let mut names = Vec::new();
+            for uid in allowed_uids {
+                match resolve(*uid) {
+                    Ok(who) => names.push(who),
+                    Err(()) => return false,
+                }
+            }
+            allowed = Some(names);
+        }
+        if breaks_the_rule(entry, allowed.as_deref().unwrap_or(&[])) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether the access list of `file` lets no one but root and `uid` write to it (contract section
 /// 4: "no entry may give such a right to anyone but root"). A list that cannot be read in full is
 /// not let through: the answer is `false`, which the status check reads as untrusted.
 pub fn only_uid_writes(file: &File, uid: libc::uid_t) -> bool {
-    let (Ok(root), Ok(owner)) = (who_of_uid(0), who_of_uid(uid)) else {
-        return false;
-    };
-    let allowed = [root, owner];
     match entries(file) {
-        Ok(list) => !list.iter().any(|entry| breaks_the_rule(entry, &allowed)),
+        Ok(list) => list_passes(&list, &[0, uid], &mut who_of_uid),
         Err(()) => false,
     }
 }
@@ -389,6 +415,108 @@ mod tests {
         let file = TempFile::new("deny");
         chmod_acl(&file.0, "everyone deny write");
         assert!(only_uid_writes(&open(&file.0), 4_242));
+    }
+
+    fn entry(tag: libc::c_int, rights: libc::c_int, who: Option<Who>) -> Entry {
+        Entry { tag, rights, who }
+    }
+
+    #[test]
+    fn the_names_of_users_are_asked_for_only_when_an_entry_gives_a_write_right() {
+        let some = [9_u8; 16];
+        let asked = std::cell::Cell::new(0);
+        let mut resolve = |_: libc::uid_t| {
+            asked.set(asked.get() + 1);
+            Err(())
+        };
+        // No list, and lists with nothing that gives a write right to anyone: no name is needed, so
+        // a system that cannot map a user does not make such a file untrusted.
+        assert!(list_passes(&[], &[0, 501], &mut resolve));
+        let harmless = [
+            entry(ACL_EXTENDED_ALLOW, READ_DATA | EXECUTE, None),
+            entry(ACL_EXTENDED_DENY, WRITE_CLASS, None),
+        ];
+        assert!(list_passes(&harmless, &[0, 501], &mut resolve));
+        assert_eq!(asked.get(), 0);
+        // An entry that gives a write right needs the names, and a name that cannot be mapped fails.
+        let writes = [entry(ACL_EXTENDED_ALLOW, WRITE_DATA, Some(some))];
+        assert!(!list_passes(&writes, &[0, 501], &mut resolve));
+        assert!(asked.get() > 0);
+        // An unknown kind of entry fails without a name.
+        let asked_again = std::cell::Cell::new(0);
+        let mut counting = |_: libc::uid_t| {
+            asked_again.set(asked_again.get() + 1);
+            Ok(some)
+        };
+        assert!(!list_passes(&[entry(7, 0, None)], &[0], &mut counting));
+        assert_eq!(asked_again.get(), 0);
+        // And with the names mapped, the entry of an allowed user passes.
+        let mut mapped = |_: libc::uid_t| Ok(some);
+        assert!(list_passes(&writes, &[0, 501], &mut mapped));
+    }
+
+    #[test]
+    fn an_entry_of_a_kind_the_reader_does_not_know_breaks_the_rule_whatever_its_rights() {
+        let root = [1_u8; 16];
+        for tag in [0, 3, 4, -1, libc::c_int::MAX] {
+            for rights in [0, READ_DATA, WRITE_DATA] {
+                let entry = Entry {
+                    tag,
+                    rights,
+                    who: Some(root),
+                };
+                assert!(
+                    breaks_the_rule(&entry, &[root]),
+                    "tag {tag}, rights {rights}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_allow_entry_with_a_write_right_passes_only_for_a_name_that_is_allowed() {
+        let root = [1_u8; 16];
+        let other = [2_u8; 16];
+        let allow = |rights, who| Entry {
+            tag: ACL_EXTENDED_ALLOW,
+            rights,
+            who,
+        };
+        assert!(!breaks_the_rule(&allow(WRITE_DATA, Some(root)), &[root]));
+        assert!(breaks_the_rule(&allow(WRITE_DATA, Some(other)), &[root]));
+        // A write right whose name was not read does not pass.
+        assert!(breaks_the_rule(&allow(WRITE_DATA, None), &[root]));
+        for right in [
+            WRITE_DATA,
+            APPEND_DATA,
+            DELETE,
+            DELETE_CHILD,
+            WRITE_ATTRIBUTES,
+            WRITE_EXTATTRIBUTES,
+            WRITE_SECURITY,
+            CHANGE_OWNER,
+        ] {
+            assert!(
+                breaks_the_rule(&allow(right, Some(other)), &[root]),
+                "{right}"
+            );
+        }
+        for right in [
+            READ_DATA,
+            EXECUTE,
+            READ_ATTRIBUTES,
+            READ_EXTATTRIBUTES,
+            READ_SECURITY,
+            SYNCHRONIZE,
+        ] {
+            assert!(!breaks_the_rule(&allow(right, None), &[root]), "{right}");
+        }
+        let deny = Entry {
+            tag: ACL_EXTENDED_DENY,
+            rights: WRITE_CLASS,
+            who: None,
+        };
+        assert!(!breaks_the_rule(&deny, &[root]));
     }
 
     #[test]
