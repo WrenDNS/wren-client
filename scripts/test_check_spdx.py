@@ -90,6 +90,14 @@ class Repo(unittest.TestCase):
         self.assertIn("old.rs", res.stdout)
         self.assertNotIn("ok.rs", res.stdout)
 
+    def test_licence_file_name_outside_ascii_is_still_checked(self):
+        self.write("naïve.rs", "fn plain() {}\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        res = self.run_check()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("1 file(s) lack", res.stdout)
+
     def test_licence_untracked_file_without_header_fails(self):
         self.write("ok.rs", HDR_RS + "fn ok() {}\n")
         self.git("add", ".")

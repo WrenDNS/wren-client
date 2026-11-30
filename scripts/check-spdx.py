@@ -68,9 +68,13 @@ def has_header(text: str) -> bool:
 
 
 def git(*args: str) -> list[str]:
-    """Output lines of a git command, read with NUL separators so odd file names survive."""
-    out = subprocess.run(["git", *args, "-z"], check=True, capture_output=True, text=True).stdout
-    return [line for line in out.split("\0") if line]
+    """Output lines of a git command, read with NUL separators so odd file names survive.
+    Git writes a path as bytes. On Windows those bytes are UTF-8, not the console's encoding.
+    A name that is decoded wrongly names no file, and that file would be skipped."""
+    out = subprocess.run(["git", *args, "-z"], check=True, capture_output=True).stdout
+    if os.name == "nt":
+        return [line.decode("utf-8", errors="replace") for line in out.split(b"\0") if line]
+    return [os.fsdecode(line) for line in out.split(b"\0") if line]
 
 
 def listed_files() -> list[str]:
@@ -97,6 +101,10 @@ def missing(paths: list[str], root: Path) -> list[str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.parse_args()
+    # A file name that the console cannot encode is printed with escapes instead of raising.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     try:
         root = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], check=True,
                                    capture_output=True, text=True).stdout.strip())
