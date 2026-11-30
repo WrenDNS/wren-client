@@ -9,8 +9,8 @@ use std::time::Duration;
 use common::{at, now_plus};
 use wren_core::ifaces::IconState;
 use wren_core::parts::notice::notify::{
-    Answer, BALLOON_WAIT, OfferFacts, RETRY_EVERY, SIGN_IN_DELAY, SignIn, offer_allowed,
-    second_instance_offer,
+    Answer, BALLOON_WAIT, MacAuthorization, OfferFacts, RETRY_EVERY, SIGN_IN_DELAY, SignIn,
+    answer_linux, answer_macos, answer_windows, offer_allowed, second_instance_offer,
 };
 use wren_core::parts::notice::quit::{LinkFacts, Stops, stops};
 use wren_core::status::{Outcome, WhenHidden, check};
@@ -300,4 +300,55 @@ fn an_icon_only_setting_never_notifies() {
     };
     assert!(!sign_in.tick(SIGN_IN_DELAY, &icon_only));
     assert_eq!(sign_in.notified_at(), None);
+}
+
+#[test]
+fn windows_counts_a_notification_as_shown_only_on_the_balloon_shown_message() {
+    assert_eq!(answer_windows(true), Some(Answer::Shown));
+    assert_eq!(answer_windows(false), None);
+}
+
+#[test]
+fn macos_counts_a_notification_as_shown_only_for_an_added_request_and_authorized_settings() {
+    assert_eq!(
+        answer_macos(true, MacAuthorization::Authorized),
+        Answer::Shown
+    );
+    for settings in [
+        MacAuthorization::Denied,
+        MacAuthorization::NotDetermined,
+        MacAuthorization::Provisional,
+        MacAuthorization::Other,
+    ] {
+        assert_eq!(
+            answer_macos(true, settings),
+            Answer::Refused,
+            "{settings:?}"
+        );
+    }
+    assert_eq!(
+        answer_macos(false, MacAuthorization::Authorized),
+        Answer::Refused
+    );
+}
+
+#[test]
+fn linux_counts_a_notification_as_shown_when_notify_returned_an_id() {
+    assert_eq!(answer_linux(Some(7)), Answer::Shown);
+    assert_eq!(answer_linux(Some(0)), Answer::Shown);
+    assert_eq!(answer_linux(None), Answer::Refused);
+}
+
+#[test]
+fn a_refused_answer_from_the_system_ends_the_run_with_no_time_and_a_shown_one_writes_it() {
+    let mut refused = SignIn::Idle;
+    refused.icon_added(Duration::ZERO);
+    assert!(refused.tick(SIGN_IN_DELAY, &facts(IconState::Hidden)));
+    refused.answer(answer_macos(true, MacAuthorization::Denied), now_plus(5));
+    assert_eq!(refused.notified_at(), None);
+    let mut shown = SignIn::Idle;
+    shown.icon_added(Duration::ZERO);
+    assert!(shown.tick(SIGN_IN_DELAY, &facts(IconState::Hidden)));
+    shown.answer(answer_linux(Some(3)), now_plus(5));
+    assert_eq!(shown.notified_at(), Some(now_plus(5)));
 }

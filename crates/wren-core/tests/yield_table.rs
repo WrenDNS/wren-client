@@ -294,3 +294,79 @@ fn a_file_naming_our_own_pid_never_makes_the_tray_yield_to_itself() {
     let read = bytes(other_presence(same_pid_earlier_start));
     assert_eq!(role(&read, &procs), Role::Writer);
 }
+
+#[test]
+fn a_reused_pid_whose_live_process_has_another_start_shows_and_writes() {
+    // The file names pid 100 with the earlier start; pid 100 is live now, but it started later
+    // (the pid was reused). The file does not name a live process.
+    let reused_now = ProcessId {
+        pid: 100,
+        start: me().start + 5,
+    };
+    let procs = Procs {
+        live: vec![reused_now],
+        sessions: vec![(100, Some(true))],
+    };
+    assert_eq!(
+        role(&bytes(other_presence(earlier())), &procs),
+        Role::Writer
+    );
+}
+
+#[test]
+fn a_stale_file_decides_nothing_whatever_the_session() {
+    for same in [Some(true), Some(false), None] {
+        let procs = procs_with(same);
+        let stale = presence_bytes(
+            &common::utc(at(common::NOW_SECS - 181)),
+            "100",
+            &earlier().start.to_string(),
+        );
+        assert_eq!(role(&bytes(stale), &procs), Role::Writer, "{same:?}");
+    }
+}
+
+#[test]
+fn a_start_of_zero_is_earlier_than_any_other_start_and_ties_by_pid() {
+    let zero = ProcessId { pid: 100, start: 0 };
+    let procs = Procs {
+        live: vec![zero],
+        sessions: vec![(100, Some(true))],
+    };
+    assert_eq!(role(&bytes(other_presence(zero)), &procs), Role::Yield);
+    let tie_mine = ProcessId { pid: 200, start: 0 };
+    assert_eq!(
+        decide(&bytes(other_presence(zero)), tie_mine, now_plus(0), &procs),
+        Role::Yield
+    );
+    let tie_lower = ProcessId { pid: 50, start: 0 };
+    assert_eq!(
+        decide(&bytes(other_presence(zero)), tie_lower, now_plus(0), &procs),
+        Role::Writer
+    );
+}
+
+#[test]
+fn members_the_reader_does_not_know_are_ignored_and_a_leading_zero_start_is_not_fresh() {
+    let procs = procs_with(Some(true));
+    let with_extra = String::from_utf8(other_presence(earlier()))
+        .expect("utf-8")
+        .replace(
+            '}',
+            ",\"notified_at\":\"2026-11-30T08:00:00Z\",\"extra\":{\"a\":[1]}}",
+        );
+    assert_eq!(role(&bytes(with_extra.into_bytes()), &procs), Role::Yield);
+    let padded = presence_bytes(
+        "2026-11-30T09:00:00Z",
+        "100",
+        &format!("0{}", earlier().start),
+    );
+    assert_eq!(role(&bytes(padded), &procs), Role::Writer);
+}
+
+#[test]
+fn the_roles_show_and_write_as_the_table_says() {
+    assert!(Role::Writer.shows() && Role::Writer.writes());
+    assert!(Role::ShowOnly.shows() && !Role::ShowOnly.writes());
+    assert!(!Role::Yield.shows() && !Role::Yield.writes());
+}

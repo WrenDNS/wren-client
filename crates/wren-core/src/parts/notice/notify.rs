@@ -33,6 +33,48 @@ pub enum Answer {
     Refused,
 }
 
+/// The notification settings macOS reports for the app (design 2.4, V5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacAuthorization {
+    /// The person allowed notifications.
+    Authorized,
+    /// The person refused them.
+    Denied,
+    /// The person has not been asked yet.
+    NotDetermined,
+    /// Delivered quietly, without the person's choice.
+    Provisional,
+    /// Any other value the system reports, now or later.
+    Other,
+}
+
+/// What counts as shown on macOS (design 2.4): the request was added with no error and the
+/// settings say `Authorized`. Denied, not determined, provisional and any other value do not
+/// count, and nothing is retried.
+pub fn answer_macos(request_added: bool, settings: MacAuthorization) -> Answer {
+    if request_added && settings == MacAuthorization::Authorized {
+        Answer::Shown
+    } else {
+        Answer::Refused
+    }
+}
+
+/// What counts as shown on Linux (design 2.4): `Notify` returned an id. With no service on the
+/// bus there is no id, and nothing is shown.
+pub fn answer_linux(notify_id: Option<u32>) -> Answer {
+    if notify_id.is_some() {
+        Answer::Shown
+    } else {
+        Answer::Refused
+    }
+}
+
+/// What counts as shown on Windows (design 2.4): only the balloon's shown message
+/// (`NIN_BALLOONSHOW`). Without it there is no answer yet, and the wait and the retry run.
+pub fn answer_windows(balloon_show_message_seen: bool) -> Option<Answer> {
+    balloon_show_message_seen.then_some(Answer::Shown)
+}
+
 /// The facts of the sign-in decision, at the moment it is taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OfferFacts {

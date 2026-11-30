@@ -84,7 +84,9 @@ pub enum PresenceStep {
     Written,
     /// The write failed, or its content could not be made. The notice stays; the next poll tries again.
     WriteFailed,
-    /// This tray does not write: another session's app holds the file, or the tray may not write.
+    /// The tray may not write (`can_write_presence` said no) and shows the notice only. When another
+    /// app's file holds the role instead (show only, or yielded), the step reports `Idle`: read the
+    /// role from `NoticePart::role`.
     NotWriter,
     /// The tray's own presence file was deleted.
     Deleted,

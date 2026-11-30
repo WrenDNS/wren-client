@@ -804,3 +804,160 @@ fn a_write_for_a_changed_icon_checks_the_yield_rule_again() {
     assert_eq!(changed.panel, None);
     assert!(changed.notice_on);
 }
+
+#[test]
+fn a_presence_file_that_cannot_be_used_still_shows_and_writes() {
+    for read in [
+        PresenceRead::Unusable("not owned by the user"),
+        PresenceRead::Bytes(b"{".to_vec()),
+        PresenceRead::Bytes(Vec::new()),
+        PresenceRead::Bytes(vec![0xff, 0xfe]),
+    ] {
+        let mut rig = Rig::new();
+        rig.set_status(good());
+        rig.procs = Procs {
+            live: vec![earlier()],
+            sessions: vec![(earlier().pid, Some(true))],
+        };
+        *rig.files.presence.borrow_mut() = read.clone();
+        let mut part = new_part();
+        let report = poll(&mut part, &rig, IconState::Shown);
+        assert!(report.icon, "{read:?}");
+        assert_eq!(report.presence, PresenceStep::Written, "{read:?}");
+        assert_eq!(part.role(), Some(Role::Writer), "{read:?}");
+    }
+}
+
+#[test]
+fn a_yielded_tray_that_sees_the_notice_end_turns_off_deletes_its_own_file_and_never_writes() {
+    let mut rig = Rig::new();
+    rig.set_status(good());
+    rig.procs = Procs {
+        live: vec![earlier()],
+        sessions: vec![(earlier().pid, Some(true))],
+    };
+    *rig.files.presence.borrow_mut() = PresenceRead::Bytes(other_presence(earlier()));
+    let mut part = new_part();
+    poll(&mut part, &rig, IconState::Shown);
+    assert!(part.yielded());
+    rig.set_status(not_found());
+    rig.later(30);
+    let kept = poll(&mut part, &rig, IconState::Shown);
+    assert!(kept.notice_on, "one not-found answer keeps the notice");
+    assert!(part.yielded());
+    rig.later(30);
+    let off = poll(&mut part, &rig, IconState::Shown);
+    assert!(!off.notice_on);
+    assert!(!part.blocks_quit());
+    assert_eq!(part.role(), None);
+    assert!(
+        rig.files.writes.borrow().is_empty(),
+        "a yielded tray never wrote"
+    );
+}
+
+#[test]
+fn a_tray_that_takes_over_from_a_yield_notifies_five_seconds_after_its_icon_appears() {
+    let mut rig = Rig::new();
+    rig.set_status(good());
+    rig.procs = Procs {
+        live: vec![earlier()],
+        sessions: vec![(earlier().pid, Some(true))],
+    };
+    *rig.files.presence.borrow_mut() = PresenceRead::Bytes(other_presence(earlier()));
+    let mut part = new_part();
+    poll(&mut part, &rig, IconState::Hidden);
+    rig.later(5);
+    assert!(
+        !poll(&mut part, &rig, IconState::Hidden).show_notification,
+        "a yielded tray shows nothing"
+    );
+    *rig.files.presence.borrow_mut() = PresenceRead::NoFile;
+    rig.later(25);
+    let took_over = poll(&mut part, &rig, IconState::Hidden);
+    assert!(took_over.icon);
+    assert!(!took_over.show_notification);
+    rig.later(4);
+    assert!(
+        !part
+            .step(&rig.env(), Input::idle(IconState::Hidden))
+            .show_notification
+    );
+    rig.later(1);
+    assert!(
+        part.step(&rig.env(), Input::idle(IconState::Hidden))
+            .show_notification
+    );
+}
+
+#[test]
+fn a_wall_clock_jump_does_not_move_the_notification_timers() {
+    let rig = Rig::new();
+    rig.set_status(good());
+    let mut part = new_part();
+    poll(&mut part, &rig, IconState::Hidden);
+    // A jump back a day, then forward a year: the five-second delay is on the steady clock.
+    rig.clock.set_wall(common::at(common::NOW_SECS - 86_400));
+    rig.later(4);
+    rig.clock
+        .set_wall(common::at(common::NOW_SECS + 31_536_000));
+    assert!(
+        !part
+            .step(&rig.env(), Input::idle(IconState::Hidden))
+            .show_notification
+    );
+    rig.later(1);
+    assert!(
+        part.step(&rig.env(), Input::idle(IconState::Hidden))
+            .show_notification
+    );
+    // The balloon wait (10 s) and the retry (5 min) are steady too.
+    rig.clock.set_wall(common::at(common::NOW_SECS - 5));
+    rig.later(10);
+    assert!(
+        !part
+            .step(&rig.env(), Input::idle(IconState::Hidden))
+            .show_notification
+    );
+    rig.clock.set_wall(common::at(common::NOW_SECS + 99_999));
+    rig.later(299);
+    assert!(
+        !part
+            .step(&rig.env(), Input::idle(IconState::Hidden))
+            .show_notification
+    );
+    rig.later(1);
+    assert!(
+        part.step(&rig.env(), Input::idle(IconState::Hidden))
+            .show_notification
+    );
+}
+
+#[test]
+fn notified_at_is_in_no_write_before_a_confirmation_and_in_no_write_after_a_refusal() {
+    let rig = Rig::new();
+    rig.set_status(good());
+    let mut part = new_part();
+    poll(&mut part, &rig, IconState::Hidden);
+    rig.later(5);
+    assert!(poll(&mut part, &rig, IconState::Hidden).show_notification);
+    rig.later(10);
+    poll(&mut part, &rig, IconState::Hidden);
+    rig.later(1);
+    part.step(
+        &rig.env(),
+        Input {
+            read: ReadFeed::Nothing,
+            icon: IconState::Hidden,
+            notify: Some(Answer::Refused),
+        },
+    );
+    rig.later(30);
+    poll(&mut part, &rig, IconState::Hidden);
+    let writes = rig.files.writes.borrow();
+    assert!(!writes.is_empty());
+    for write in writes.iter() {
+        let text = String::from_utf8(write.clone()).expect("utf-8");
+        assert!(!text.contains("notified_at"), "{text}");
+    }
+}
