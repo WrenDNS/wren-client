@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The notice files on Windows (design sections 4.1, 4.2 and 4.3; contract sections 4 and 5).
+//!
+//! The status file is read through its folder's handle, as on the other systems: the folder is opened
+//! without following a link and checked on the handle, and the file is opened relative to it, also
+//! without following a link, and checked on its own handle. The owner and the access list of each are
+//! read from the handle (design 4.1, steps 3 and 6), never by name.
+//!
+//! The presence file is written as a temporary file in the user's own `Wren` folder and renamed over
+//! the old one (design 4.2). The folders are the known folders of the system, not environment variables.
+//!
+//! The link count of the status file is not checked (owner decision of 2026-11-30, design 4.1 step 5).
+//! The one-link rule stays for the presence file (contract section 5).
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+use windows_sys::Win32::Foundation::NTSTATUS;
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_WRITE, SYNCHRONIZE, WRITE_OWNER,
+};
+use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_ProgramData};
+use wren_core::ifaces::{NoticeFiles, PresenceRead, ProcessId};
+use wren_core::parts::notice::presence::{MAX_BYTES as PRESENCE_MAX, read_other};
+use wren_core::status::{FileFacts, FolderFacts, Handed, Open, Read as StatusRead};
+
+use crate::acl::holder_passes;
+use crate::fsx::{
+    Answer, FILE_ACCESS, FOLDER_ACCESS, answer_of, create_file_in, create_folder_in, delete_in,
+    delete_on_close, info_of, is_plain_dir, is_plain_file, open_file_in, open_folder_in,
+    open_folder_path, read_bounded, rename_into, write_all,
+};
+use crate::paths::{
+    PRESENCE_FOLDER, PRESENCE_NAME, STATUS_NAME, presence_temp_name, status_folder,
+};
+use crate::security::{current_user_sid, is_elevated, owner_of, security_of, set_owner};
+use crate::system::known_folder;
+
+/// The most bytes the status read takes: one more than the cap, so the check can see an oversize file.
+const STATUS_READ_MAX: u64 = wren_core::status::MAX_BYTES as u64 + 1;
+/// The most bytes the presence read takes: one more than the cap, as for the status file.
+const PRESENCE_READ_MAX: u64 = PRESENCE_MAX as u64 + 1;
+/// The wait before the one retry of a sharing violation (design 4.1 step 4), inside the 5-second deadline.
+const SHARING_RETRY_WAIT: Duration = Duration::from_secs(1);
+
+/// The notice files of this user on this computer. `status_dir` is the status folder (`HomeXDR\public`)
+/// in production, and `local_app_data` is the known local application data folder. A test points both at
+/// folders of its own. Either is `None` when the system does not give its path, and then the part that
+/// needs it does nothing (the status read is a read error; nothing is written).
+#[derive(Debug, Clone)]
+pub struct WindowsNoticeFiles {
+    status_dir: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+}
+
+impl WindowsNoticeFiles {
+    /// The files at the system's folders: the status folder under the program data folder, and the
+    /// presence folder under the local application data folder (design 4.1 and 4.2).
+    pub fn system() -> Self {
+        Self::new(
+            known_folder(&FOLDERID_ProgramData).map(|data| status_folder(&data)),
+            known_folder(&FOLDERID_LocalAppData),
+        )
+    }
+
+    /// The files with the given folders. Used by the system and by the tests.
+    pub fn new(status_dir: Option<PathBuf>, local_app_data: Option<PathBuf>) -> Self {
+        Self {
+            status_dir,
+            local_app_data,
+        }
+    }
+
+    /// The status folder this value reads, when the system gave one. Printed by the terminal commands.
+    pub fn folder_path(&self) -> Option<&Path> {
+        self.status_dir.as_deref()
+    }
+
+    /// The status read as [`NoticeFiles::read_status`], but the caller waits at most `deadline`
+    /// (design section 4.4, 5 seconds). A read that misses it reports a read error on the file. The
+    /// read goes on in its thread until it returns, and nothing else waits for it.
+    pub fn read_status_within(&self, deadline: Duration) -> Handed {
+        let files = self.clone();
+        within(deadline, move || files.read_status())
+    }
+
+    /// Whether the `HomeXDR` folder above the status folder is a link, junction or other reparse point
+    /// (design section 5.5, for the administrator). It is opened without following a link, and checked on
+    /// the handle. `false` when it cannot be checked.
+    pub fn parent_is_link(&self) -> bool {
+        let Some(parent) = self.status_dir.as_deref().and_then(Path::parent) else {
+            return false;
+        };
+        open_folder_path(parent)
+            .ok()
+            .and_then(|folder| info_of(&folder))
+            .is_some_and(|info| info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+}
+
+/// Runs `job` on a thread and waits at most `deadline` for its answer. A job that misses the deadline,
+/// or a thread that cannot be made, gives a read error. The job goes on in its thread until it returns,
+/// and nothing waits for it.
+fn within(deadline: Duration, job: impl FnOnce() -> Handed + Send + 'static) -> Handed {
+    let (tx, rx) = mpsc::channel();
+    let spawned = thread::Builder::new().spawn(move || {
+        // The receiver may have gone after a timeout. Then nobody wants the result.
+        let _ = tx.send(job());
+    });
+    if spawned.is_err() {
+        return read_error();
+    }
+    rx.recv_timeout(deadline).unwrap_or_else(|_| read_error())
+}
+
+/// A read error on the file, with the folder passing its checks. The status check gives a read error for
+/// it, whatever the folder's facts are.
+fn read_error() -> Handed {
+    Handed {
+        folder: Open::Found(FolderFacts {
+            plain_dir: true,
+            owner_ok: true,
+        }),
+        file: Open::Error,
+    }
+}
+
+/// The result of the folder open at step 1. A link or a file where the folder should be fails step 2:
+/// the link is untrusted, not a read error. A not-found answer is a not-found answer.
+fn folder_open_failed(status: NTSTATUS) -> Handed {
+    match answer_of(status) {
+        Answer::NotFound => Handed {
+            folder: Open::NotFound,
+            file: Open::NotFound,
+        },
+        Answer::NotDirectory | Answer::Link => Handed {
+            folder: Open::Found(FolderFacts {
+                plain_dir: false,
+                owner_ok: false,
+            }),
+            file: Open::Error,
+        },
+        _ => read_error(),
+    }
+}
+
+/// The ownership test of design section 4.1 (steps 3 and 6) on an open handle.
+fn holder_ok(file: &std::fs::File) -> bool {
+    security_of(file)
+        .is_some_and(|security| holder_passes(&security.owner, security.dacl.as_deref()))
+}
+
+/// Whether the owner of an open handle is `sid`.
+fn owner_is(file: &std::fs::File, sid: &[u8]) -> bool {
+    owner_of(file).is_some_and(|owner| owner == sid)
+}
+
+/// Opens `notice.json` inside the folder, with one retry after a sharing violation (design 4.1 step 4).
+fn open_status_file(folder: &std::fs::File) -> Result<std::fs::File, NTSTATUS> {
+    let open = || open_file_in(folder, STATUS_NAME, FILE_ACCESS, FILE_OPEN);
+    match open() {
+        Err(status) if answer_of(status) == Answer::Sharing => {
+            thread::sleep(SHARING_RETRY_WAIT);
+            open()
+        }
+        other => other,
+    }
+}
+
+/// The `Wren` folder for reading: `None` when it does not exist. A folder that is a link, or not the
+/// user's own, is refused (design 4.2, 4.3).
+fn open_presence_folder(
+    local: &std::fs::File,
+    me: &[u8],
+) -> Result<Option<std::fs::File>, &'static str> {
+    match open_folder_in(local, PRESENCE_FOLDER, FOLDER_ACCESS) {
+        Ok(folder) => {
+            let info = info_of(&folder).ok_or("presence-folder-owner")?;
+            if is_plain_dir(&info) && owner_is(&folder, me) {
+                Ok(Some(folder))
+            } else {
+                Err("presence-folder-owner")
+            }
+        }
+        Err(status) if answer_of(status) == Answer::NotFound => Ok(None),
+        Err(_) => Err("presence-folder"),
+    }
+}
+
+/// The `Wren` folder for a write: opened when it exists, or made when it does not (design 4.2). An
+/// elevated process makes it, and its file, with the user as owner (the lead's choice; design 4.2).
+fn presence_folder_for_write(
+    local: &std::fs::File,
+    me: &[u8],
+    elevated: bool,
+) -> Result<std::fs::File, &'static str> {
+    if let Some(folder) = open_presence_folder(local, me)? {
+        return Ok(folder);
+    }
+    let access = FOLDER_ACCESS | if elevated { WRITE_OWNER } else { 0 };
+    match create_folder_in(local, PRESENCE_FOLDER, access) {
+        Ok(folder) => {
+            if elevated && !set_owner(&folder, me) {
+                return Err("presence-owner");
+            }
+            Ok(folder)
+        }
+        // Another process made it first: the open finds it, and it is checked as any other.
+        Err(status) if answer_of(status) == Answer::Exists => {
+            open_presence_folder(local, me)?.ok_or("presence-folder")
+        }
+        Err(_) => Err("presence-folder"),
+    }
+}
+
+/// Makes the temporary file of a presence write (design 4.2, step 2). A temporary file of an earlier
+/// run with this process id is deleted, by its own name and never its target, and made again once.
+fn create_temp(
+    folder: &std::fs::File,
+    name: &str,
+    elevated: bool,
+) -> Result<std::fs::File, &'static str> {
+    let access = FILE_GENERIC_WRITE | DELETE | SYNCHRONIZE | if elevated { WRITE_OWNER } else { 0 };
+    match create_file_in(folder, name, access) {
+        Ok(file) => Ok(file),
+        Err(status) if answer_of(status) == Answer::Exists => {
+            delete_in(folder, name).map_err(|_| "presence-create")?;
+            create_file_in(folder, name, access).map_err(|_| "presence-create")
+        }
+        Err(_) => Err("presence-create"),
+    }
+}
+
+/// Removes a file that was made for a write that failed: marked for deletion when its last handle
+/// closes, which is when it is dropped here.
+fn discard(file: std::fs::File) {
+    let _ = delete_on_close(&file);
+}
+
+impl WindowsNoticeFiles {
+    /// Steps 1 to 7 of design section 4.1 on the handles.
+    fn read_status_once(&self) -> Handed {
+        let Some(dir) = self.status_dir.as_deref() else {
+            return read_error();
+        };
+        let folder = match open_folder_path(dir) {
+            Ok(folder) => folder,
+            Err(status) => return folder_open_failed(status),
+        };
+        let Some(folder_info) = info_of(&folder) else {
+            return read_error();
+        };
+        // Steps 2 and 3, on the handle. A failure stops the steps: the file of a folder that failed its
+        // checks is neither opened nor read.
+        let folder_facts = FolderFacts {
+            plain_dir: is_plain_dir(&folder_info),
+            owner_ok: is_plain_dir(&folder_info) && holder_ok(&folder),
+        };
+        if !(folder_facts.plain_dir && folder_facts.owner_ok) {
+            return Handed {
+                folder: Open::Found(folder_facts),
+                file: Open::Error,
+            };
+        }
+        // Step 4: the file, relative to the folder handle, with no wait on an oplock.
+        let mut file = match open_status_file(&folder) {
+            Ok(file) => file,
+            Err(status) => {
+                let file = match answer_of(status) {
+                    Answer::NotFound => Open::NotFound,
+                    // A link or a folder as the file's name: not a plain file (step 5).
+                    Answer::Link | Answer::IsDirectory => Open::Found(FileFacts {
+                        plain_file_one_link: false,
+                        owner_ok: false,
+                        read: StatusRead::Failed,
+                    }),
+                    _ => Open::Error,
+                };
+                return Handed {
+                    folder: Open::Found(folder_facts),
+                    file,
+                };
+            }
+        };
+        // Steps 5 and 6 on the handle. The link count is not checked (owner decision of 2026-11-30).
+        let Some(file_info) = info_of(&file) else {
+            return Handed {
+                folder: Open::Found(folder_facts),
+                file: Open::Error,
+            };
+        };
+        let plain_file = is_plain_file(&file_info);
+        let owner_ok = holder_ok(&file);
+        // Step 7 reads only when both checks pass, so nothing else is read.
+        let read = if plain_file && owner_ok {
+            match read_bounded(&mut file, STATUS_READ_MAX) {
+                Some(bytes) => StatusRead::Bytes(bytes),
+                None => StatusRead::Failed,
+            }
+        } else {
+            StatusRead::Failed
+        };
+        Handed {
+            folder: Open::Found(folder_facts),
+            file: Open::Found(FileFacts {
+                plain_file_one_link: plain_file,
+                owner_ok,
+                read,
+            }),
+        }
+    }
+}
+
+impl NoticeFiles for WindowsNoticeFiles {
+    /// Steps 1 to 7 of design section 4.1 on the handles.
+    fn read_status(&self) -> Handed {
+        self.read_status_once()
+    }
+
+    /// The presence file at the tray's own path, with the handle checks of design section 4.3.
+    fn read_presence(&self) -> PresenceRead {
+        let Some(local) = self.local_app_data.as_deref() else {
+            return PresenceRead::Unusable("local-folder");
+        };
+        let Some(me) = current_user_sid() else {
+            return PresenceRead::Unusable("presence-owner");
+        };
+        let local_dir = match open_folder_path(local) {
+            Ok(dir) => dir,
+            Err(status) if answer_of(status) == Answer::NotFound => return PresenceRead::NoFile,
+            Err(_) => return PresenceRead::Unusable("local-folder"),
+        };
+        let folder = match open_presence_folder(&local_dir, &me) {
+            Ok(Some(folder)) => folder,
+            Ok(None) => return PresenceRead::NoFile,
+            Err(why) => return PresenceRead::Unusable(why),
+        };
+        let mut file = match open_file_in(&folder, PRESENCE_NAME, FILE_ACCESS, FILE_OPEN) {
+            Ok(file) => file,
+            Err(status) if answer_of(status) == Answer::NotFound => return PresenceRead::NoFile,
+            Err(_) => return PresenceRead::Unusable("presence-open"),
+        };
+        // A regular file of the user's own, with one link (contract section 5).
+        let usable = info_of(&file).is_some_and(|info| is_plain_file(&info) && info.links == 1)
+            && owner_is(&file, &me);
+        if !usable {
+            return PresenceRead::Unusable("presence-file");
+        }
+        match read_bounded(&mut file, PRESENCE_READ_MAX) {
+            Some(bytes) => PresenceRead::Bytes(bytes),
+            None => PresenceRead::Unusable("presence-read"),
+        }
+    }
+
+    /// Writes the presence file: a temporary file made with no link followed, then a rename over the file
+    /// (design section 4.2 steps 2 and 3). A failure removes the temporary file and keeps the old one.
+    fn write_presence(&self, bytes: &[u8]) -> Result<(), &'static str> {
+        let local = self.local_app_data.as_deref().ok_or("local-folder")?;
+        let me = current_user_sid().ok_or("presence-owner")?;
+        let elevated = is_elevated();
+        let local_dir = open_folder_path(local).map_err(|_| "local-folder")?;
+        let folder = presence_folder_for_write(&local_dir, &me, elevated)?;
+        let mut file = create_temp(&folder, &presence_temp_name(std::process::id()), elevated)?;
+        if elevated && !set_owner(&file, &me) {
+            discard(file);
+            return Err("presence-owner");
+        }
+        if write_all(&mut file, bytes).is_err() {
+            discard(file);
+            return Err("presence-write");
+        }
+        if rename_into(&file, &folder, PRESENCE_NAME).is_err() {
+            discard(file);
+            return Err("presence-rename");
+        }
+        Ok(())
+    }
+
+    /// Deletes the presence file when its `pid` and `pid_start` are `me` (design section 4.2). A file of
+    /// another process, or one that cannot be read, is left alone and is not an error. The file is
+    /// deleted through the handle that was read, so the file removed is the one checked.
+    fn delete_own_presence(&self, me: ProcessId) -> Result<(), &'static str> {
+        let (Some(local), Some(owner)) = (self.local_app_data.as_deref(), current_user_sid())
+        else {
+            return Ok(());
+        };
+        let Ok(local_dir) = open_folder_path(local) else {
+            return Ok(());
+        };
+        let Ok(Some(folder)) = open_presence_folder(&local_dir, &owner) else {
+            return Ok(());
+        };
+        let Ok(mut file) = open_file_in(&folder, PRESENCE_NAME, FILE_ACCESS | DELETE, FILE_OPEN)
+        else {
+            return Ok(());
+        };
+        let Some(bytes) = read_bounded(&mut file, PRESENCE_READ_MAX) else {
+            return Ok(());
+        };
+        match read_other(&bytes) {
+            Some(other) if other.process == me => {
+                delete_on_close(&file).map_err(|_| "presence-delete")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether this tray may write the presence file (design section 4.2): the local application data
+    /// folder is known, the user's own token is known, and the `Wren` folder, when it exists, is the
+    /// user's own and not a link.
+    fn can_write_presence(&self) -> Result<(), &'static str> {
+        let local = self.local_app_data.as_deref().ok_or("local-folder")?;
+        let me = current_user_sid().ok_or("presence-owner")?;
+        let local_dir = open_folder_path(local).map_err(|_| "local-folder")?;
+        open_presence_folder(&local_dir, &me).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_that_misses_its_deadline_is_a_read_error_and_does_not_hold_the_caller() {
+        let started = std::time::Instant::now();
+        let answer = within(Duration::from_millis(50), || {
+            thread::sleep(Duration::from_secs(3));
+            Handed {
+                folder: Open::NotFound,
+                file: Open::NotFound,
+            }
+        });
+        assert_eq!(answer, read_error());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_read_that_answers_in_time_gives_its_own_answer() {
+        let own = Handed {
+            folder: Open::NotFound,
+            file: Open::NotFound,
+        };
+        let sent = own.clone();
+        assert_eq!(within(Duration::from_secs(5), move || sent), own);
+    }
+
+    #[test]
+    fn a_folder_that_is_a_link_or_not_a_folder_is_untrusted_and_a_missing_one_is_not_found() {
+        use windows_sys::Win32::Foundation::{
+            STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND,
+        };
+        let missing = folder_open_failed(STATUS_OBJECT_NAME_NOT_FOUND);
+        assert_eq!(missing.folder, Open::NotFound);
+        let file_in_place = folder_open_failed(STATUS_NOT_A_DIRECTORY);
+        assert_eq!(
+            file_in_place.folder,
+            Open::Found(FolderFacts {
+                plain_dir: false,
+                owner_ok: false
+            })
+        );
+        assert_eq!(folder_open_failed(0xC000_0022_u32 as i32), read_error());
+    }
+}
