@@ -75,6 +75,25 @@ mod render {
         (lines, code)
     }
 
+    /// The lines `wren --check` adds on Windows after the result (design 5.5): the link line when the
+    /// `HomeXDR` folder is a link, junction or other reparse point, and the planted-folder hint for an
+    /// untrusted read for the owner or the write entries (the owner test covers both). Not for a link in
+    /// place of the status folder itself, a failed file check, or any other result.
+    #[cfg(any(windows, test))]
+    pub fn windows_check_lines(parent_is_link: bool, outcome: &Outcome) -> Vec<String> {
+        let mut lines = Vec::new();
+        if parent_is_link {
+            lines.push(words("check.parent-link", "", ""));
+        }
+        if matches!(
+            outcome,
+            Outcome::Untrusted(wren_core::status::Reason::Owner)
+        ) {
+            lines.push(words("check.planted-hint", "", ""));
+        }
+        lines
+    }
+
     /// The lines of `wren --print`: the panel rows the tray would show, or `None` when no notice
     /// applies (not found).
     pub fn print_lines(
@@ -103,8 +122,6 @@ mod native {
 
     use wren_core::clock::Clock;
     use wren_core::parts::notice::part::READ_DEADLINE;
-    #[cfg(windows)]
-    use wren_core::status::Reason;
     use wren_core::status::{Outcome, check};
 
     #[cfg(target_os = "linux")]
@@ -164,9 +181,8 @@ mod native {
             .map_or_else(|| "unknown".to_owned(), |path| path.display().to_string())
     }
 
-    /// The lines that the system adds after the result of `--check` (design 5.5, Windows only): the link
-    /// line when the `HomeXDR` folder is a link, and the planted-folder hint for an untrusted read with the
-    /// wrong owner or a write entry. Nothing is added on the Unix systems.
+    /// The lines that the system adds after the result of `--check` (design 5.5): Windows only, and
+    /// nothing on the Unix systems.
     #[cfg(not(windows))]
     fn extra_lines(_files: &NoticeFiles, _outcome: &Outcome) -> Vec<String> {
         Vec::new()
@@ -174,15 +190,7 @@ mod native {
 
     #[cfg(windows)]
     fn extra_lines(files: &NoticeFiles, outcome: &Outcome) -> Vec<String> {
-        let words = |id: &str| wren_core::texts::text(id).unwrap_or(id).to_owned();
-        let mut lines = Vec::new();
-        if files.parent_is_link() {
-            lines.push(words("check.parent-link"));
-        }
-        if matches!(outcome, Outcome::Untrusted(Reason::Owner)) {
-            lines.push(words("check.planted-hint"));
-        }
-        lines
+        crate::render::windows_check_lines(files.parent_is_link(), outcome)
     }
 
     /// Writes the lines to the terminal. A failed write (a closed pipe, a full disk) stops the
@@ -246,7 +254,7 @@ mod tests {
     use wren_core::status::{FileFacts, FolderFacts, Handed, Open, Outcome, Read, Reason, check};
     use wren_core::time::parse_utc;
 
-    use crate::render::{check_lines, print_lines};
+    use crate::render::{check_lines, print_lines, windows_check_lines};
 
     const NOW: &str = "2026-11-30T09:00:00Z";
     const FOLDER: &str = "/run/homexdr";
@@ -374,5 +382,34 @@ mod tests {
         assert_eq!(lines.len(), 3);
         let all = lines.join("\n");
         assert!(!all.contains("Dad") && !all.contains("Programs") && !all.contains("example"));
+    }
+
+    #[test]
+    fn the_windows_lines_are_the_link_line_for_a_link_and_the_hint_for_an_owner_failure_only() {
+        let link = wren_core::texts::text("check.parent-link").expect("the text exists");
+        let hint = wren_core::texts::text("check.planted-hint").expect("the text exists");
+        let owner = Outcome::Untrusted(Reason::Owner);
+        assert_eq!(
+            windows_check_lines(true, &owner),
+            vec![link.to_owned(), hint.to_owned()],
+            "the link line comes first, whatever the rest of the read gave"
+        );
+        assert_eq!(windows_check_lines(false, &owner), vec![hint.to_owned()]);
+        assert_eq!(
+            windows_check_lines(true, &Outcome::NotFound),
+            vec![link.to_owned()]
+        );
+        for outcome in [
+            Outcome::NotFound,
+            Outcome::ReadError,
+            Outcome::Untrusted(Reason::Folder),
+            Outcome::Untrusted(Reason::File),
+            Outcome::Untrusted(Reason::Size),
+        ] {
+            assert!(
+                windows_check_lines(false, &outcome).is_empty(),
+                "{outcome:?}: nothing is added"
+            );
+        }
     }
 }
