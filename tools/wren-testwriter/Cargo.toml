@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Test writer (design section 3.1 and 11.2). It writes status files the way the agent does, and
+# makes the wrong shapes the platform tests need. It is for tests only: `publish = false`, and no
+# package of Wren depends on it. Only the platform tests of wren-sys-linux use it, as a
+# dev-dependency. Packaging builds the program crate alone (see the packaging step of design 12).
+[package]
+name = "wren-testwriter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
