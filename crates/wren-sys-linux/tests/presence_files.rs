@@ -277,3 +277,32 @@ fn root_reads_a_presence_file_of_a_normal_user_as_unusable() {
         PresenceRead::Unusable("presence-file")
     );
 }
+
+#[test]
+fn a_temporary_file_left_by_an_earlier_run_does_not_stop_the_write() {
+    user_only!();
+    // A crash can leave `xdr-presence.json.<pid>.tmp` behind, and the pid can come round again. The
+    // tray's own folder is its own, so it removes the name and makes the file again. A link of that
+    // name is removed itself and its target is left alone.
+    let scratch = Scratch::new("stale-tmp");
+    let run = runtime(&scratch);
+    let files = files_for(&run);
+    let bytes = presence_bytes(me());
+    files.write_presence(&bytes).expect("first write");
+    let tmp = run.join(format!("wren/xdr-presence.json.{}.tmp", std::process::id()));
+    fs::write(&tmp, b"left over").expect("stale file");
+    files
+        .write_presence(&bytes)
+        .expect("write after a stale temporary file");
+    assert!(!tmp.exists(), "the temporary name is gone after the rename");
+    assert_eq!(files.read_presence(), PresenceRead::Bytes(bytes.clone()));
+
+    let target = scratch.join("victim.txt");
+    fs::write(&target, b"keep me").expect("target");
+    tw::symlink(&target, &tmp).expect("planted link");
+    files
+        .write_presence(&bytes)
+        .expect("write after a planted link");
+    assert_eq!(fs::read(&target).expect("target"), b"keep me");
+    assert_eq!(files.read_presence(), PresenceRead::Bytes(bytes));
+}

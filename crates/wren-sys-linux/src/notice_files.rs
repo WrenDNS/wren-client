@@ -246,7 +246,17 @@ impl NoticeFiles for LinuxNoticeFiles {
             .map_err(|_| "presence-name")?;
         let target = name(PRESENCE_NAME).map_err(|_| "presence-name")?;
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
-        let mut file = open_at(&folder, &tmp, flags, 0o600).map_err(|_| "presence-create")?;
+        let mut file = match open_at(&folder, &tmp, flags, 0o600) {
+            Ok(file) => file,
+            // A temporary file of an earlier run with this pid (a crash, then the pid came round
+            // again). The folder is the user's own, so the name is removed, a link of that name
+            // itself and never its target, and the file is made again once.
+            Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {
+                unlink_in(&folder, &tmp).map_err(|_| "presence-create")?;
+                open_at(&folder, &tmp, flags, 0o600).map_err(|_| "presence-create")?
+            }
+            Err(_) => return Err("presence-create"),
+        };
         let written = file.write_all(bytes).and_then(|()| file.sync_all());
         drop(file);
         if written.is_err() {
