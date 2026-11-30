@@ -775,3 +775,32 @@ fn the_own_file_is_deleted_once_per_off_period_and_again_in_the_next_one() {
         "the next off period deletes once"
     );
 }
+
+#[test]
+fn a_write_for_a_changed_icon_checks_the_yield_rule_again() {
+    // Design 4.3: before each write the tray reads the presence file. A write made between polls
+    // for a changed icon is a write like any other.
+    let mut rig = Rig::new();
+    rig.set_status(good());
+    rig.procs = Procs {
+        live: vec![earlier()],
+        sessions: vec![(earlier().pid, Some(true))],
+    };
+    let mut part = new_part();
+    poll(&mut part, &rig, IconState::Shown);
+    assert_eq!(part.role(), Some(Role::Writer));
+    assert_eq!(rig.files.writes.borrow().len(), 1);
+    // An earlier app of this session starts writing; the icon changes before the next poll.
+    *rig.files.presence.borrow_mut() = PresenceRead::Bytes(other_presence(earlier()));
+    rig.later(1);
+    let changed = part.step(&rig.env(), Input::idle(IconState::Hidden));
+    assert_eq!(
+        rig.files.writes.borrow().len(),
+        1,
+        "no second write over the other app's file"
+    );
+    assert!(part.yielded());
+    assert!(!changed.icon, "a yielded tray shows no icon");
+    assert_eq!(changed.panel, None);
+    assert!(changed.notice_on);
+}

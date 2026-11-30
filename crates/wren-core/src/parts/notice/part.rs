@@ -258,7 +258,17 @@ impl NoticePart {
             }
         }
 
-        if self.notice_on() && presence_work {
+        // The system's answer first: a confirmed notification changes `notified_at`, which is a
+        // reason to write between polls.
+        if let Some(answer) = input.notify {
+            self.sign_in.answer(answer, wall);
+        }
+        let current = (input.icon, self.sign_in.notified_at());
+        // A write for a change between polls is a write like any other: the yield rule is read
+        // again before it (design 4.3, "before each write").
+        let changed_writer = self.written != Some(current) && self.role.is_some_and(Role::writes);
+
+        if self.notice_on() && (presence_work || changed_writer) {
             let read = env.files.read_presence();
             let mut role = decide(&read, self.me, wall, env.procs);
             if role.writes() && env.files.can_write_presence().is_err() {
@@ -278,9 +288,6 @@ impl NoticePart {
             }
         }
 
-        if let Some(answer) = input.notify {
-            self.sign_in.answer(answer, wall);
-        }
         let facts = OfferFacts {
             notice_on: self.notice_on(),
             yielded: self.yielded(),
@@ -289,7 +296,6 @@ impl NoticePart {
         };
         let show_notification = self.sign_in.tick(now, &facts);
 
-        let current = (input.icon, self.sign_in.notified_at());
         let changed = self.written != Some(current);
         if self.notice_on() && self.role.is_some_and(Role::writes) && (presence_work || changed) {
             presence_step = self.write(env, wall, current);
