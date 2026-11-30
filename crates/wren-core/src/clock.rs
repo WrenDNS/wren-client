@@ -12,6 +12,9 @@ pub struct UtcTime {
 }
 
 impl UtcTime {
+    /// The Unix epoch, 1970-01-01T00:00:00Z. The fallback of a system clock that reads before it.
+    pub const EPOCH: Self = Self { secs: 0, nanos: 0 };
+
     /// A moment from Unix seconds and nanoseconds. `None` when `nanos` is a billion or more.
     pub fn new(secs: i64, nanos: u32) -> Option<Self> {
         (nanos < 1_000_000_000).then_some(Self { secs, nanos })
