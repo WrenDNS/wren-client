@@ -172,6 +172,26 @@ fn symlink_in_place_of_the_file_is_untrusted_and_not_followed() {
 }
 
 #[test]
+fn a_dangling_symlink_in_place_of_the_file_is_untrusted_and_not_a_missing_file() {
+    root_only!();
+    let scratch = Scratch::new("dangling-file");
+    let files = agent_dir(&scratch, &good_bytes(), 0o755, 0o644, 0);
+    let link = scratch.join("public/notice.json");
+    fs::remove_file(&link).expect("remove the agent's file");
+    tw::symlink(&scratch.join("no-such-target"), &link).expect("symlink");
+    assert_eq!(outcome(&files), Outcome::Untrusted(Reason::File));
+}
+
+#[test]
+fn a_dangling_symlink_in_place_of_the_folder_is_untrusted_and_not_a_missing_folder() {
+    root_only!();
+    let scratch = Scratch::new("dangling-dir");
+    tw::symlink(&scratch.join("no-such-target"), &scratch.join("public")).expect("symlink");
+    let files = MacosNoticeFiles::new(scratch.join("public"), None);
+    assert_eq!(outcome(&files), Outcome::Untrusted(Reason::Folder));
+}
+
+#[test]
 fn symlink_in_place_of_the_folder_is_untrusted() {
     root_only!();
     let scratch = Scratch::new("symlink-dir");
@@ -353,6 +373,17 @@ fn a_folder_that_fails_its_checks_is_not_asked_for_its_file() {
     let handed = files.read_status();
     assert!(!matches!(handed.file, Open::Found(_)));
     assert_eq!(check(handed, now()), Outcome::Untrusted(Reason::Owner));
+}
+
+#[test]
+fn a_fifo_in_place_of_the_folder_is_untrusted_and_does_not_hang() {
+    root_only!();
+    let scratch = Scratch::new("fifo-folder");
+    let dir = scratch.join("public");
+    tw::fifo(&dir).expect("mkfifo");
+    let files = MacosNoticeFiles::new(dir, None);
+    let result = finishes_within(Duration::from_secs(10), move || outcome(&files));
+    assert_eq!(result, Outcome::Untrusted(Reason::Folder));
 }
 
 #[test]

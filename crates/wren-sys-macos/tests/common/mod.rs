@@ -129,6 +129,98 @@ pub fn outcome(files: &MacosNoticeFiles) -> Outcome {
     check(files.read_status(), now())
 }
 
+/// Runs `sudo -n` with `args`. `false` when sudo is not allowed without a password, or the command
+/// fails. Only the callers below use it, and only on paths inside a `wren-test-` folder.
+fn sudo(args: &[&str]) -> bool {
+    Command::new("/usr/bin/sudo")
+        .arg("-n")
+        .arg("--")
+        .args(args)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Whether a command may be run as root with `sudo -n`.
+pub fn can_sudo() -> bool {
+    is_root() || sudo(&["/usr/bin/true"])
+}
+
+/// Makes `path` root's own with `mode`, with `sudo -n` when this process is not root. The path must
+/// be inside a `wren-test-` folder.
+pub fn make_root_owned(path: &Path, mode: &str) {
+    let text = path.to_str().expect("the test path is text");
+    assert!(
+        text.contains("/wren-test-"),
+        "root commands run only inside a wren-test- folder"
+    );
+    let owner = if is_root() {
+        run_plain("/usr/sbin/chown", &["root:wheel", text])
+    } else {
+        sudo(&["/usr/sbin/chown", "root:wheel", text])
+    };
+    assert!(owner, "chown to root failed");
+    let moded = if is_root() {
+        run_plain("/bin/chmod", &[mode, text])
+    } else {
+        sudo(&["/bin/chmod", mode, text])
+    };
+    assert!(moded, "chmod {mode} failed");
+}
+
+/// Adds an access-list entry to a path that root owns, with `sudo -n` when this process is not root.
+pub fn root_acl(path: &Path, spec: &str) {
+    root_acl_args(path, &["+a", spec]);
+}
+
+/// Adds an access-list entry at position `index` of the list of a path that root owns.
+pub fn root_acl_at(path: &Path, index: u32, spec: &str) {
+    root_acl_args(path, &["+a#", &index.to_string(), spec]);
+}
+
+fn root_acl_args(path: &Path, args: &[&str]) {
+    let text = path.to_str().expect("the test path is text");
+    assert!(
+        text.contains("/wren-test-"),
+        "root commands run only inside a wren-test- folder"
+    );
+    let mut all = vec!["/bin/chmod"];
+    all.extend_from_slice(args);
+    all.push(text);
+    let done = if is_root() {
+        run_plain(all[0], &all[1..])
+    } else {
+        sudo(&all)
+    };
+    assert!(done, "chmod {args:?} failed");
+}
+
+fn run_plain(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Removes a folder that holds files of root's, when dropped. Declare it after the `Scratch` it
+/// lives in, so it drops first. The path must be inside a `wren-test-` folder.
+pub struct RootCleanup(pub PathBuf);
+
+impl Drop for RootCleanup {
+    fn drop(&mut self) {
+        let Some(text) = self.0.to_str() else {
+            return;
+        };
+        if !text.contains("/wren-test-") {
+            return;
+        }
+        if is_root() {
+            let _ = run_plain("/bin/rm", &["-rf", text]);
+        } else {
+            let _ = sudo(&["/bin/rm", "-rf", text]);
+        }
+    }
+}
+
 /// Runs `job` on a thread and fails the test when it does not finish within `limit`. A check that
 /// blocks on a FIFO would otherwise hang the test run.
 pub fn finishes_within<T: Send + 'static>(
