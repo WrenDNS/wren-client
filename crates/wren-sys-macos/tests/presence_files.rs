@@ -126,6 +126,83 @@ fn symlink_in_place_of_the_presence_file_is_replaced_and_its_target_is_untouched
 }
 
 #[test]
+fn a_folder_in_place_of_the_presence_file_fails_the_write_and_leaves_no_temporary_file() {
+    user_only!();
+    let scratch = Scratch::new("dir-presence");
+    let home = home(&scratch);
+    let wren = wren_folder(&home);
+    fs::create_dir(wren.join("xdr-presence.json")).expect("a folder of that name");
+    let files = files_for(&home);
+    assert_eq!(
+        files.write_presence(&presence_bytes(me())),
+        Err("presence-rename")
+    );
+    let names: Vec<_> = fs::read_dir(&wren)
+        .expect("read the folder")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("xdr-presence.json")]);
+    assert_eq!(
+        files.read_presence(),
+        PresenceRead::Unusable("presence-file")
+    );
+    // Nothing is deleted that is not our file, and nothing hangs or fails.
+    assert_eq!(files.delete_own_presence(me()), Ok(()));
+    assert!(wren.join("xdr-presence.json").is_dir());
+}
+
+#[test]
+fn a_fifo_in_place_of_the_presence_file_is_replaced_by_the_write() {
+    user_only!();
+    let scratch = Scratch::new("fifo-presence-write");
+    let home = home(&scratch);
+    let wren = wren_folder(&home);
+    tw::fifo(&wren.join("xdr-presence.json")).expect("mkfifo");
+    let files = files_for(&home);
+    let bytes = presence_bytes(me());
+    let written = finishes_within(Duration::from_secs(10), {
+        let files = files.clone();
+        let bytes = bytes.clone();
+        move || files.write_presence(&bytes)
+    });
+    assert_eq!(written, Ok(()));
+    assert_eq!(files.read_presence(), PresenceRead::Bytes(bytes));
+}
+
+#[test]
+fn a_fifo_in_place_of_any_folder_of_the_path_does_not_block_a_read_or_a_write() {
+    user_only!();
+    // Each folder of the path in turn is a FIFO: an open that waits for a writer would hang.
+    for level in [
+        "Library",
+        "Library/Application Support",
+        "Library/Application Support/Wren",
+    ] {
+        let scratch = Scratch::new("fifo-folder");
+        let home = home(&scratch);
+        let folder = home.join(level);
+        fs::create_dir_all(&folder).expect("the folder exists");
+        fs::remove_dir_all(&folder).expect("remove the folder");
+        tw::fifo(&folder).expect("mkfifo");
+        let files = files_for(&home);
+        let bytes = presence_bytes(me());
+        let (read, written, can) = finishes_within(Duration::from_secs(10), move || {
+            (
+                files.read_presence(),
+                files.write_presence(&bytes),
+                files.can_write_presence(),
+            )
+        });
+        assert!(
+            matches!(read, PresenceRead::Unusable(_)),
+            "{level}: {read:?}"
+        );
+        assert!(written.is_err(), "{level}");
+        assert!(can.is_err(), "{level}");
+    }
+}
+
+#[test]
 fn symlink_in_place_of_the_wren_folder_refuses_the_write_and_writes_nothing_outside() {
     user_only!();
     let scratch = Scratch::new("symlink-folder");
@@ -252,6 +329,46 @@ fn symlink_in_place_of_the_presence_file_reads_unusable() {
         files_for(&home).read_presence(),
         PresenceRead::Unusable("presence-open")
     );
+}
+
+#[test]
+fn a_presence_file_with_a_second_hard_link_reads_unusable() {
+    user_only!();
+    let scratch = Scratch::new("hardlink-presence");
+    let home = home(&scratch);
+    let wren = wren_folder(&home);
+    let files = files_for(&home);
+    files.write_presence(&presence_bytes(me())).expect("write");
+    tw::hard_link(&wren.join("xdr-presence.json"), &wren.join("other-name")).expect("link");
+    assert_eq!(
+        files.read_presence(),
+        PresenceRead::Unusable("presence-file")
+    );
+}
+
+#[test]
+fn a_presence_file_that_root_owns_reads_unusable() {
+    user_only!();
+    if !common::can_sudo() {
+        eprintln!("skipped: this test needs `sudo -n`");
+        return;
+    }
+    let scratch = Scratch::new("root-owned-presence");
+    let home = home(&scratch);
+    let wren = wren_folder(&home);
+    let files = files_for(&home);
+    files.write_presence(&presence_bytes(me())).expect("write");
+    let file = wren.join("xdr-presence.json");
+    // The folder is the user's, so the user can still remove or replace the file after this.
+    common::make_root_owned(&file, "0644");
+    assert_eq!(
+        files.read_presence(),
+        PresenceRead::Unusable("presence-file")
+    );
+    // A write replaces it with the user's own file.
+    let bytes = presence_bytes(me());
+    files.write_presence(&bytes).expect("write replaces it");
+    assert_eq!(files.read_presence(), PresenceRead::Bytes(bytes));
 }
 
 #[test]

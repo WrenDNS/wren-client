@@ -211,6 +211,36 @@ mod tests {
         }
     }
 
+    /// Run by the test below in a child process whose `HOME` is not the user's home folder.
+    #[test]
+    #[ignore = "a helper of the test below, which runs it in a child process"]
+    fn child_prints_the_home_folder() {
+        println!("HOME-FOLDER:{:?}", home_dir());
+    }
+
+    #[test]
+    fn the_home_folder_comes_from_the_user_database_and_not_from_the_home_variable() {
+        let exe = std::env::current_exe().expect("the test program's path");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "system::tests::child_prints_the_home_folder",
+                "--nocapture",
+            ])
+            .env("HOME", "/wren-test-not-the-home-folder")
+            .output()
+            .expect("the child runs");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("HOME-FOLDER:"))
+            .expect("the child printed its home folder");
+        // The values are compared and not shown, so a failure does not print a home folder.
+        assert!(line == format!("HOME-FOLDER:{:?}", home_dir()));
+        assert!(!line.contains("wren-test-not-the-home-folder"));
+    }
+
     #[test]
     fn the_home_folder_is_an_absolute_path_from_the_user_database() {
         let home = home_dir().expect("the user database gives a home folder");
