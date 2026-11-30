@@ -241,8 +241,10 @@ fn discard(file: std::fs::File) {
 }
 
 impl WindowsNoticeFiles {
-    /// Steps 1 to 7 of design section 4.1 on the handles.
-    fn read_status_once(&self) -> Handed {
+    /// Steps 1 to 7 of design section 4.1 on the handles. `owner_test` is the ownership test of steps
+    /// 3 and 6 on a handle; the system's own is [`holder_ok`], and a test gives another, so the steps
+    /// around it can be proved as a standard user.
+    fn read_status_with(&self, owner_test: &dyn Fn(&std::fs::File) -> bool) -> Handed {
         let Some(dir) = self.status_dir.as_deref() else {
             return read_error();
         };
@@ -257,7 +259,7 @@ impl WindowsNoticeFiles {
         // checks is neither opened nor read.
         let folder_facts = FolderFacts {
             plain_dir: is_plain_dir(&folder_info),
-            owner_ok: is_plain_dir(&folder_info) && holder_ok(&folder),
+            owner_ok: is_plain_dir(&folder_info) && owner_test(&folder),
         };
         if !(folder_facts.plain_dir && folder_facts.owner_ok) {
             return Handed {
@@ -293,7 +295,7 @@ impl WindowsNoticeFiles {
             };
         };
         let plain_file = is_plain_file(&file_info);
-        let owner_ok = holder_ok(&file);
+        let owner_ok = owner_test(&file);
         // Step 7 reads only when both checks pass, so nothing else is read.
         let read = if plain_file && owner_ok {
             match read_bounded(&mut file, STATUS_READ_MAX) {
@@ -317,7 +319,7 @@ impl WindowsNoticeFiles {
 impl NoticeFiles for WindowsNoticeFiles {
     /// Steps 1 to 7 of design section 4.1 on the handles.
     fn read_status(&self) -> Handed {
-        self.read_status_once()
+        self.read_status_with(&holder_ok)
     }
 
     /// The presence file at the tray's own path, with the handle checks of design section 4.3.
@@ -463,5 +465,266 @@ mod tests {
             })
         );
         assert_eq!(folder_open_failed(0xC000_0022_u32 as i32), read_error());
+    }
+
+    // ---- Steps 4 to 7 and the sharing retry, proved as a standard user with an injected owner test ----
+
+    use std::fs;
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+    use wren_core::clock::UtcTime;
+    use wren_core::status::{Outcome, Reason, check};
+    use wren_core::time::parse_utc;
+
+    use crate::acl::{list_passes, parse};
+
+    const NOW_TEXT: &str = "2026-11-30T09:00:00Z";
+
+    /// A folder of its own under the system's temporary folder, named `wren-test-*`, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir()
+                .join(format!("wren-test-unit-{}-{n}-{tag}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("the scratch folder is made");
+            Self(path)
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn now() -> UtcTime {
+        parse_utc(NOW_TEXT).expect("the test time is valid")
+    }
+
+    /// The owner test of a standard user's run: the owner of the handle is this user, and the real access
+    /// list of the handle is laid out as the parser reads it. Every holder in the list counts as trusted
+    /// (the list of a user's file on a managed computer holds groups the test cannot name), so what these
+    /// tests prove is the steps around the rule and the parser over real bytes, not the rule itself.
+    fn user_counts_as_trusted(file: &std::fs::File) -> bool {
+        let me = current_user_sid().expect("this process has a token");
+        let Some(security) = security_of(file) else {
+            return false;
+        };
+        let Some(entries) = security.dacl.as_deref().and_then(parse) else {
+            return false;
+        };
+        security.owner == me && list_passes(&entries, &|_| true)
+    }
+
+    fn never(_: &std::fs::File) -> bool {
+        false
+    }
+
+    /// A status folder with a good status file in it, made by this user.
+    fn good_folder(scratch: &Scratch) -> PathBuf {
+        let folder = scratch.join("public");
+        fs::create_dir(&folder).expect("the folder is made");
+        fs::write(
+            folder.join(STATUS_NAME),
+            wren_testwriter::status_json(NOW_TEXT, "running"),
+        )
+        .expect("the file is made");
+        folder
+    }
+
+    fn files_at(folder: PathBuf) -> WindowsNoticeFiles {
+        WindowsNoticeFiles::new(Some(folder), None)
+    }
+
+    #[test]
+    fn the_real_access_list_of_a_users_own_file_parses_and_is_judged_by_its_entries() {
+        let scratch = Scratch::new("real-acl");
+        let folder = good_folder(&scratch);
+        let file = fs::File::open(folder.join(STATUS_NAME)).expect("the file opens");
+        let security = security_of(&file).expect("the owner and the list are read");
+        let entries = parse(security.dacl.as_deref().expect("the file has a list"))
+            .expect("the system's own list is laid out as the parser expects");
+        assert!(!entries.is_empty());
+        let me = current_user_sid().expect("a token");
+        assert_eq!(
+            security.owner, me,
+            "a file made by this user is owned by it"
+        );
+        // Every entry is a well-formed allow entry with a SID, and the file gives write rights to some
+        // holder (at least its owner), so a list that trusts nobody fails and one that trusts all passes.
+        assert!(list_passes(&entries, &|_| true));
+        assert!(!list_passes(&entries, &|_| false));
+        assert!(
+            !holder_passes(&security.owner, security.dacl.as_deref()),
+            "a standard user's file is never a good holder"
+        );
+    }
+
+    #[test]
+    fn a_plain_file_in_a_plain_folder_is_a_good_read_when_the_owner_test_passes() {
+        let scratch = Scratch::new("steps-good");
+        let files = files_at(good_folder(&scratch));
+        let handed = files.read_status_with(&user_counts_as_trusted);
+        assert!(matches!(check(handed, now()), Outcome::Good(_)));
+    }
+
+    #[test]
+    fn a_second_hard_link_to_the_status_file_does_not_make_it_untrusted() {
+        // Owner decision of 2026-11-30 (design 4.1 step 5): the link count is not checked.
+        let scratch = Scratch::new("steps-hard-link");
+        let folder = good_folder(&scratch);
+        fs::hard_link(folder.join(STATUS_NAME), scratch.join("other-name.json"))
+            .expect("the hard link is made");
+        let handed = files_at(folder).read_status_with(&user_counts_as_trusted);
+        assert!(matches!(check(handed, now()), Outcome::Good(_)));
+    }
+
+    #[test]
+    fn a_failed_owner_test_on_the_file_reads_no_bytes_and_is_untrusted_for_the_owner() {
+        let scratch = Scratch::new("steps-file-owner");
+        let folder = good_folder(&scratch);
+        // The folder passes; the file does not.
+        let folder_only = |file: &std::fs::File| file.metadata().is_ok_and(|meta| meta.is_dir());
+        let handed = files_at(folder).read_status_with(&folder_only);
+        match &handed.file {
+            Open::Found(facts) => {
+                assert!(!facts.owner_ok);
+                assert_eq!(facts.read, StatusRead::Failed, "nothing is read");
+            }
+            other => panic!("expected the file's facts, got {other:?}"),
+        }
+        assert_eq!(check(handed, now()), Outcome::Untrusted(Reason::Owner));
+    }
+
+    #[test]
+    fn a_folder_that_fails_the_owner_test_is_not_opened_for_its_file() {
+        // The file is held with no sharing: an open of it would wait one second for a retry and then fail
+        // with a read error of the file. The answer is an untrusted folder, at once, with no file read.
+        let scratch = Scratch::new("steps-folder-owner");
+        let folder = good_folder(&scratch);
+        let _held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(folder.join(STATUS_NAME))
+            .expect("the holder opens the file");
+        let started = Instant::now();
+        let handed = files_at(folder).read_status_with(&never);
+        assert!(started.elapsed() < Duration::from_millis(900));
+        assert_eq!(handed.file, Open::Error);
+        assert_eq!(check(handed, now()), Outcome::Untrusted(Reason::Owner));
+    }
+
+    #[test]
+    fn a_folder_in_place_of_the_status_file_is_untrusted_as_a_file() {
+        let scratch = Scratch::new("steps-dir-as-file");
+        let folder = scratch.join("public");
+        fs::create_dir_all(folder.join(STATUS_NAME)).expect("the folder in the way is made");
+        let handed = files_at(folder).read_status_with(&user_counts_as_trusted);
+        assert_eq!(check(handed, now()), Outcome::Untrusted(Reason::File));
+    }
+
+    #[test]
+    fn a_junction_in_place_of_the_status_file_is_untrusted_as_a_file_and_not_followed() {
+        let scratch = Scratch::new("steps-junction-as-file");
+        let target = scratch.join("target");
+        fs::create_dir(&target).expect("the target is made");
+        let folder = scratch.join("public");
+        fs::create_dir(&folder).expect("the folder is made");
+        let made = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(folder.join(STATUS_NAME))
+            .arg(&target)
+            .output()
+            .expect("cmd runs");
+        assert!(made.status.success(), "mklink /J works");
+        let handed = files_at(folder).read_status_with(&user_counts_as_trusted);
+        assert_eq!(check(handed, now()), Outcome::Untrusted(Reason::File));
+    }
+
+    #[test]
+    fn a_missing_status_file_in_a_good_folder_is_not_found() {
+        let scratch = Scratch::new("steps-no-file");
+        let folder = scratch.join("public");
+        fs::create_dir(&folder).expect("the folder is made");
+        let handed = files_at(folder).read_status_with(&user_counts_as_trusted);
+        assert_eq!(check(handed, now()), Outcome::NotFound);
+    }
+
+    #[test]
+    fn a_status_file_over_the_cap_is_read_one_byte_past_it_and_is_untrusted_for_its_size() {
+        let scratch = Scratch::new("steps-big");
+        let folder = good_folder(&scratch);
+        fs::write(folder.join(STATUS_NAME), vec![b' '; 50_000]).expect("the big file is made");
+        let handed = files_at(folder).read_status_with(&user_counts_as_trusted);
+        match &handed.file {
+            Open::Found(FileFacts {
+                read: StatusRead::Bytes(bytes),
+                ..
+            }) => assert_eq!(bytes.len(), wren_core::status::MAX_BYTES + 1),
+            other => panic!("expected bytes, got {other:?}"),
+        }
+        assert_eq!(check(handed, now()), Outcome::Untrusted(Reason::Size));
+    }
+
+    #[test]
+    fn a_sharing_violation_is_tried_once_more_after_a_second_and_a_release_in_that_time_reads() {
+        let scratch = Scratch::new("steps-sharing-released");
+        let folder = good_folder(&scratch);
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(folder.join(STATUS_NAME))
+            .expect("the holder opens the file");
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let started = Instant::now();
+        let handed = files_at(folder).read_status_with(&user_counts_as_trusted);
+        let waited = started.elapsed();
+        release.join().expect("the holder thread ends");
+        assert!(
+            waited >= SHARING_RETRY_WAIT - Duration::from_millis(50),
+            "the retry waits a second: {waited:?}"
+        );
+        assert!(waited < Duration::from_secs(3), "{waited:?}");
+        assert!(matches!(check(handed, now()), Outcome::Good(_)));
+    }
+
+    #[test]
+    fn a_sharing_violation_that_lasts_is_a_read_error_after_one_retry_inside_the_deadline() {
+        let scratch = Scratch::new("steps-sharing-held");
+        let folder = good_folder(&scratch);
+        let _held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(folder.join(STATUS_NAME))
+            .expect("the holder opens the file");
+        let files = files_at(folder);
+        let started = Instant::now();
+        let handed = within(Duration::from_secs(5), move || {
+            files.read_status_with(&user_counts_as_trusted)
+        });
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(950),
+            "one retry: {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(3),
+            "only one retry: {waited:?}"
+        );
+        assert_eq!(check(handed, now()), Outcome::ReadError);
     }
 }
