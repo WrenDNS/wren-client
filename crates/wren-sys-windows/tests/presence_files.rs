@@ -233,3 +233,110 @@ fn an_elevated_write_gives_a_file_the_user_owns_and_is_skipped_for_a_standard_ru
         .expect("the write succeeds when elevated");
     assert_eq!(files.read_presence(), PresenceRead::Bytes(bytes));
 }
+
+#[test]
+fn a_folder_in_place_of_the_presence_file_is_unusable_and_the_write_is_refused_without_a_leftover()
+{
+    let scratch = Scratch::new("presence-folder-as-file");
+    let wren = wren_of(scratch.path());
+    fs::create_dir_all(wren.join(PRESENCE_NAME)).expect("the folder in the way is made");
+    let files = files_in(scratch.path());
+    assert_eq!(
+        files.read_presence(),
+        PresenceRead::Unusable("presence-open")
+    );
+    assert_eq!(files.write_presence(b"{}"), Err("presence-rename"));
+    let names: Vec<String> = fs::read_dir(&wren)
+        .expect("the folder is read")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec![PRESENCE_NAME.to_owned()],
+        "the temporary file of the failed write is gone"
+    );
+}
+
+#[test]
+fn a_file_in_place_of_the_wren_folder_is_refused_for_the_read_the_write_and_the_check() {
+    let scratch = Scratch::new("presence-file-as-folder");
+    fs::write(wren_of(scratch.path()), b"not a folder").expect("the file is made");
+    let files = files_in(scratch.path());
+    assert!(matches!(files.read_presence(), PresenceRead::Unusable(_)));
+    assert_eq!(files.write_presence(b"{}"), Err("presence-folder"));
+    assert!(files.can_write_presence().is_err());
+}
+
+#[test]
+fn a_stale_temporary_file_with_a_second_link_is_removed_by_its_name_and_the_other_name_is_kept() {
+    let scratch = Scratch::new("presence-stale-linked");
+    let wren = wren_of(scratch.path());
+    fs::create_dir(&wren).expect("the folder is made");
+    let stale = wren.join(wren_core_temp_name());
+    fs::write(&stale, b"left over").expect("the stale file is made");
+    let other_name = scratch.join("other-name.tmp");
+    fs::hard_link(&stale, &other_name).expect("the link is made");
+    let files = files_in(scratch.path());
+    let bytes = presence_json(1, 2, NOW_TEXT);
+    files.write_presence(&bytes).expect("the write succeeds");
+    assert_eq!(files.read_presence(), PresenceRead::Bytes(bytes));
+    assert_eq!(
+        fs::read(&other_name).expect("the other name is kept"),
+        b"left over",
+        "nothing was written through the link"
+    );
+}
+
+#[test]
+fn a_presence_file_with_a_second_link_is_replaced_by_name_and_the_other_link_keeps_the_old_bytes() {
+    let scratch = Scratch::new("presence-linked-replace");
+    let wren = wren_of(scratch.path());
+    let files = files_in(scratch.path());
+    files
+        .write_presence(&presence_json(1, 2, NOW_TEXT))
+        .expect("the first write");
+    let other_name = scratch.join("watcher.json");
+    fs::hard_link(wren.join(PRESENCE_NAME), &other_name).expect("the link is made");
+    let old = fs::read(&other_name).expect("read");
+    let new = presence_json(3, 4, NOW_TEXT);
+    files
+        .write_presence(&new)
+        .expect("the write replaces the name");
+    assert_eq!(
+        files.read_presence(),
+        PresenceRead::Bytes(new),
+        "the new file has one link and reads"
+    );
+    assert_eq!(
+        fs::read(&other_name).expect("read"),
+        old,
+        "no write through a link"
+    );
+}
+
+#[test]
+fn a_junction_as_the_stale_temporary_name_stops_the_write_and_its_target_is_never_touched() {
+    let scratch = Scratch::new("presence-stale-junction");
+    let wren = wren_of(scratch.path());
+    fs::create_dir(&wren).expect("the folder is made");
+    let target = scratch.join("target");
+    fs::create_dir(&target).expect("the target is made");
+    fs::write(target.join("keep.txt"), b"keep").expect("the file in the target is made");
+    make_junction(&wren.join(wren_core_temp_name()), &target);
+    let files = files_in(scratch.path());
+    assert_eq!(files.write_presence(b"{}"), Err("presence-create"));
+    assert_eq!(
+        fs::read(target.join("keep.txt")).expect("the target is intact"),
+        b"keep"
+    );
+    assert!(
+        !target.join(PRESENCE_NAME).exists() && fs::read_dir(&target).expect("read").count() == 1,
+        "nothing was made in the target"
+    );
+}
