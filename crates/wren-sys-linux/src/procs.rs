@@ -14,25 +14,34 @@ use crate::system::effective_uid;
 /// Most bytes read from a `/proc` file. A stat line and a cgroup file are far shorter.
 const PROC_READ_MAX: u64 = 16_384;
 
-/// Reads a `/proc` file of this process or another, bounded. `None` on any error.
-fn read_proc(path: PathBuf) -> Option<String> {
+/// Reads a `/proc` file of this process or another, bounded. `None` on any error. The bytes are
+/// not required to be UTF-8: a process name can hold any byte but NUL.
+fn read_proc(path: PathBuf) -> Option<Vec<u8>> {
     let file = fs::File::open(path).ok()?;
     let mut buf = Vec::new();
     file.take(PROC_READ_MAX).read_to_end(&mut buf).ok()?;
-    String::from_utf8(buf).ok()
+    Some(buf)
 }
 
 /// The state letter and the start value of a `/proc/<pid>/stat` line (proc(5), fields 3 and 22).
 ///
-/// The name in field 2 is in parentheses and may hold spaces and brackets, so the fields are
-/// counted after the last `)` of the line. Field 3 is the first field after it. `None` for any
-/// line that does not have them.
-pub fn parse_stat(line: &str) -> Option<(char, u64)> {
-    let after = line.rsplit_once(')')?.1;
-    let mut fields = after.split_ascii_whitespace();
-    let state = fields.next()?.chars().next()?;
+/// The name in field 2 is in parentheses and may hold spaces, brackets, a `)` and bytes that are
+/// not UTF-8, so the line is read as bytes and the fields are counted after the last `)`. Field 3
+/// is the first field after it. The start value is decimal digits only, with no sign and no
+/// leading zero (contract section 5). `None` for any line that does not have them.
+pub fn parse_stat(line: &[u8]) -> Option<(char, u64)> {
+    let close = line.iter().rposition(|byte| *byte == b')')?;
+    let mut fields = line[close + 1..]
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty());
+    let state = char::from(*fields.next()?.first()?);
     // Field 4 is the next one, so field 22 is the eighteenth after the state.
-    let start = fields.nth(18)?.parse::<u64>().ok()?;
+    let start = fields.nth(18)?;
+    let canonical = start.iter().all(u8::is_ascii_digit) && (start[0] != b'0' || start.len() == 1);
+    if !canonical {
+        return None;
+    }
+    let start = std::str::from_utf8(start).ok()?.parse::<u64>().ok()?;
     Some((state, start))
 }
 
@@ -82,7 +91,9 @@ impl LinuxProcessInfo {
 
     /// The session of process `pid`, from its cgroup. `None` when it cannot be learned.
     fn session_of(&self, pid: u32) -> Option<String> {
-        parse_session(&read_proc(PathBuf::from(format!("/proc/{pid}/cgroup")))?)
+        parse_session(&String::from_utf8_lossy(&read_proc(PathBuf::from(
+            format!("/proc/{pid}/cgroup"),
+        ))?))
     }
 }
 
