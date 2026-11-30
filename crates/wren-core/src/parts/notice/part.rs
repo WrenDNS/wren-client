@@ -135,6 +135,8 @@ pub struct NoticePart {
     sign_in: SignIn,
     /// The `icon` and `notified_at` last written, to write again when either changes.
     written: Option<(IconState, Option<UtcTime>)>,
+    /// The own presence file was deleted for the current off period (design 2.5, row 1).
+    absent_cleared: bool,
 }
 
 impl NoticePart {
@@ -153,6 +155,7 @@ impl NoticePart {
             icon_present: false,
             sign_in: SignIn::Idle,
             written: None,
+            absent_cleared: false,
         }
     }
 
@@ -212,7 +215,6 @@ impl NoticePart {
     pub fn step(&mut self, env: &Env<'_>, input: Input) -> Report {
         let now = env.clock.steady();
         let wall = env.clock.wall();
-        let was_on = self.notice_on();
         let mut result_arrived = false;
 
         if self.read_deadline().is_some_and(|deadline| now >= deadline) {
@@ -241,15 +243,19 @@ impl NoticePart {
         let presence_work = !start_read && (poll_due || result_arrived);
 
         let mut presence_step = PresenceStep::Idle;
-        if was_on && !self.notice_on() {
+        if !self.notice_on() {
             self.icon_present = false;
             self.sign_in.icon_removed();
             self.role = None;
             self.written = None;
-            presence_step = match env.files.delete_own_presence(self.me) {
-                Ok(()) => PresenceStep::Deleted,
-                Err(_) => PresenceStep::DeleteFailed,
-            };
+            // Design 2.5, row 1: with no notice, the own file is deleted once per off period.
+            if !self.absent_cleared {
+                self.absent_cleared = true;
+                presence_step = match env.files.delete_own_presence(self.me) {
+                    Ok(()) => PresenceStep::Deleted,
+                    Err(_) => PresenceStep::DeleteFailed,
+                };
+            }
         }
 
         if self.notice_on() && presence_work {
@@ -345,17 +351,20 @@ impl NoticePart {
             }
             Outcome::Good(status) => {
                 let status: Status = *status;
+                self.absent_cleared = false;
                 self.found_this_run = true;
                 self.kept_once = false;
                 self.last_good = Some(status.clone());
                 self.shown = Some(Outcome::Good(Box::new(status)));
             }
             Outcome::Untrusted(reason) => {
+                self.absent_cleared = false;
                 self.found_this_run = true;
                 self.kept_once = false;
                 self.shown = Some(Outcome::Untrusted(reason));
             }
             Outcome::ReadError => {
+                self.absent_cleared = false;
                 self.kept_once = false;
                 self.shown = Some(Outcome::ReadError);
             }

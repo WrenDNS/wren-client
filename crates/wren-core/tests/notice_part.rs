@@ -123,8 +123,10 @@ fn earlier() -> ProcessId {
 #[test]
 fn at_start_a_not_found_answer_leaves_the_notice_off_and_writes_nothing() {
     let rig = Rig::new();
+    // A separate rig, so the probe's own first step does not count in this rig's deletes.
+    let other = Rig::new();
     let mut probe = new_part();
-    let first = probe.step(&rig.env(), Input::idle(IconState::Unknown));
+    let first = probe.step(&other.env(), Input::idle(IconState::Unknown));
     assert!(first.start_read, "the first poll starts a read");
     assert!(!first.notice_on);
     let mut part = new_part();
@@ -135,7 +137,8 @@ fn at_start_a_not_found_answer_leaves_the_notice_off_and_writes_nothing() {
     assert_eq!(report.panel, None);
     assert_eq!(report.presence, PresenceStep::Idle);
     assert!(rig.files.writes.borrow().is_empty());
-    assert_eq!(rig.files.deletes.get(), 0);
+    // Design 2.5, row 1: the own file is deleted if one is there, once for this off period.
+    assert_eq!(rig.files.deletes.get(), 1);
     assert_eq!(part.role(), None);
     assert!(!part.blocks_quit());
 }
@@ -175,7 +178,8 @@ fn one_not_found_after_a_found_read_keeps_the_display_and_the_second_turns_the_n
     let kept = poll(&mut part, &rig, IconState::Shown);
     assert!(kept.notice_on, "one more poll keeps the display");
     assert_eq!(words(&kept), words(&shown));
-    assert_eq!(rig.files.deletes.get(), 0);
+    // The first poll of the run found the notice off, and deleted the own file once (2.5, row 1).
+    assert_eq!(rig.files.deletes.get(), 1);
     rig.later(30);
     let off = poll(&mut part, &rig, IconState::Shown);
     assert!(!off.notice_on);
@@ -183,8 +187,8 @@ fn one_not_found_after_a_found_read_keeps_the_display_and_the_second_turns_the_n
     assert_eq!(off.panel, None);
     assert_eq!(
         rig.files.deletes.get(),
-        1,
-        "the own presence file is deleted once"
+        2,
+        "the notice turning off deletes the own file once more"
     );
     assert!(!part.blocks_quit());
 }
@@ -739,5 +743,35 @@ fn a_tray_that_does_not_write_shows_the_notification_and_writes_no_notified_at()
     assert!(
         rig.files.writes.borrow().is_empty(),
         "the writer's file is the other's"
+    );
+}
+
+#[test]
+fn the_own_file_is_deleted_once_per_off_period_and_again_in_the_next_one() {
+    let rig = Rig::new();
+    let mut part = new_part();
+    rig.set_status(not_found());
+    poll(&mut part, &rig, IconState::Unknown);
+    rig.later(30);
+    poll(&mut part, &rig, IconState::Unknown);
+    rig.later(30);
+    poll(&mut part, &rig, IconState::Unknown);
+    assert_eq!(
+        rig.files.deletes.get(),
+        1,
+        "no delete at every poll while absent"
+    );
+    rig.set_status(good());
+    rig.later(30);
+    poll(&mut part, &rig, IconState::Shown);
+    rig.set_status(not_found());
+    rig.later(30);
+    poll(&mut part, &rig, IconState::Shown);
+    rig.later(30);
+    poll(&mut part, &rig, IconState::Shown);
+    assert_eq!(
+        rig.files.deletes.get(),
+        2,
+        "the next off period deletes once"
     );
 }
