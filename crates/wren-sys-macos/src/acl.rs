@@ -24,58 +24,39 @@ const ACL_EXTENDED_ALLOW: libc::c_int = 1;
 /// An entry that denies the rights it names (`ACL_EXTENDED_DENY`).
 const ACL_EXTENDED_DENY: libc::c_int = 2;
 
-/// The rights of `acl_perm_t` that the test names. Each is one bit.
-pub const READ_DATA: libc::c_int = 1 << 1;
-pub const WRITE_DATA: libc::c_int = 1 << 2;
-pub const EXECUTE: libc::c_int = 1 << 3;
-pub const DELETE: libc::c_int = 1 << 4;
-pub const APPEND_DATA: libc::c_int = 1 << 5;
-pub const DELETE_CHILD: libc::c_int = 1 << 6;
-pub const READ_ATTRIBUTES: libc::c_int = 1 << 7;
-pub const WRITE_ATTRIBUTES: libc::c_int = 1 << 8;
-pub const READ_EXTATTRIBUTES: libc::c_int = 1 << 9;
-pub const WRITE_EXTATTRIBUTES: libc::c_int = 1 << 10;
-pub const READ_SECURITY: libc::c_int = 1 << 11;
-pub const WRITE_SECURITY: libc::c_int = 1 << 12;
-pub const CHANGE_OWNER: libc::c_int = 1 << 13;
-pub const SYNCHRONIZE: libc::c_int = 1 << 20;
+/// The rights of one entry, as the system's own mask of them (`acl_permset_mask_t`).
+pub type Rights = u64;
 
-/// The rights that change a file or folder, as design section 4.1 and contract section 4 name them:
-/// write (and add a file), append (and add a subfolder), delete, delete child, write attributes,
-/// write extended attributes, write security, and change owner.
-const WRITE_CLASS: libc::c_int = WRITE_DATA
-    | APPEND_DATA
-    | DELETE
-    | DELETE_CHILD
-    | WRITE_ATTRIBUTES
-    | WRITE_EXTATTRIBUTES
-    | WRITE_SECURITY
-    | CHANGE_OWNER;
+/// The rights of `acl_perm_t` that change nothing. Each is one bit.
+pub const READ_DATA: Rights = 1 << 1;
+pub const EXECUTE: Rights = 1 << 3;
+pub const READ_ATTRIBUTES: Rights = 1 << 7;
+pub const READ_EXTATTRIBUTES: Rights = 1 << 9;
+pub const READ_SECURITY: Rights = 1 << 11;
+pub const SYNCHRONIZE: Rights = 1 << 20;
 
-/// Every right of the list above, read from an entry one call at a time.
-const ALL_RIGHTS: [libc::c_int; 14] = [
-    READ_DATA,
-    WRITE_DATA,
-    EXECUTE,
-    DELETE,
-    APPEND_DATA,
-    DELETE_CHILD,
-    READ_ATTRIBUTES,
-    WRITE_ATTRIBUTES,
-    READ_EXTATTRIBUTES,
-    WRITE_EXTATTRIBUTES,
-    READ_SECURITY,
-    WRITE_SECURITY,
-    CHANGE_OWNER,
-    SYNCHRONIZE,
-];
+/// The rights that change nothing: read (and list), execute (and search), read attributes, read
+/// extended attributes, read security, and synchronize.
+const READ_ONLY: Rights =
+    READ_DATA | EXECUTE | READ_ATTRIBUTES | READ_EXTATTRIBUTES | READ_SECURITY | SYNCHRONIZE;
+
+/// Whether `rights` holds a right that changes a file or folder. Design section 4.1 and contract
+/// section 4 name eight: write (and add a file), append (and add a subfolder), delete, delete
+/// child, write attributes, write extended attributes, write security, and change owner.
+///
+/// Every other bit that is not one of the read-only rights counts as one of them too. The system
+/// keeps bits in an entry that `sys/acl.h` gives no name, and when it decides it reads two of them
+/// as "all rights" and "every write right" (`KAUTH_ACE_GENERIC_ALL`, bit 21, and
+/// `KAUTH_ACE_GENERIC_WRITE`, bit 23, of `sys/kauth.h`; contract section 4: "or a generic right that
+/// includes one"). A bit the reader does not know is not let through.
+pub fn gives_write(rights: Rights) -> bool {
+    rights & !READ_ONLY != 0
+}
 
 /// An access list, as the system returns it.
 type AclT = *mut c_void;
 /// One entry of an access list.
 type AclEntryT = *mut c_void;
-/// The rights of one entry.
-type AclPermsetT = *mut c_void;
 
 // The functions of `sys/acl.h` and of `membership.h`, which the system's C library exports, with
 // the signatures of those headers.
@@ -83,8 +64,7 @@ unsafe extern "C" {
     fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> AclT;
     fn acl_get_entry(acl: AclT, entry_id: libc::c_int, entry: *mut AclEntryT) -> libc::c_int;
     fn acl_get_tag_type(entry: AclEntryT, tag: *mut libc::c_int) -> libc::c_int;
-    fn acl_get_permset(entry: AclEntryT, permset: *mut AclPermsetT) -> libc::c_int;
-    fn acl_get_perm_np(permset: AclPermsetT, perm: libc::c_int) -> libc::c_int;
+    fn acl_get_permset_mask_np(entry: AclEntryT, mask: *mut Rights) -> libc::c_int;
     fn acl_get_qualifier(entry: AclEntryT) -> *mut c_void;
     fn acl_free(object: *mut c_void) -> libc::c_int;
     fn mbr_uid_to_uuid(id: libc::uid_t, uuid: *mut u8) -> libc::c_int;
@@ -110,8 +90,8 @@ pub type Who = [u8; 16];
 pub struct Entry {
     /// `ACL_EXTENDED_ALLOW` or `ACL_EXTENDED_DENY`, or another value the system added.
     pub tag: libc::c_int,
-    /// The rights of the entry, as the bits of the constants above.
-    pub rights: libc::c_int,
+    /// The rights of the entry: every bit of the system's mask, with or without a name above.
+    pub rights: Rights,
     /// Who the entry names, when it was read.
     pub who: Option<Who>,
 }
@@ -147,25 +127,14 @@ fn tag_of(entry: AclEntryT) -> Result<libc::c_int, ()> {
     if rc == 0 { Ok(tag) } else { Err(()) }
 }
 
-/// The rights of an entry, as the bits of the constants above.
-fn rights_of(entry: AclEntryT) -> Result<libc::c_int, ()> {
-    let mut permset: AclPermsetT = std::ptr::null_mut();
-    // SAFETY: `entry` is an entry of a live access list, and `permset` lives for the call.
-    let rc = unsafe { acl_get_permset(entry, &mut permset) };
-    if rc != 0 || permset.is_null() {
-        return Err(());
-    }
-    let mut rights = 0;
-    for right in ALL_RIGHTS {
-        // SAFETY: `permset` came from the entry above, and its list is still live.
-        let set = unsafe { acl_get_perm_np(permset, right) };
-        match set {
-            1 => rights |= right,
-            0 => {}
-            _ => return Err(()),
-        }
-    }
-    Ok(rights)
+/// The rights of an entry: the whole mask the system keeps for it, so that a bit with no name in
+/// this module is seen as well.
+fn rights_of(entry: AclEntryT) -> Result<Rights, ()> {
+    let mut mask: Rights = 0;
+    // SAFETY: `entry` is an entry of a live access list, and `mask` is the 64-bit value the call
+    // writes, which lives for the call.
+    let rc = unsafe { acl_get_permset_mask_np(entry, &mut mask) };
+    if rc == 0 { Ok(mask) } else { Err(()) }
 }
 
 /// The identifier of an entry, copied out of the system's memory, which is then freed.
@@ -215,7 +184,7 @@ pub fn entries(file: &File) -> Result<Vec<Entry>, ()> {
             continue;
         }
         let rights = rights_of(entry)?;
-        let who = if tag == ACL_EXTENDED_ALLOW && rights & WRITE_CLASS != 0 {
+        let who = if tag == ACL_EXTENDED_ALLOW && gives_write(rights) {
             Some(who_of(entry)?)
         } else {
             None
@@ -230,7 +199,7 @@ pub fn breaks_the_rule(entry: &Entry, allowed: &[Who]) -> bool {
     match entry.tag {
         ACL_EXTENDED_DENY => false,
         ACL_EXTENDED_ALLOW => {
-            entry.rights & WRITE_CLASS != 0 && !entry.who.is_some_and(|who| allowed.contains(&who))
+            gives_write(entry.rights) && !entry.who.is_some_and(|who| allowed.contains(&who))
         }
         _ => true,
     }
@@ -249,7 +218,7 @@ fn list_passes(
 ) -> bool {
     let mut allowed: Option<Vec<Who>> = None;
     for entry in list {
-        if entry.tag == ACL_EXTENDED_ALLOW && entry.rights & WRITE_CLASS != 0 && allowed.is_none() {
+        if entry.tag == ACL_EXTENDED_ALLOW && gives_write(entry.rights) && allowed.is_none() {
             let mut names = Vec::new();
             for uid in allowed_uids {
                 match resolve(*uid) {
@@ -342,6 +311,27 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
+    /// The eight rights of `acl_perm_t` that design section 4.1 names. The reader needs no name for
+    /// them, because every right that is not read-only counts; the tests name them.
+    const WRITE_DATA: Rights = 1 << 2;
+    const DELETE: Rights = 1 << 4;
+    const APPEND_DATA: Rights = 1 << 5;
+    const DELETE_CHILD: Rights = 1 << 6;
+    const WRITE_ATTRIBUTES: Rights = 1 << 8;
+    const WRITE_EXTATTRIBUTES: Rights = 1 << 10;
+    const WRITE_SECURITY: Rights = 1 << 12;
+    const CHANGE_OWNER: Rights = 1 << 13;
+
+    /// All eight together, for the entries of the tests.
+    const WRITE_CLASS: Rights = WRITE_DATA
+        | APPEND_DATA
+        | DELETE
+        | DELETE_CHILD
+        | WRITE_ATTRIBUTES
+        | WRITE_EXTATTRIBUTES
+        | WRITE_SECURITY
+        | CHANGE_OWNER;
+
     #[test]
     fn a_file_with_no_access_list_has_no_entries() {
         let file = TempFile::new("none");
@@ -417,7 +407,7 @@ mod tests {
         assert!(only_uid_writes(&open(&file.0), 4_242));
     }
 
-    fn entry(tag: libc::c_int, rights: libc::c_int, who: Option<Who>) -> Entry {
+    fn entry(tag: libc::c_int, rights: Rights, who: Option<Who>) -> Entry {
         Entry { tag, rights, who }
     }
 
@@ -517,6 +507,95 @@ mod tests {
             who: None,
         };
         assert!(!breaks_the_rule(&deny, &[root]));
+    }
+
+    // The calls that put a list on a file from the system's stored form of it. Only the tests use
+    // them: the tray never changes a list.
+    unsafe extern "C" {
+        fn acl_copy_int(buf: *const c_void) -> AclT;
+        fn acl_set_fd_np(fd: libc::c_int, acl: AclT, acl_type: libc::c_int) -> libc::c_int;
+    }
+
+    /// The identifier of the group `everyone`, which every Mac has.
+    const EVERYONE: Who = [
+        0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0, 0, 0, 0x0c,
+    ];
+
+    /// Gives `path` a list of one allow entry for everyone whose rights word is `rights`, bit for
+    /// bit. `chmod` and the list calls of the C library refuse the bits that have no name, so the
+    /// list is made in the system's stored form (`kauth_filesec`, big-endian): the magic number, an
+    /// empty owner and group, one entry, no flags, then the entry's identifier, its kind and its
+    /// rights.
+    fn set_raw_entry_for_everyone(path: &Path, rights: u32) {
+        let mut stored = Vec::new();
+        stored.extend_from_slice(&0x012c_c16d_u32.to_be_bytes());
+        stored.extend_from_slice(&[0; 32]);
+        stored.extend_from_slice(&1_u32.to_be_bytes());
+        stored.extend_from_slice(&0_u32.to_be_bytes());
+        stored.extend_from_slice(&EVERYONE);
+        stored.extend_from_slice(&1_u32.to_be_bytes());
+        stored.extend_from_slice(&rights.to_be_bytes());
+        // SAFETY: `stored` is a whole stored list of one entry, and it lives for the call.
+        let acl = unsafe { acl_copy_int(stored.as_ptr().cast()) };
+        assert!(!acl.is_null(), "the stored list is taken");
+        let acl = Acl(acl);
+        let file = open(path);
+        // SAFETY: the descriptor is live for the call, and `acl.0` is the live list made above.
+        let rc = unsafe { acl_set_fd_np(file.as_raw_fd(), acl.0, ACL_TYPE_EXTENDED) };
+        assert_eq!(rc, 0, "the list is set");
+    }
+
+    /// The rights bits that have no name in `sys/acl.h`. The system reads two of them as "all
+    /// rights" and "every write right" when it decides (`KAUTH_ACE_GENERIC_ALL` and
+    /// `KAUTH_ACE_GENERIC_WRITE` of `sys/kauth.h`).
+    const GENERIC_ALL: u32 = 1 << 21;
+    const GENERIC_WRITE: u32 = 1 << 23;
+
+    #[test]
+    fn a_generic_write_right_on_a_real_file_breaks_the_rule() {
+        for rights in [GENERIC_WRITE, GENERIC_ALL] {
+            let file = TempFile::new("generic");
+            set_raw_entry_for_everyone(&file.0, rights);
+            let list = entries(&open(&file.0)).expect("the list is read");
+            assert_eq!(list.len(), 1, "{rights:#x}");
+            assert_eq!(list[0].tag, ACL_EXTENDED_ALLOW, "{rights:#x}");
+            assert_eq!(list[0].rights, Rights::from(rights), "{rights:#x}");
+            assert!(
+                !only_uid_writes(&open(&file.0), 4_242),
+                "an entry with the rights {rights:#x} for everyone passed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_right_the_reader_has_no_name_for_counts_as_a_write_right() {
+        let root = [1_u8; 16];
+        let other = [2_u8; 16];
+        let reads = READ_DATA
+            | EXECUTE
+            | READ_ATTRIBUTES
+            | READ_EXTATTRIBUTES
+            | READ_SECURITY
+            | SYNCHRONIZE;
+        for bit in 0..Rights::BITS {
+            let right: Rights = 1 << bit;
+            let entry = Entry {
+                tag: ACL_EXTENDED_ALLOW,
+                rights: right,
+                who: Some(other),
+            };
+            assert_eq!(
+                breaks_the_rule(&entry, &[root]),
+                right & reads == 0,
+                "bit {bit}"
+            );
+            // The same right for root is root's own.
+            let roots = Entry {
+                who: Some(root),
+                ..entry
+            };
+            assert!(!breaks_the_rule(&roots, &[root]), "bit {bit}");
+        }
     }
 
     #[test]

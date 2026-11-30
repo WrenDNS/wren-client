@@ -10,11 +10,11 @@
 mod common;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use common::{
-    NOW_TEXT, RootCleanup, Scratch, can_sudo, is_root, make_root_owned, outcome, root_acl,
-    root_acl_at,
+    GENERIC_ALL, GENERIC_WRITE, NOW_TEXT, RootCleanup, Scratch, can_sudo, is_root, make_root_owned,
+    outcome, raw_acl_for_everyone, root_acl, root_acl_at,
 };
 use wren_core::status::{Outcome, Reason};
 use wren_sys_macos::{MacosNoticeFiles, effective_uid};
@@ -41,11 +41,18 @@ struct Fixture {
 }
 
 fn fixture(tag: &str) -> Fixture {
+    fixture_with(tag, |_, _| {})
+}
+
+/// The same, with `before` run on the folder and the file while the test still owns them. A list
+/// that only the owner can set is put on them there, and stays when root takes them over.
+fn fixture_with(tag: &str, before: impl FnOnce(&Path, &Path)) -> Fixture {
     let scratch = Scratch::new(tag);
     let dir = scratch.join("public");
     let file = dir.join("notice.json");
     fs::create_dir(&dir).expect("mkdir");
     fs::write(&file, tw::status_json(NOW_TEXT, "running")).expect("the file is written");
+    before(&dir, &file);
     // The folder is made root's last: a normal user cannot write into it after that.
     make_root_owned(&file, "0644");
     make_root_owned(&dir, "0755");
@@ -112,6 +119,49 @@ fn every_write_class_right_for_everyone_on_the_folder_is_untrusted() {
             outcome(&fx.files),
             Outcome::Untrusted(Reason::Owner),
             "{right} on the folder"
+        );
+    }
+}
+
+#[test]
+fn a_generic_right_for_everyone_on_the_file_or_the_folder_is_untrusted() {
+    needs_root_power!();
+    // `chmod` cannot write these two bits, but the system keeps them in a list and reads them as
+    // "every write right" and "all rights": with either on a root-owned file of mode 0644, a normal
+    // user can write to the file and delete it.
+    for rights in [GENERIC_WRITE, GENERIC_ALL] {
+        let on_file = fixture_with("generic-file", |_, file| {
+            raw_acl_for_everyone(file, rights);
+        });
+        assert_eq!(
+            outcome(&on_file.files),
+            Outcome::Untrusted(Reason::Owner),
+            "{rights:#x} on the file"
+        );
+        let on_dir = fixture_with("generic-dir", |dir, _| {
+            raw_acl_for_everyone(dir, rights);
+        });
+        assert_eq!(
+            outcome(&on_dir.files),
+            Outcome::Untrusted(Reason::Owner),
+            "{rights:#x} on the folder"
+        );
+    }
+}
+
+#[test]
+fn a_right_with_no_name_for_everyone_is_untrusted() {
+    needs_root_power!();
+    // Bits that `sys/acl.h` gives no name, and that are not the two generic write bits. The reader
+    // does not know what a later system may read them as, so none is let through.
+    for bit in [0_u32, 14, 19, 22, 24, 25, 31] {
+        let fx = fixture_with("unnamed-bit", |_, file| {
+            raw_acl_for_everyone(file, 1 << bit);
+        });
+        assert_eq!(
+            outcome(&fx.files),
+            Outcome::Untrusted(Reason::Owner),
+            "bit {bit} on the file"
         );
     }
 }

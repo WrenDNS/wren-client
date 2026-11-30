@@ -6,7 +6,9 @@
 #![cfg(target_os = "macos")]
 #![allow(dead_code)]
 
+use std::ffi::{c_int, c_void};
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -62,6 +64,46 @@ pub fn chmod_acl(path: &Path, spec: &str) {
         .status()
         .expect("chmod runs");
     assert!(status.success(), "chmod +a {spec} failed");
+}
+
+// The calls that put an access list on a file from the system's stored form of it.
+unsafe extern "C" {
+    fn acl_copy_int(buf: *const c_void) -> *mut c_void;
+    fn acl_set_fd_np(fd: c_int, acl: *mut c_void, acl_type: c_int) -> c_int;
+    fn acl_free(object: *mut c_void) -> c_int;
+}
+
+/// The rights bit that the system reads as "all rights" (`KAUTH_ACE_GENERIC_ALL`).
+pub const GENERIC_ALL: u32 = 1 << 21;
+/// The rights bit that the system reads as "every write right" (`KAUTH_ACE_GENERIC_WRITE`).
+pub const GENERIC_WRITE: u32 = 1 << 23;
+
+/// Gives `path` an access list of one allow entry for everyone whose rights word is `rights`, bit
+/// for bit. `chmod +a` has no name for some bits, and the list calls of the C library refuse them,
+/// so the list is made in the system's stored form (`kauth_filesec`, big-endian): the magic number,
+/// an empty owner and group, one entry, no flags, then the entry's identifier (the group
+/// `everyone`), its kind (allow) and its rights. The caller owns `path`.
+pub fn raw_acl_for_everyone(path: &Path, rights: u32) {
+    let everyone = [
+        0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0, 0, 0, 0x0c,
+    ];
+    let mut stored = Vec::new();
+    stored.extend_from_slice(&0x012c_c16d_u32.to_be_bytes());
+    stored.extend_from_slice(&[0; 32]);
+    stored.extend_from_slice(&1_u32.to_be_bytes());
+    stored.extend_from_slice(&0_u32.to_be_bytes());
+    stored.extend_from_slice(&everyone);
+    stored.extend_from_slice(&1_u32.to_be_bytes());
+    stored.extend_from_slice(&rights.to_be_bytes());
+    // SAFETY: `stored` is a whole stored list of one entry, and it lives for the call.
+    let acl = unsafe { acl_copy_int(stored.as_ptr().cast()) };
+    assert!(!acl.is_null(), "the stored list is taken");
+    let file = fs::File::open(path).expect("the path opens");
+    // SAFETY: the descriptor is live for the call, and `acl` is the live list made above.
+    let rc = unsafe { acl_set_fd_np(file.as_raw_fd(), acl, 0x0000_0100) };
+    // SAFETY: `acl` came from `acl_copy_int` above and is freed here, once.
+    let _ = unsafe { acl_free(acl) };
+    assert_eq!(rc, 0, "the list is set");
 }
 
 /// Sets or clears the user-immutable flag of `path` with `chflags`.
