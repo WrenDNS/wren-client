@@ -155,3 +155,21 @@ fn an_elevated_run_reads_a_status_file_of_administrators_with_the_agents_access_
     let answer = outcome(&files_at(folder));
     assert!(matches!(answer, Outcome::Good(_)), "{answer:?}");
 }
+
+#[test]
+fn a_status_folder_whose_parent_is_missing_is_not_found() {
+    // STATUS_OBJECT_PATH_NOT_FOUND, the other not-found answer of step 1.
+    let scratch = Scratch::new("status-no-parent");
+    let files = files_at(scratch.join("HomeXDR").join("public"));
+    assert_eq!(outcome(&files), Outcome::NotFound);
+}
+
+#[test]
+fn a_file_in_place_of_the_parent_folder_is_the_systems_path_not_found_answer() {
+    // The system answers STATUS_OBJECT_PATH_NOT_FOUND for a path through a file, which design 4.1 step 1
+    // lists as not found. No agent can write below such a file, so there is no notice it hides.
+    let scratch = Scratch::new("status-parent-is-file");
+    fs::write(scratch.join("HomeXDR"), b"not a folder").expect("the file is made");
+    let files = files_at(scratch.join("HomeXDR").join("public"));
+    assert_eq!(outcome(&files), Outcome::NotFound);
+}
