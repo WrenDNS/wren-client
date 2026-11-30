@@ -544,7 +544,7 @@ fn a_fresh_running_file_has_no_row_two() {
 }
 
 #[test]
-fn a_stopped_file_shows_its_time_at_any_age() {
+fn a_stopped_file_shows_its_time_at_any_age_in_the_past() {
     let old = doc_with(&[
         ("agent", Some("\"stopped\"")),
         ("written_at", Some("\"2020-01-01T00:00:00Z\"")),
@@ -557,14 +557,6 @@ fn a_stopped_file_shows_its_time_at_any_age() {
     assert_eq!(
         good_lines(&old)[1],
         "The WrenXDR agent on this computer has been stopped since 2020-01-01 00:00."
-    );
-    let future = doc_with(&[
-        ("agent", Some("\"stopped\"")),
-        ("written_at", Some("\"2030-06-01T12:34:56Z\"")),
-    ]);
-    assert_eq!(
-        good_lines(&future)[1],
-        "The WrenXDR agent on this computer has been stopped since 2030-06-01 12:34."
     );
 }
 
@@ -1011,4 +1003,50 @@ fn the_panel_mode_and_the_status_fields_are_set_for_a_live_file() {
             reason: Some("Checking a suspicious download".to_string()),
         })
     );
+}
+
+// ---- Review of step 3: the future side of "stopped" (contract section 4) ----
+
+fn stopped_at(value: &str) -> String {
+    doc_with(&[
+        ("agent", Some("\"stopped\"")),
+        ("written_at", Some(&format!("\"{value}\""))),
+    ])
+}
+
+#[test]
+fn a_stopped_file_more_than_the_window_ahead_of_the_clock_shows_status_unknown() {
+    // The contract's exception is for a file that is old. A time more than 3 minutes ahead of
+    // the reader's clock is "status unknown", whatever `agent` says.
+    for value in [
+        "2026-11-30T09:03:01Z",
+        "2026-11-30T09:03:00.000000001Z",
+        "2030-06-01T12:34:56Z",
+        "9999-12-31T23:59:59Z",
+    ] {
+        let json = stopped_at(value);
+        assert_eq!(good(&json).liveness, Liveness::Unknown, "{value}");
+        assert_eq!(good_lines(&json)[1], "Status unknown.", "{value}");
+    }
+}
+
+#[test]
+fn a_stopped_file_at_or_inside_the_future_edge_still_shows_stopped() {
+    for (value, shown) in [
+        ("2026-11-30T09:03:00Z", "2026-11-30 09:03"),
+        ("2026-11-30T09:00:00Z", "2026-11-30 09:00"),
+        ("2026-11-30T08:00:00Z", "2026-11-30 08:00"),
+        ("1999-01-01T00:00:00Z", "1999-01-01 00:00"),
+    ] {
+        let json = stopped_at(value);
+        assert!(
+            matches!(good(&json).liveness, Liveness::Stopped(_)),
+            "{value}"
+        );
+        assert_eq!(
+            good_lines(&json)[1],
+            format!("The WrenXDR agent on this computer has been stopped since {shown}."),
+            "{value}"
+        );
+    }
 }

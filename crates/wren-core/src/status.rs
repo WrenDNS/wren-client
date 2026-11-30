@@ -180,9 +180,10 @@ pub struct Status {
 pub enum Liveness {
     /// `agent` is `running` and `written_at` is within the window either way of the wall clock.
     Fresh,
-    /// `agent` is `running` but stale or in the future, or `agent` is anything else.
+    /// `agent` is `running` but stale or in the future, `stopped` with a time more than 180 seconds
+    /// ahead of the clock, or `agent` is anything else.
     Unknown,
-    /// `agent` is `stopped`, at any age. Carries `written_at`, which the line shows.
+    /// `agent` is `stopped`, at any age in the past. Carries `written_at`, which the line shows.
     Stopped(UtcTime),
 }
 
@@ -283,21 +284,30 @@ pub fn check(handed: Handed, now: UtcTime) -> Outcome {
     }
 }
 
-/// Whether `written_at` is within the freshness window either way of `now`. Exactly 180 seconds
-/// is fresh; 181 is not.
-pub fn is_fresh(written_at: UtcTime, now: UtcTime) -> bool {
+/// The first and last moments of the freshness window around `now`, 180 seconds either way.
+/// `None` only at the very ends of the clock, where no window fits.
+fn window(now: UtcTime) -> Option<(UtcTime, UtcTime)> {
     let lo = UtcTime::new(
         now.unix_secs().saturating_sub(FRESH_WINDOW_SECS),
         now.subsec_nanos(),
-    );
+    )?;
     let hi = UtcTime::new(
         now.unix_secs().saturating_add(FRESH_WINDOW_SECS),
         now.subsec_nanos(),
-    );
-    match (lo, hi) {
-        (Some(lo), Some(hi)) => lo <= written_at && written_at <= hi,
-        _ => false,
-    }
+    )?;
+    Some((lo, hi))
+}
+
+/// Whether `written_at` is within the freshness window either way of `now`. Exactly 180 seconds
+/// is fresh; 181 is not.
+pub fn is_fresh(written_at: UtcTime, now: UtcTime) -> bool {
+    window(now).is_some_and(|(lo, hi)| lo <= written_at && written_at <= hi)
+}
+
+/// Whether `written_at` is no more than 180 seconds ahead of `now`. The contract excuses a
+/// `stopped` file from the rule for an old time only; a time further ahead is "status unknown".
+fn not_ahead(written_at: UtcTime, now: UtcTime) -> bool {
+    window(now).is_some_and(|(_, hi)| written_at <= hi)
 }
 
 /// Step 8: UTF-8, then JSON with no repeated member name, a top-level object, and nesting within
@@ -382,10 +392,11 @@ fn read_members(json: &Json, now: UtcTime) -> Result<Status, Reason> {
     })
 }
 
-/// Step 10: `stopped` at any age; `running` when fresh; otherwise unknown.
+/// Step 10: `stopped` at any age in the past (not more than 180 seconds ahead of the clock);
+/// `running` when fresh; otherwise unknown.
 fn liveness(agent: &str, written_at: UtcTime, now: UtcTime) -> Liveness {
     match agent {
-        "stopped" => Liveness::Stopped(written_at),
+        "stopped" if not_ahead(written_at, now) => Liveness::Stopped(written_at),
         "running" if is_fresh(written_at, now) => Liveness::Fresh,
         _ => Liveness::Unknown,
     }
