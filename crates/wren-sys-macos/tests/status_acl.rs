@@ -258,21 +258,23 @@ fn a_breaking_entry_is_found_wherever_it_stands_in_a_long_list() {
 }
 
 #[test]
-fn a_hard_link_made_by_a_normal_user_makes_the_file_untrusted_until_it_is_removed() {
+fn a_hard_link_made_by_a_normal_user_leaves_the_status_read_good() {
     needs_root_power!();
     if is_root() {
         eprintln!("skipped: this test needs a normal user");
         return;
     }
     // macOS lets a user link to a file that the user can only read. The link stands in a folder of
-    // the user's own, on the same volume. The status file then has two links (design 4.1 step 5).
+    // the user's own, on the same volume. The status file then has two links. A hard link gives no
+    // write, and the link count is not checked (design 4.1 step 5), so the read stays good.
     let fx = fixture("user-link");
+    assert!(is_good(&fx));
     let link = fx.dir.parent().expect("the scratch folder").join("link");
     if let Err(err) = fs::hard_link(&fx.file, &link) {
         eprintln!("skipped: this system refused the link ({:?})", err.kind());
         return;
     }
-    assert_eq!(outcome(&fx.files), Outcome::Untrusted(Reason::File));
+    assert!(is_good(&fx));
     fs::remove_file(&link).expect("the link is removed");
     assert!(is_good(&fx));
 }

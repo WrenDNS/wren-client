@@ -256,9 +256,11 @@ impl NoticeFiles for MacosNoticeFiles {
                 file: Open::Error,
             };
         };
-        let plain_file_one_link = file_meta.is_file() && file_meta.nlink() == 1;
+        // The link count is not checked (owner decision of 2026-11-30): any user can make a hard
+        // link to a root-owned file here, and a hard link gives no write.
+        let plain_file = file_meta.is_file();
         let owner_ok = system_owned_ok(&file, &file_meta);
-        let read = if plain_file_one_link && owner_ok {
+        let read = if plain_file && owner_ok {
             match read_bounded(file, STATUS_READ_MAX) {
                 Some(bytes) => StatusRead::Bytes(bytes),
                 None => StatusRead::Failed,
@@ -270,7 +272,7 @@ impl NoticeFiles for MacosNoticeFiles {
         Handed {
             folder: Open::Found(folder_facts),
             file: Open::Found(FileFacts {
-                plain_file_one_link,
+                plain_file_one_link: plain_file,
                 owner_ok,
                 read,
             }),

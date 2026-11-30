@@ -205,16 +205,24 @@ fn symlink_in_place_of_the_folder_is_untrusted() {
 }
 
 #[test]
-fn hard_link_to_the_file_is_untrusted() {
+fn hard_link_to_the_file_reads_as_the_file_itself() {
     root_only!();
     let scratch = Scratch::new("hardlink");
     let files = agent_dir(&scratch, &good_bytes(), 0o755, 0o644, 0);
+    let before = outcome(&files);
+    assert!(matches!(before, Outcome::Good(_)), "got {before:?}");
+    // A second link, made by root in another root folder. A hard link gives no write, so the
+    // status file still reads as the file it is: the same answer as before the link.
+    let elsewhere = scratch.join("elsewhere");
+    fs::create_dir(&elsewhere).expect("mkdir");
+    tw::set_mode(&elsewhere, 0o755).expect("mode");
+    tw::chown(&elsewhere, 0).expect("chown");
     tw::hard_link(
         &scratch.join("public/notice.json"),
-        &scratch.join("other.json"),
+        &elsewhere.join("notice.json"),
     )
     .expect("hard link");
-    assert_eq!(outcome(&files), Outcome::Untrusted(Reason::File));
+    assert_eq!(outcome(&files), before);
 }
 
 #[test]
@@ -291,9 +299,9 @@ fn file_replaced_by_rename_while_read_is_always_a_whole_file() {
     // while the writer still writes into it.
     writer.join().expect("writer");
     for result in results {
-        // A read gives a whole file: a good one, or an oversize one. A file replaced between the
-        // open and the link count of the check has no link left, which the one-link test refuses
-        // (design 4.1 step 5). Any other answer would be a mix of two files.
+        // A read gives a whole file: a good one, or an oversize one. A file replaced by a rename
+        // after the open is still read whole, since the handle is the old file and the link count
+        // is not checked (design 4.1 step 5). Any other answer would be a mix of two files.
         assert!(
             matches!(
                 result,

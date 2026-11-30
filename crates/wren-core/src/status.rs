@@ -84,7 +84,8 @@ impl fmt::Debug for Read {
 /// Steps 5 to 7 for the file, as the native layer checked the open handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileFacts {
-    /// True when the file is a regular file, not a link or reparse point, with one link (step 5).
+    /// True when the file is a regular file, not a link or reparse point (step 5). The link count
+    /// is not checked. The field keeps its name from before that change.
     pub plain_file_one_link: bool,
     /// True when the file passed the ownership test (step 6).
     pub owner_ok: bool,
@@ -108,7 +109,7 @@ pub enum Reason {
     Folder,
     /// An ownership test failed, for the folder or the file (steps 3 and 6).
     Owner,
-    /// The file is not a plain regular file with one link (step 5).
+    /// The file is not a plain regular file, not a link or reparse point (step 5).
     File,
     /// More than 8,192 bytes (step 7).
     Size,
