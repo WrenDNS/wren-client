@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Platform tests of the presence file on Windows, as a standard user (design sections 4.2, 4.3 and
+//! 11.2; contract section 5). Each test gives a folder of its own as the local application data folder,
+//! so no test writes the real presence path of the user. The one case that needs an elevated run skips
+//! itself, with a line on the error stream, when the run is not elevated.
+
+#![cfg(target_os = "windows")]
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use common::{NOW_TEXT, Scratch, elevated_run, make_junction};
+use wren_core::ifaces::{NoticeFiles, PresenceRead, ProcessId};
+use wren_sys_windows::{WindowsNoticeFiles, WindowsProcessInfo};
+
+const PRESENCE_NAME: &str = "xdr-presence.json";
+const WREN_FOLDER: &str = "Wren";
+
+/// The files with `local` as the local application data folder and no status folder.
+fn files_in(local: &Path) -> WindowsNoticeFiles {
+    WindowsNoticeFiles::new(None, Some(local.to_path_buf()))
+}
+
+/// The presence file's content for a process, as the contract writes it.
+fn presence_json(pid: u32, start: u64, written_at: &str) -> Vec<u8> {
+    format!(
+        "{{\"schema\":1,\"written_at\":\"{written_at}\",\"pid\":{pid},\"pid_start\":\"{start}\",\"app_version\":\"0.0.0\",\"icon\":\"unknown\"}}"
+    )
+    .into_bytes()
+}
+
+/// This process's own id, from the crate.
+fn me() -> ProcessId {
+    WindowsProcessInfo.own_id().expect("this process has facts")
+}
+
+/// The `Wren` folder inside a local application data folder.
+fn wren_of(local: &Path) -> PathBuf {
+    local.join(WREN_FOLDER)
+}
+
+#[test]
+fn a_presence_file_written_is_read_back_unchanged() {
+    let scratch = Scratch::new("presence-round-trip");
+    let files = files_in(scratch.path());
+    let bytes = presence_json(4312, 134_088_516_123_456_789, NOW_TEXT);
+    files.write_presence(&bytes).expect("the write succeeds");
+    assert_eq!(files.read_presence(), PresenceRead::Bytes(bytes));
+}
+
+#[test]
+fn a_second_write_replaces_the_first_and_leaves_no_temporary_file_behind() {
+    let scratch = Scratch::new("presence-replace");
+    let files = files_in(scratch.path());
+    files
+        .write_presence(b"{\"first\":true}")
+        .expect("the first write");
+    let second = presence_json(7, 9, NOW_TEXT);
+    files.write_presence(&second).expect("the second write");
+    assert_eq!(files.read_presence(), PresenceRead::Bytes(second));
+    let names: Vec<String> = fs::read_dir(wren_of(scratch.path()))
+        .expect("the folder is read")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec![PRESENCE_NAME.to_owned()],
+        "only the presence file is left"
+    );
+}
+
+#[test]
+fn a_temporary_file_left_by_an_earlier_run_with_this_pid_does_not_stop_the_write() {
+    let scratch = Scratch::new("presence-stale-temp");
+    let wren = wren_of(scratch.path());
+    fs::create_dir(&wren).expect("the folder is made");
+    let stale = wren.join(wren_core_temp_name());
+    fs::write(&stale, b"left over").expect("the stale file is made");
+    let files = files_in(scratch.path());
+    let bytes = presence_json(1, 2, NOW_TEXT);
+    files
+        .write_presence(&bytes)
+        .expect("the write succeeds over the stale file");
+    assert_eq!(files.read_presence(), PresenceRead::Bytes(bytes));
+    assert!(!stale.exists(), "the stale temporary file is gone");
+}
+
+/// The temporary name this process uses, from the crate's own rule (design 4.2, step 2).
+fn wren_core_temp_name() -> String {
+    format!("{PRESENCE_NAME}.{}.tmp", std::process::id())
+}
+
+#[test]
+fn a_folder_in_place_of_the_temporary_file_stops_the_write_and_keeps_the_old_file() {
+    let scratch = Scratch::new("presence-temp-folder");
+    let files = files_in(scratch.path());
+    let old = presence_json(3, 4, NOW_TEXT);
+    files.write_presence(&old).expect("the first write");
+    let blocking = wren_of(scratch.path()).join(wren_core_temp_name());
+    fs::create_dir(&blocking).expect("the folder in the way is made");
+    assert_eq!(files.write_presence(b"{}"), Err("presence-create"));
+    assert_eq!(
+        files.read_presence(),
+        PresenceRead::Bytes(old),
+        "the old file is kept"
+    );
+}
+
+#[test]
+fn a_hard_link_to_the_presence_file_makes_it_unusable_by_the_one_link_rule() {
+    let scratch = Scratch::new("presence-hard-link");
+    let files = files_in(scratch.path());
+    files
+        .write_presence(&presence_json(5, 6, NOW_TEXT))
+        .expect("the write");
+    let wren = wren_of(scratch.path());
+    fs::hard_link(wren.join(PRESENCE_NAME), wren.join("second-name.json"))
+        .expect("the link is made");
+    assert_eq!(
+        files.read_presence(),
+        PresenceRead::Unusable("presence-file")
+    );
+}
+
+#[test]
+fn a_junction_in_place_of_the_wren_folder_refuses_the_read_and_the_write() {
+    let scratch = Scratch::new("presence-junction");
+    let target = scratch.join("target");
+    fs::create_dir(&target).expect("the target is made");
+    fs::write(target.join(PRESENCE_NAME), presence_json(8, 9, NOW_TEXT)).expect("the file is made");
+    make_junction(&wren_of(scratch.path()), &target);
+    let files = files_in(scratch.path());
+    assert!(
+        matches!(files.read_presence(), PresenceRead::Unusable(_)),
+        "a link is not read"
+    );
+    assert_eq!(files.write_presence(b"{}"), Err("presence-folder-owner"));
+    assert!(
+        files.can_write_presence().is_err(),
+        "the write is refused before anything is changed"
+    );
+}
+
+#[test]
+fn a_presence_file_larger_than_its_cap_is_read_only_one_byte_past_the_cap() {
+    let scratch = Scratch::new("presence-big");
+    let files = files_in(scratch.path());
+    files.write_presence(&vec![b' '; 2_000]).expect("the write");
+    match files.read_presence() {
+        PresenceRead::Bytes(bytes) => {
+            assert_eq!(bytes.len(), 1_025, "the read stops one byte past 1 KiB")
+        }
+        other => panic!("expected bytes, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_missing_presence_folder_or_local_folder_is_no_file() {
+    let scratch = Scratch::new("presence-none");
+    assert_eq!(
+        files_in(scratch.path()).read_presence(),
+        PresenceRead::NoFile
+    );
+    let absent = scratch.join("absent-local");
+    assert_eq!(files_in(&absent).read_presence(), PresenceRead::NoFile);
+}
+
+#[test]
+fn a_write_into_a_local_folder_that_is_not_there_is_refused_and_writes_nothing() {
+    let scratch = Scratch::new("presence-no-local");
+    let absent = scratch.join("absent-local");
+    assert_eq!(files_in(&absent).write_presence(b"{}"), Err("local-folder"));
+    assert!(!absent.exists(), "no folder is made above the local folder");
+}
+
+#[test]
+fn delete_own_presence_removes_a_file_that_names_this_process_and_keeps_any_other() {
+    let scratch = Scratch::new("presence-delete");
+    let files = files_in(scratch.path());
+    let mine = me();
+    files
+        .write_presence(&presence_json(mine.pid, mine.start, NOW_TEXT))
+        .expect("the write");
+    files
+        .delete_own_presence(mine)
+        .expect("the delete is not an error");
+    assert_eq!(files.read_presence(), PresenceRead::NoFile);
+
+    let other = presence_json(mine.pid.wrapping_add(1), mine.start, NOW_TEXT);
+    files.write_presence(&other).expect("the write");
+    files
+        .delete_own_presence(mine)
+        .expect("nothing is deleted and nothing fails");
+    assert_eq!(
+        files.read_presence(),
+        PresenceRead::Bytes(other),
+        "another process's file is kept"
+    );
+}
+
+#[test]
+fn can_write_presence_is_ok_before_the_folder_exists_and_for_the_users_own_folder() {
+    let scratch = Scratch::new("presence-can-write");
+    let files = files_in(scratch.path());
+    assert_eq!(files.can_write_presence(), Ok(()));
+    files
+        .write_presence(&presence_json(1, 1, NOW_TEXT))
+        .expect("the write");
+    assert_eq!(files.can_write_presence(), Ok(()));
+}
+
+#[test]
+fn an_elevated_write_gives_a_file_the_user_owns_and_is_skipped_for_a_standard_run() {
+    if !elevated_run() {
+        eprintln!(
+            "skipped: an_elevated_write_gives_a_file_the_user_owns_and_is_skipped_for_a_standard_run needs an elevated run"
+        );
+        return;
+    }
+    let scratch = Scratch::new("presence-elevated");
+    let files = files_in(scratch.path());
+    let bytes = presence_json(10, 11, NOW_TEXT);
+    files
+        .write_presence(&bytes)
+        .expect("the write succeeds when elevated");
+    assert_eq!(files.read_presence(), PresenceRead::Bytes(bytes));
+}

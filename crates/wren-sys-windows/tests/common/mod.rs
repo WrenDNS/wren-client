@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Helpers of the Windows platform tests (design section 11.2). Each test makes its files in a folder
+//! of its own under the system's temporary folder, named `wren-test-*`, and removes it when it ends.
+//! No test reads or changes the status folder of the computer: a test gives a folder as a parameter.
+
+#![cfg(target_os = "windows")]
+#![allow(dead_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use wren_core::clock::UtcTime;
+use wren_core::ifaces::NoticeFiles;
+use wren_core::status::{Outcome, check};
+use wren_core::time::parse_utc;
+use wren_sys_windows::{WindowsNoticeFiles, is_elevated};
+
+/// The wall clock the status tests use. The good files are written with the same time.
+pub const NOW_TEXT: &str = "2026-11-30T09:00:00Z";
+
+/// The file name of the status file (contract section 4).
+pub const STATUS_NAME: &str = "notice.json";
+
+/// The fixed wall clock of the status tests.
+pub fn now() -> UtcTime {
+    parse_utc(NOW_TEXT).expect("the test time is valid")
+}
+
+/// Whether this test run is elevated. A test that needs an Administrators- or SYSTEM-owned file skips
+/// itself, with a line on the error stream, when this is false.
+pub fn elevated_run() -> bool {
+    is_elevated()
+}
+
+/// A folder of its own for one test, removed when the test ends.
+pub struct Scratch {
+    path: PathBuf,
+}
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+impl Scratch {
+    /// A new empty folder whose name holds the test's `tag`.
+    pub fn new(tag: &str) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!("wren-test-{}-{n}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("the scratch folder can be made");
+        Self { path }
+    }
+
+    /// The folder's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// A path inside the folder.
+    pub fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A status file of contract schema 1 with the given time and `agent` value.
+pub fn status_bytes(written_at: &str, agent: &str) -> Vec<u8> {
+    wren_testwriter::status_json(written_at, agent)
+}
+
+/// Gives a folder the access list of `sddl` as a protected list, with the system's own parser of the
+/// security descriptor language. Only an elevated run may set the access list of a folder it does not
+/// own, so the callers of this helper check [`elevated_run`] first.
+pub fn set_folder_access(folder: &Path, sddl: &str) {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+
+    let text: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `text` is a NUL-terminated wide string that lives for the call; the system allocates the
+    // descriptor, which is freed below.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text.as_ptr(),
+            1,
+            &mut descriptor,
+            null_mut(),
+        )
+    };
+    assert!(ok != 0, "the access list text must parse");
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut dacl: *mut ACL = null_mut();
+    // SAFETY: `descriptor` is the one the call above made; the out-pointers are valid for the call.
+    let ok =
+        unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) };
+    assert!(ok != 0 && present != 0, "the access list text has a list");
+    let path: Vec<u16> = folder.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `path` is NUL-terminated and lives for the call; `dacl` points into `descriptor`, which is
+    // still alive. No owner or group is set (null).
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null_mut(),
+        )
+    };
+    // SAFETY: `descriptor` was allocated by the system in the call above and is freed once, here.
+    unsafe {
+        LocalFree(descriptor as HLOCAL);
+    }
+    assert_eq!(status, 0, "the access list is set");
+}
+
+/// The status check of the files, at the test's fixed time.
+pub fn outcome(files: &WindowsNoticeFiles) -> Outcome {
+    check(files.read_status(), now())
+}
+
+/// Makes a junction at `link` that points to `target`, with the terminal's own `mklink`. A junction needs
+/// no administrator right. The test fails when the link is not made.
+pub fn make_junction(link: &Path, target: &Path) {
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("cmd runs");
+    assert!(
+        status.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+}
+
+/// Runs `job` on a thread and fails the test when it does not finish within `limit`. A check that blocks
+/// would otherwise hang the test run.
+pub fn finishes_within<T: Send + 'static>(
+    limit: Duration,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(job());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(value) => value,
+        Err(_) => panic!("the job did not finish within {limit:?}"),
+    }
+}
