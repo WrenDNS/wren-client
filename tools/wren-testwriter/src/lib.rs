@@ -7,9 +7,13 @@
 //! The owner and mode steps are Unix calls; on other systems they return an error, so the crate
 //! still builds there for the workspace's checks.
 
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
 
 /// The file name of the status file (contract section 4).
