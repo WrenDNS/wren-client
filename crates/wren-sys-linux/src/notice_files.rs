@@ -238,9 +238,9 @@ impl NoticeFiles for LinuxNoticeFiles {
     /// Writes the presence file: a temporary file made with `O_EXCL` and no link followed, mode
     /// 0600, then a rename over the file (design section 4.2 steps 2 and 3).
     fn write_presence(&self, bytes: &[u8]) -> Result<(), &'static str> {
-        self.can_write_presence()?;
-        let runtime = self.runtime().ok_or("runtime-folder")?;
-        let runtime_dir = open_dir(runtime).map_err(|_| "runtime-folder")?;
+        // One open of the runtime folder, checked on its handle, and every step below is relative
+        // to that handle: nothing between the check and the use goes back to the path.
+        let runtime_dir = self.open_runtime_for_write()?;
         let folder = open_or_make_presence_folder(&runtime_dir)?;
         let tmp = name(&format!("{PRESENCE_NAME}.{}.tmp", std::process::id()))
             .map_err(|_| "presence-name")?;
@@ -303,23 +303,31 @@ impl NoticeFiles for LinuxNoticeFiles {
     /// folder set, absolute, the user's own, mode 0700; and the `wren` folder, when it exists, the
     /// user's own with no group or other bits.
     fn can_write_presence(&self) -> Result<(), &'static str> {
-        if effective_uid() == 0 {
-            return Err("root");
-        }
-        let runtime = self.runtime().ok_or("runtime-folder")?;
-        let runtime_dir = open_dir(runtime).map_err(|_| "runtime-folder")?;
-        let runtime_meta = runtime_dir.metadata().map_err(|_| "runtime-folder")?;
-        let runtime_ok = runtime_meta.is_dir()
-            && runtime_meta.uid() == effective_uid()
-            && runtime_meta.mode() & 0o777 == 0o700;
-        if !runtime_ok {
-            return Err("runtime-folder-mode");
-        }
+        let runtime_dir = self.open_runtime_for_write()?;
         match open_presence_folder(&runtime_dir) {
             Ok(_) => Ok(()),
             // Not made yet: `write_presence` makes it.
             Err(PresenceFolderError::Missing) => Ok(()),
             Err(PresenceFolderError::Refused) => Err("presence-folder-owner"),
+        }
+    }
+}
+
+impl LinuxNoticeFiles {
+    /// Opens the runtime folder for a write and checks it on the open handle (design 4.2): not
+    /// uid 0; the folder set, absolute, a directory that is the user's own with mode 0700.
+    fn open_runtime_for_write(&self) -> Result<File, &'static str> {
+        if effective_uid() == 0 {
+            return Err("root");
+        }
+        let runtime = self.runtime().ok_or("runtime-folder")?;
+        let runtime_dir = open_dir(runtime).map_err(|_| "runtime-folder")?;
+        let meta = runtime_dir.metadata().map_err(|_| "runtime-folder")?;
+        let ok = meta.is_dir() && meta.uid() == effective_uid() && meta.mode() & 0o777 == 0o700;
+        if ok {
+            Ok(runtime_dir)
+        } else {
+            Err("runtime-folder-mode")
         }
     }
 }
