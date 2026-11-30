@@ -277,3 +277,20 @@ fn two_stale_files_after_a_wake_both_write_and_the_later_one_yields_in_the_same_
     // Once the earlier one writes again, the later one yields in the same session.
     assert_eq!(role(&bytes(other_presence(earlier())), &procs), Role::Yield);
 }
+
+#[test]
+fn a_file_naming_our_own_pid_never_makes_the_tray_yield_to_itself() {
+    // The same pid with an earlier start cannot be another live process. If the process table
+    // says it is live, in this session, the tray still must not yield to its own pid: a yield
+    // here would show no notice at all, from a file that no other app wrote.
+    let same_pid_earlier_start = ProcessId {
+        pid: me().pid,
+        start: me().start - 1,
+    };
+    let procs = Procs {
+        live: vec![same_pid_earlier_start],
+        sessions: vec![(me().pid, Some(true))],
+    };
+    let read = bytes(other_presence(same_pid_earlier_start));
+    assert_eq!(role(&read, &procs), Role::Writer);
+}

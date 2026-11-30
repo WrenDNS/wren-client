@@ -53,7 +53,10 @@ pub fn decide(read: &PresenceRead, me: ProcessId, now: UtcTime, procs: &dyn Proc
     if !is_fresh(other.written_at, now) {
         return Role::Writer;
     }
-    if other.process == me {
+    // "Not this process": by identity, and also by `pid` alone. A live process cannot share the
+    // pid of this one, so a file naming this pid is our own, old or reused; yielding to it would
+    // hide the notice from a file no other app wrote.
+    if other.process == me || other.process.pid == me.pid {
         return Role::Writer;
     }
     if !procs.is_live_same_user(other.process) {
