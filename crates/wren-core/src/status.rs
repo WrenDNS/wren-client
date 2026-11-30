@@ -5,6 +5,10 @@
 //! bounded read, and hands in what it found as the values of [`Handed`]. This module runs the
 //! rest of the steps on the bytes it was given. Input from a file is hostile: nothing here
 //! panics, and no index or arithmetic runs on a value taken from the file.
+//!
+//! A log never holds anything from the status file (design section 10.5). So the `Debug` of every
+//! type here that carries file content is written by hand and prints no byte, string or time of
+//! the file: only lengths, counts, and which members are present.
 
 #![deny(
     clippy::indexing_slicing,
@@ -59,12 +63,22 @@ pub struct FolderFacts {
 }
 
 /// The result of the bounded read of step 7.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Read {
     /// The bytes read, at most 8,193 of them. The length is checked here, not by the caller.
     Bytes(Vec<u8>),
     /// The read call failed.
     Failed,
+}
+
+impl fmt::Debug for Read {
+    /// The number of bytes, never the bytes.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bytes(bytes) => write!(f, "Bytes({} bytes)", bytes.len()),
+            Self::Failed => f.write_str("Failed"),
+        }
+    }
 }
 
 /// Steps 5 to 7 for the file, as the native layer checked the open handle.
@@ -153,7 +167,7 @@ pub enum Outcome {
 }
 
 /// The checked content of a good read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Status {
     /// Step 10: whether the file says the agent is running and fresh, stopped, or neither.
     pub liveness: Liveness,
@@ -175,8 +189,26 @@ pub struct Status {
     pub cut_off: Option<CutOff>,
 }
 
+impl fmt::Debug for Status {
+    /// The settings, the counts of the lists and which members are present. No string and no
+    /// time of the file.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Status")
+            .field("liveness", &self.liveness)
+            .field("panel", &self.panel)
+            .field("when_hidden", &self.when_hidden)
+            .field("contact_line", &self.contact_line.is_some())
+            .field("explain_url", &self.explain_url.is_some())
+            .field("recording", &self.recording.len())
+            .field("admin_can", &self.admin_can.len())
+            .field("last_contact", &self.last_contact.is_some())
+            .field("cut_off", &self.cut_off.is_some())
+            .finish()
+    }
+}
+
 /// What step 10 makes of `agent` and `written_at`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Liveness {
     /// `agent` is `running` and `written_at` is within the window either way of the wall clock.
     Fresh,
@@ -185,6 +217,17 @@ pub enum Liveness {
     Unknown,
     /// `agent` is `stopped`, at any age in the past. Carries `written_at`, which the line shows.
     Stopped(UtcTime),
+}
+
+impl fmt::Debug for Liveness {
+    /// The kind, never the file's time.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Fresh => "Fresh",
+            Self::Unknown => "Unknown",
+            Self::Stopped(_) => "Stopped(..)",
+        })
+    }
 }
 
 /// The panel mode from `panel`.
@@ -208,7 +251,7 @@ pub enum WhenHidden {
 }
 
 /// One row of `recording` or `admin_can`, cleaned and cut.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Entry {
     /// The `id`, cleaned and cut at 64 characters.
     pub id: String,
@@ -216,6 +259,15 @@ pub struct Entry {
     pub text: String,
     /// The `state` word, for a `recording` entry in a live panel only.
     pub state: Option<State>,
+}
+
+impl fmt::Debug for Entry {
+    /// The state word's kind only. The id and the text are the file's.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Entry")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The `state` of a recorded sensor.
@@ -230,13 +282,23 @@ pub enum State {
 }
 
 /// The cut-off line of a live panel.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CutOff {
     /// The `since` time, when it is a valid time.
     pub since: Option<UtcTime>,
     /// The reason shown: the rule sentence for `automatic rule`, else the cleaned `reason` when it
     /// is a non-empty string, else none.
     pub reason: Option<String>,
+}
+
+impl fmt::Debug for CutOff {
+    /// Which parts are present, never the time or the reason.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CutOff")
+            .field("since", &self.since.is_some())
+            .field("reason", &self.reason.is_some())
+            .finish()
+    }
 }
 
 /// Runs the checks of design section 4.1 on what the native layer handed in.
@@ -509,7 +571,6 @@ fn depth(value: &Json) -> usize {
 
 /// A parsed JSON value. Numbers keep only whether they are integers, because the file uses one
 /// number, `schema`, and that is an integer.
-#[derive(Debug)]
 pub(crate) enum Json {
     Bool(bool),
     Int(i64),
@@ -519,6 +580,20 @@ pub(crate) enum Json {
     Arr(Vec<Json>),
     /// The members in file order. Names are unique: the parser refuses a repeat.
     Obj(Vec<(String, Json)>),
+}
+
+impl fmt::Debug for Json {
+    /// The kind of the value, never the value: it is file content.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Bool(_) => "Bool",
+            Self::Int(_) => "Int",
+            Self::Other => "Other",
+            Self::Str(_) => "Str",
+            Self::Arr(_) => "Arr",
+            Self::Obj(_) => "Obj",
+        })
+    }
 }
 
 impl<'de> Deserialize<'de> for Json {

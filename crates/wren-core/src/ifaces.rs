@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Interfaces that `wren-core` needs from the system and that the native layer implements.
 
+use std::fmt;
+
 use crate::status::Handed;
 
 /// The local time zone's offset from UTC, as the native layer works it out.
@@ -54,7 +56,9 @@ impl IconState {
 
 /// The presence file as the native layer read it, for the yield rule (design section 4.3). Any
 /// failure to read it is `Unusable`, and the yield rule then shows and writes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` prints the number of bytes, never the bytes (design section 10.5).
+#[derive(Clone, PartialEq, Eq)]
 pub enum PresenceRead {
     /// No file at the path.
     NoFile,
@@ -62,6 +66,16 @@ pub enum PresenceRead {
     Unusable(&'static str),
     /// The bytes read, at most the size cap plus one. The yield rule checks the length again.
     Bytes(Vec<u8>),
+}
+
+impl fmt::Debug for PresenceRead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoFile => f.write_str("NoFile"),
+            Self::Unusable(why) => write!(f, "Unusable({why})"),
+            Self::Bytes(bytes) => write!(f, "Bytes({} bytes)", bytes.len()),
+        }
+    }
 }
 
 /// The files of the notice part (design section 3.3). The native layer implements it per system.

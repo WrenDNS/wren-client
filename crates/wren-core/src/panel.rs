@@ -2,6 +2,9 @@
 //! The panel model (design section 2.3 and the cases of section 2.5): what the menu shows, row by
 //! row, from the read result. A pure function: it makes no OS call and reads no clock. The zone
 //! for the times comes in as a value.
+//!
+//! A row may hold text of the status file, so the `Debug` of [`Row`] prints lengths and never the
+//! words (design section 10.5: a log never holds anything from the status file).
 
 #![deny(
     clippy::indexing_slicing,
@@ -11,13 +14,15 @@
     clippy::panic
 )]
 
+use std::fmt;
+
 use crate::ifaces::LocalTime;
 use crate::status::{CutOff, Entry, Liveness, Outcome, State, Status};
 use crate::texts::text;
 use crate::time::show;
 
 /// One row of the panel.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Row {
     /// A row that does nothing when chosen. Its words are the whole row.
     Text(String),
@@ -28,6 +33,16 @@ pub enum Row {
         /// The checked address from the file.
         url: String,
     },
+}
+
+impl fmt::Debug for Row {
+    /// The kind of the row and its length in characters, never its words or its address.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(words) => write!(f, "Text({} chars)", words.chars().count()),
+            Self::Link { url, .. } => write!(f, "Link({} chars)", url.chars().count()),
+        }
+    }
 }
 
 /// The rows of the panel, top to bottom, for one poll.
