@@ -5,4 +5,6 @@
 
 pub mod clock;
 pub mod ifaces;
+pub mod text;
+pub mod texts;
 pub mod time;
