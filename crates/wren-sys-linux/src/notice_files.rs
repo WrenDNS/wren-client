@@ -70,22 +70,29 @@ impl LinuxNoticeFiles {
     /// (design section 4.4, 5 seconds). A read that misses it reports a read error on the file. The
     /// read goes on in its thread until it returns, and nothing else waits for it.
     pub fn read_status_within(&self, deadline: Duration) -> Handed {
-        let (tx, rx) = mpsc::channel();
         let files = self.clone();
-        let spawned = thread::Builder::new().spawn(move || {
-            // The receiver may have gone after a timeout. Then nobody wants the result.
-            let _ = tx.send(files.read_status());
-        });
-        if spawned.is_err() {
-            return read_error();
-        }
-        rx.recv_timeout(deadline).unwrap_or_else(|_| read_error())
+        within(deadline, move || files.read_status())
     }
 
     /// The runtime folder, when it is set and absolute.
     fn runtime(&self) -> Option<&Path> {
         self.runtime_dir.as_deref().filter(|dir| dir.is_absolute())
     }
+}
+
+/// Runs `job` on a thread and waits at most `deadline` for its answer. A job that misses the
+/// deadline, or a thread that cannot be made, gives a read error. The job goes on in its thread
+/// until it returns, and nothing waits for it.
+fn within(deadline: Duration, job: impl FnOnce() -> Handed + Send + 'static) -> Handed {
+    let (tx, rx) = mpsc::channel();
+    let spawned = thread::Builder::new().spawn(move || {
+        // The receiver may have gone after a timeout. Then nobody wants the result.
+        let _ = tx.send(job());
+    });
+    if spawned.is_err() {
+        return read_error();
+    }
+    rx.recv_timeout(deadline).unwrap_or_else(|_| read_error())
 }
 
 /// A read error on the file, with the folder passing its checks. The status check gives a read
@@ -391,5 +398,34 @@ fn folder_open_failed(err: &io::Error) -> Handed {
             file: Open::Error,
         },
         _ => read_error(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_that_misses_its_deadline_is_a_read_error_and_does_not_hold_the_caller() {
+        let started = std::time::Instant::now();
+        let answer = within(Duration::from_millis(50), || {
+            thread::sleep(Duration::from_secs(3));
+            Handed {
+                folder: Open::NotFound,
+                file: Open::NotFound,
+            }
+        });
+        assert_eq!(answer, read_error());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_read_that_answers_in_time_gives_its_own_answer() {
+        let own = Handed {
+            folder: Open::NotFound,
+            file: Open::NotFound,
+        };
+        let sent = own.clone();
+        assert_eq!(within(Duration::from_secs(5), move || sent), own);
     }
 }
