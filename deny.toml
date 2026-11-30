@@ -47,6 +47,9 @@ ignore = true
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# The workspace's own crates depend on each other by path, with no version. They are never
+# published (`publish = false`), so a path dependency without a version is allowed.
+allow-wildcard-paths = true
 # P0 opens no network socket, so no crate that does so may be in the tree.
 # Tokio's net feature is banned by name in [[bans.features]] below. It also needs mio, which is
 # banned here, so either rule alone stops it.
