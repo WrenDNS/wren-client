@@ -99,8 +99,11 @@ pub enum PresenceStep {
 pub struct Report {
     /// The caller starts a status read now, and passes its result in the next step.
     pub start_read: bool,
-    /// A notice applies (on, or yielded in this session). Blocks quit (design 3.2).
+    /// A notice applies (on, or yielded in this session).
     pub notice_on: bool,
+    /// Quit of the program and the notice's stop are blocked (design 3.2), as
+    /// [`NoticePart::blocks_quit`] says after this step.
+    pub blocks_quit: bool,
     /// The monitoring icon is wanted now: the notice is on and this tray shows it.
     pub icon: bool,
     /// The panel rows, when the icon is wanted. `None` otherwise.
@@ -122,6 +125,8 @@ pub struct NoticePart {
     last_good: Option<Status>,
     /// A read in this run found the file (good or untrusted).
     found_this_run: bool,
+    /// A read in this run has answered, by any result or by missing its deadline.
+    answered: bool,
     /// One not-found answer has kept the display (design 4.1, one more poll).
     kept_once: bool,
     /// Steady time at which the read in flight started.
@@ -150,6 +155,7 @@ impl NoticePart {
             shown: None,
             last_good: None,
             found_this_run: false,
+            answered: false,
             kept_once: false,
             in_flight: None,
             timed_out: false,
@@ -178,9 +184,11 @@ impl NoticePart {
     }
 
     /// Whether Quit of the program and the notice's stop are blocked (design 3.2, O12 A). True
-    /// exactly while [`Self::notice_on`] is.
+    /// while [`Self::notice_on`] is, and also before the first read of this run has answered:
+    /// until then the tray does not know that no notice applies. So it is false only after a
+    /// not-found answer (design 11.1).
     pub fn blocks_quit(&self) -> bool {
-        self.notice_on()
+        self.notice_on() || !self.answered
     }
 
     /// Whether this tray has yielded the notice to another app in this session.
@@ -308,6 +316,7 @@ impl NoticePart {
         Report {
             start_read,
             notice_on: self.notice_on(),
+            blocks_quit: self.blocks_quit(),
             icon: icon_now,
             panel: rows,
             show_notification,
@@ -345,6 +354,7 @@ impl NoticePart {
 
     /// Applies one read result to what the panel shows (design 4.1, 2.5).
     fn apply(&mut self, outcome: Outcome) {
+        self.answered = true;
         match outcome {
             Outcome::NotFound => {
                 // Off at once, unless a read in this run found the file and this is the first

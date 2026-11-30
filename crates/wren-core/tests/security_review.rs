@@ -11,6 +11,7 @@ use wren_core::clock::ManualClock;
 use wren_core::ifaces::{IconState, NoticeFiles};
 use wren_core::panel::Row;
 use wren_core::parts::notice::part::{Env, Input, NoticePart, ReadFeed, Report};
+use wren_core::parts::notice::quit::stops;
 use wren_core::status::Handed;
 
 const MONITORED: &str = "This computer is monitored by WrenXDR for your household's security.";
@@ -93,6 +94,64 @@ fn words(report: &Report) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+// Design 3.2 and 11.1: `blocks_quit` is false only after a not-found answer turned the notice
+// part off. Before the first read has answered, the tray does not know that no notice applies.
+
+#[test]
+fn quit_is_blocked_until_the_first_read_has_answered() {
+    let rig = Rig::new();
+    let mut part = NoticePart::new(me());
+    assert!(part.blocks_quit(), "before the first step");
+    assert!(!stops(part.blocks_quit(), None).quit_program);
+
+    let first = part.step(&rig.env(), Input::idle(IconState::Unknown));
+    assert!(first.start_read);
+    assert!(first.blocks_quit, "while the first read is out");
+    assert!(part.blocks_quit(), "while the first read is out");
+    assert!(!first.notice_on, "no notice is shown before a read says so");
+    assert!(!first.icon);
+
+    rig.later(4);
+    let waiting = part.step(&rig.env(), Input::idle(IconState::Unknown));
+    assert!(waiting.blocks_quit, "the read has not answered yet");
+
+    let answered = part.step(
+        &rig.env(),
+        Input {
+            read: ReadFeed::Came(not_found()),
+            icon: IconState::Unknown,
+            notify: None,
+        },
+    );
+    assert!(
+        !answered.blocks_quit,
+        "a not-found answer says no notice applies"
+    );
+    assert!(!part.blocks_quit());
+    assert!(stops(part.blocks_quit(), None).quit_program);
+}
+
+#[test]
+fn a_first_read_that_never_answers_blocks_quit_before_and_after_its_deadline() {
+    let rig = Rig::new();
+    let mut part = NoticePart::new(me());
+    let first = part.step(&rig.env(), Input::idle(IconState::Unknown));
+    assert!(first.start_read);
+    for _ in 0..4 {
+        rig.later(1);
+        let report = part.step(&rig.env(), Input::idle(IconState::Unknown));
+        assert!(report.blocks_quit && part.blocks_quit());
+    }
+    rig.later(1);
+    let report = part.step(&rig.env(), Input::idle(IconState::Unknown));
+    assert!(
+        report.notice_on,
+        "the deadline passed: a read error, so the notice is on"
+    );
+    assert!(report.blocks_quit && part.blocks_quit());
+    assert_eq!(words(&report), [MONITORED, VERSION]);
 }
 
 // Design 4.1 and 10.6: a read error keeps the detail of a good read while that read is what
