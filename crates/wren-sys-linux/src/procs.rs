@@ -2,22 +2,31 @@
 //! Process facts from `/proc` (design sections 3.4, 4.2, 4.3 and 5.2): whether a process is a live
 //! process of this user with a given start value, and which logind session it is in.
 
-use std::fs;
+use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::Path;
 
 use wren_core::ifaces::{ProcessId, ProcessInfo};
 
+use crate::fsx::{name, open_at, open_dir};
 use crate::system::effective_uid;
 
 /// Most bytes read from a `/proc` file. A stat line and a cgroup file are far shorter.
 const PROC_READ_MAX: u64 = 16_384;
 
-/// Reads a `/proc` file of this process or another, bounded. `None` on any error. The bytes are
-/// not required to be UTF-8: a process name can hold any byte but NUL.
-fn read_proc(path: PathBuf) -> Option<Vec<u8>> {
-    let file = fs::File::open(path).ok()?;
+/// Opens the folder `/proc/<pid>`. The handle stays with the process that had this id at the open:
+/// when that process ends, every read through the handle fails, even if the id is given to a new
+/// process. So the facts read through one handle are the facts of one process.
+fn open_process(pid: u32) -> Option<File> {
+    open_dir(Path::new(&format!("/proc/{pid}"))).ok()
+}
+
+/// Reads the file `file_name` of a process folder, bounded. `None` on any error. The bytes are not
+/// required to be UTF-8: a process name can hold any byte but NUL.
+fn read_in(process: &File, file_name: &str) -> Option<Vec<u8>> {
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW;
+    let file = open_at(process, &name(file_name).ok()?, flags, 0).ok()?;
     let mut buf = Vec::new();
     file.take(PROC_READ_MAX).read_to_end(&mut buf).ok()?;
     Some(buf)
@@ -85,34 +94,38 @@ impl LinuxProcessInfo {
     /// This process's own id and start value, read from `/proc`. `None` when they cannot be read.
     pub fn own_id(&self) -> Option<ProcessId> {
         let pid = std::process::id();
-        let (_, start) = read_stat(pid)?;
+        let (_, start) = read_stat(&open_process(pid)?)?;
         Some(ProcessId { pid, start })
     }
 
     /// The session of process `pid`, from its cgroup. `None` when it cannot be learned.
     fn session_of(&self, pid: u32) -> Option<String> {
-        parse_session(&String::from_utf8_lossy(&read_proc(PathBuf::from(
-            format!("/proc/{pid}/cgroup"),
-        ))?))
+        let cgroup = read_in(&open_process(pid)?, "cgroup")?;
+        parse_session(&String::from_utf8_lossy(&cgroup))
     }
 }
 
-/// The state letter and start value of process `pid`.
-fn read_stat(pid: u32) -> Option<(char, u64)> {
-    parse_stat(&read_proc(PathBuf::from(format!("/proc/{pid}/stat")))?)
+/// The state letter and start value of the process behind an open process folder.
+fn read_stat(process: &File) -> Option<(char, u64)> {
+    parse_stat(&read_in(process, "stat")?)
 }
 
 impl ProcessInfo for LinuxProcessInfo {
     /// True for a process whose stat line gives the start value and whose `/proc` entry is owned by
     /// this user, and that is neither a zombie nor dead. Any error is `false`.
     fn is_live_same_user(&self, id: ProcessId) -> bool {
-        let Some((state, start)) = read_stat(id.pid) else {
+        // One handle for both facts, so the start value and the owner are of the same process even
+        // when the id is given to a new process between the two.
+        let Some(process) = open_process(id.pid) else {
+            return false;
+        };
+        let Some((state, start)) = read_stat(&process) else {
             return false;
         };
         if matches!(state, 'Z' | 'X') || start != id.start {
             return false;
         }
-        match fs::metadata(format!("/proc/{}", id.pid)) {
+        match process.metadata() {
             Ok(meta) => meta.uid() == effective_uid(),
             Err(_) => false,
         }
