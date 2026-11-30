@@ -59,7 +59,7 @@ impl ManualClock {
             secs: state.0.secs.saturating_add(secs),
             nanos: state.0.nanos,
         };
-        state.1 += by;
+        state.1 = state.1.saturating_add(by);
     }
 
     /// Sets the wall clock to `wall` and leaves the steady clock as it is, as a change of the computer's time does.
@@ -114,5 +114,13 @@ mod tests {
         clock.set_wall(at(9_000));
         assert_eq!(clock.wall(), at(9_000));
         assert_eq!(clock.steady(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn advance_by_the_longest_duration_does_not_panic() {
+        let clock = ManualClock::new(at(100));
+        clock.advance(Duration::MAX);
+        clock.advance(Duration::MAX);
+        assert_eq!(clock.steady(), Duration::MAX);
     }
 }

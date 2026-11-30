@@ -57,12 +57,23 @@ pub fn parse_utc(text: &str) -> Option<UtcTime> {
     UtcTime::new(secs, nanos)
 }
 
+/// The first and last moments that show with a four-digit year: 0000-01-01 00:00:00 and
+/// 9999-12-31 23:59:59, in seconds from the epoch.
+const MIN_SHOWN_SECS: i64 = -62_167_219_200;
+const MAX_SHOWN_SECS: i64 = 253_402_300_799;
+
 /// Shows `time` in the local zone as `YYYY-MM-DD HH:MM`, 24-hour. When the local offset cannot
-/// be worked out, shows it in UTC with " UTC" after it.
+/// be worked out, or the local time would not fit in a four-digit year, shows it in UTC with
+/// " UTC" after it. A time outside years 0000 to 9999 is shown as the nearest one inside.
 pub fn show(time: UtcTime, local: &dyn LocalTime) -> String {
-    match local.offset_secs(time.unix_secs()) {
-        Some(offset) => minute_text(time.unix_secs() + i64::from(offset)),
-        None => format!("{} UTC", minute_text(time.unix_secs())),
+    let utc = time.unix_secs().clamp(MIN_SHOWN_SECS, MAX_SHOWN_SECS);
+    let shifted = local
+        .offset_secs(time.unix_secs())
+        .map(|offset| time.unix_secs().saturating_add(i64::from(offset)))
+        .filter(|secs| (MIN_SHOWN_SECS..=MAX_SHOWN_SECS).contains(secs));
+    match shifted {
+        Some(secs) => minute_text(secs),
+        None => format!("{} UTC", minute_text(utc)),
     }
 }
 
@@ -239,6 +250,58 @@ mod tests {
     fn show_of_a_time_before_the_epoch() {
         let t = parse_utc("1969-12-31T23:59:59Z").expect("valid");
         assert_eq!(show(t, &FixedOffset(Some(0))), "1969-12-31 23:59");
+    }
+
+    #[test]
+    fn show_never_panics_on_extreme_times_or_offsets() {
+        for secs in [i64::MAX, i64::MIN, i64::MAX - 1, i64::MIN + 1] {
+            let t = UtcTime::new(secs, 0).expect("valid nanos");
+            for offset in [Some(i32::MAX), Some(i32::MIN), Some(0), None] {
+                let shown = show(t, &FixedOffset(offset));
+                assert!(shown.len() >= 16, "{shown:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn show_keeps_the_year_in_four_digits() {
+        // A local time that would fall outside years 0000 to 9999 is shown in UTC instead.
+        let first = parse_utc("0000-01-01T00:00:00Z").expect("valid");
+        assert_eq!(
+            show(first, &FixedOffset(Some(-3600))),
+            "0000-01-01 00:00 UTC"
+        );
+        let last = parse_utc("9999-12-31T23:30:00Z").expect("valid");
+        assert_eq!(show(last, &FixedOffset(Some(3600))), "9999-12-31 23:30 UTC");
+        assert_eq!(show(last, &FixedOffset(Some(-3600))), "9999-12-31 22:30");
+        assert_eq!(show(first, &FixedOffset(Some(3600))), "0000-01-01 01:00");
+    }
+
+    #[test]
+    fn show_clamps_a_time_that_has_no_four_digit_year() {
+        let far = UtcTime::new(i64::MAX, 0).expect("valid nanos");
+        assert_eq!(show(far, &FixedOffset(None)), "9999-12-31 23:59 UTC");
+        let early = UtcTime::new(i64::MIN, 0).expect("valid nanos");
+        assert_eq!(show(early, &FixedOffset(Some(0))), "0000-01-01 00:00 UTC");
+    }
+
+    #[test]
+    fn no_shape_of_input_panics_the_reader() {
+        let valid = "2026-11-30T09:00:00.123456789+00:00";
+        for end in 0..=valid.len() {
+            let _ = parse_utc(&valid[..end]);
+        }
+        for pos in 0..valid.len() {
+            for glyph in ["\u{E9}", "\u{65E5}", "\u{1F600}", "\u{0}"] {
+                let mut mutated = String::new();
+                mutated.push_str(&valid[..pos]);
+                mutated.push_str(glyph);
+                mutated.push_str(&valid[pos + 1..]);
+                assert_eq!(parse_utc(&mutated), None, "{mutated:?}");
+            }
+        }
+        assert_eq!(parse_utc(&"9".repeat(10_000)), None);
+        assert_eq!(parse_utc("9999-99-99T99:99:99Z"), None);
     }
 
     #[test]
