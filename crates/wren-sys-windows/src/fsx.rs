@@ -27,7 +27,7 @@ use windows_sys::Win32::Foundation::{
     HANDLE, NTSTATUS, STATUS_FILE_IS_A_DIRECTORY, STATUS_NO_SUCH_FILE, STATUS_NOT_A_DIRECTORY,
     STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
     STATUS_OBJECT_PATH_NOT_FOUND, STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_SHARING_VIOLATION,
-    UNICODE_STRING,
+    STATUS_UNSUCCESSFUL, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -156,12 +156,30 @@ pub fn nt_open(
             0,
         )
     };
-    if status != 0 {
-        return Err(status);
+    finish_open(status, handle)
+}
+
+/// The result of an open from its status and the handle the call wrote. Only the status `0` is a plain
+/// success. Another success status (`status >= 0`, such as `STATUS_OPLOCK_BREAK_IN_PROGRESS`, which the
+/// system gives with a valid handle when the open asked not to wait on an oplock) is an error here, and
+/// the handle it gave is closed, so no path keeps a handle it does not use. A failure status gives no
+/// handle.
+fn finish_open(status: NTSTATUS, handle: HANDLE) -> Result<File, NTSTATUS> {
+    if status == 0 && !handle.is_null() {
+        // SAFETY: the call succeeded, so `handle` is a new handle that nothing else holds. The new owner
+        // is the only one that closes it.
+        return Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }));
     }
-    // SAFETY: the call succeeded, so `handle` is a new handle that nothing else holds. The new owner
-    // is the only one that closes it.
-    Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
+    if status >= 0 && !handle.is_null() {
+        // SAFETY: a success status other than 0 still gave a new handle, which nothing else holds. The
+        // owner made here closes it when it goes out of scope.
+        drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+    }
+    Err(if status == 0 {
+        STATUS_UNSUCCESSFUL
+    } else {
+        status
+    })
 }
 
 /// Opens a folder by its absolute path, without following a link at its last part (design 4.1 step 1).
@@ -387,6 +405,22 @@ mod tests {
             Answer::Other,
             "access denied"
         );
+    }
+
+    #[test]
+    fn an_open_gives_a_file_only_for_status_zero_and_a_handle() {
+        // A failure status, or a success with no handle, gives an error and nothing to close.
+        assert_eq!(
+            finish_open(STATUS_OBJECT_NAME_NOT_FOUND, null_mut()).err(),
+            Some(STATUS_OBJECT_NAME_NOT_FOUND)
+        );
+        assert_eq!(
+            finish_open(0, null_mut()).err(),
+            Some(STATUS_UNSUCCESSFUL),
+            "status 0 with no handle is not an open file"
+        );
+        // The oplock break is a success code with a handle: tested with a real oplock in tests/oplock.rs.
+        assert_eq!(finish_open(0x0000_0108, null_mut()).err(), Some(0x108));
     }
 
     #[test]
