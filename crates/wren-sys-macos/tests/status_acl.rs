@@ -4,6 +4,10 @@
 //! root they are made directly. As a normal user the tests make them with `sudo -n` on paths inside
 //! a `wren-test-` folder, which is what the tray meets in a real run: a root-owned file read by a
 //! normal user. A test prints a skip line when `sudo -n` is not allowed.
+//!
+//! The last tests are other things a normal user can try against a root-made status file, or that
+//! root can leave on one: a hard link, an inherit-only entry, a file flag, extended attributes, and
+//! a sparse file.
 
 #![cfg(target_os = "macos")]
 
@@ -11,6 +15,8 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 use common::{
     GENERIC_ALL, GENERIC_WRITE, NOW_TEXT, RootCleanup, Scratch, can_sudo, is_root, make_root_owned,
@@ -249,4 +255,79 @@ fn a_breaking_entry_is_found_wherever_it_stands_in_a_long_list() {
     }
     root_acl_at(&middle.file, 5, breaker);
     assert_eq!(outcome(&middle.files), Outcome::Untrusted(Reason::Owner));
+}
+
+#[test]
+fn a_hard_link_made_by_a_normal_user_makes_the_file_untrusted_until_it_is_removed() {
+    needs_root_power!();
+    if is_root() {
+        eprintln!("skipped: this test needs a normal user");
+        return;
+    }
+    // macOS lets a user link to a file that the user can only read. The link stands in a folder of
+    // the user's own, on the same volume. The status file then has two links (design 4.1 step 5).
+    let fx = fixture("user-link");
+    let link = fx.dir.parent().expect("the scratch folder").join("link");
+    if let Err(err) = fs::hard_link(&fx.file, &link) {
+        eprintln!("skipped: this system refused the link ({:?})", err.kind());
+        return;
+    }
+    assert_eq!(outcome(&fx.files), Outcome::Untrusted(Reason::File));
+    fs::remove_file(&link).expect("the link is removed");
+    assert!(is_good(&fx));
+}
+
+#[test]
+fn an_entry_on_the_folder_that_only_new_files_inherit_is_untrusted() {
+    needs_root_power!();
+    // Such an entry gives no right on the folder itself. The contract's macOS rule has no exception
+    // for it ("no entry may give such a right to anyone but root"), and a file made later would get
+    // the right, so the folder fails.
+    let fx = fixture_with("inherit-only", |dir, _| {
+        common::chmod_acl(dir, "everyone allow add_file,file_inherit,only_inherit");
+    });
+    assert_eq!(outcome(&fx.files), Outcome::Untrusted(Reason::Owner));
+}
+
+#[test]
+fn a_hidden_flag_and_extended_attributes_do_not_change_a_good_read() {
+    needs_root_power!();
+    let fx = fixture_with("flag-xattr", |dir, file| {
+        for (name, value) in [
+            ("com.apple.ResourceFork", "not the status"),
+            ("user.wren-test", "x"),
+        ] {
+            let done = Command::new("/usr/bin/xattr")
+                .args(["-w", name, value])
+                .arg(file)
+                .status()
+                .expect("xattr runs");
+            assert!(done.success(), "xattr -w {name} failed");
+        }
+        for path in [file, dir] {
+            let done = Command::new("/usr/bin/chflags")
+                .arg("hidden")
+                .arg(path)
+                .status()
+                .expect("chflags runs");
+            assert!(done.success(), "chflags hidden failed");
+        }
+    });
+    // The read takes the file's own bytes, not the resource fork's.
+    assert!(is_good(&fx));
+}
+
+#[test]
+fn a_sparse_file_of_a_terabyte_is_over_the_size_cap_and_is_not_read_whole() {
+    needs_root_power!();
+    let fx = fixture_with("sparse", |_, file| {
+        let handle = fs::OpenOptions::new()
+            .write(true)
+            .open(file)
+            .expect("the file opens");
+        handle.set_len(1 << 40).expect("the file is made sparse");
+    });
+    let started = Instant::now();
+    assert_eq!(outcome(&fx.files), Outcome::Untrusted(Reason::Size));
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
