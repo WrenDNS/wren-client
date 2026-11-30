@@ -14,6 +14,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -54,6 +55,13 @@ class Parse(unittest.TestCase):
             cp.parse_denylist("fine\nregex:secret-(unclosed\n")
         self.assertIn("#2", str(ctx.exception))
         self.assertNotIn("secret", str(ctx.exception))
+
+    def test_privacy_regex_warning_is_not_shown(self):
+        # Python warns about some patterns, and on some versions the warning quotes the pattern.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cp.parse_denylist("regex:[[zebra]wombat\n")
+        self.assertEqual(caught, [])
 
     def test_privacy_escaped_spelling_is_found(self):
         pats = cp.parse_denylist(DENYLIST)
@@ -136,6 +144,24 @@ class Scan(unittest.TestCase):
         self.assertIn("./::error::a\\x0ab.md:1: pattern #1", out.splitlines())
         self.assertFalse(any(line.startswith("::") for line in out.splitlines()))
         self.assertNotIn("zebra", out + err)
+
+    def test_privacy_tree_path_that_matches_is_reported_and_withheld(self):
+        self.write("notes/zebra-wombat.md", "clean text\n")
+        self.write("notes/Quokka7.md", "host zebra-wombat\n")
+        self.write("zebra-wombat.bin", "clean", binary=True)
+        subprocess.run(["git", "-C", str(self.root), "add", "notes", "zebra-wombat.bin"], check=True)
+        code, out, err = run(["--root", str(self.root)], {cp.ENV_TEXT: DENYLIST})
+        self.assertEqual(code, 1)
+        lines = out.splitlines()
+        # Two file names hold pattern #1 (one of them a binary file), one holds pattern #2.
+        self.assertEqual(lines.count("<path withheld>: path: pattern #1"), 2)
+        self.assertEqual(lines.count("<path withheld>: path: pattern #2"), 1)
+        self.assertIn("<path withheld>:1: pattern #1", lines)
+        self.assertIn("dirty.md:2: pattern #1", lines)
+        # dirty.md, the two generated files and the three files with a matching name.
+        self.assertIn("in 6 file(s)", err)
+        for needle in ("zebra", "wombat", "quokka", "Quokka"):
+            self.assertNotIn(needle, out + err)
 
     def test_privacy_extra_dir(self):
         self.write("build/out.txt", "zebra-wombat\n")

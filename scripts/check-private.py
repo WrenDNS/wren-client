@@ -30,7 +30,10 @@ expression or an escaped string (each dot written as backslash-dot) is still fou
 
 A hit is reported as `path:line: pattern #N`, where N is the 1-based position of the pattern
 among the loaded patterns (comments and blank lines are not counted). The pattern and the
-matched text are never printed, so the report can sit in a public CI log.
+matched text are never printed, so the report can sit in a public CI log. A file's path is
+matched too, also for a binary file. A path that matches is reported as
+`<path withheld>: path: pattern #N`, and the hits inside that file as
+`<path withheld>:line: pattern #N`, because the path can itself be the private string.
 
 With `--history` the script scans the repository's history instead of the working tree (the two
 modes are run separately; `--extra` does not apply to `--history`). It reads, from every ref
@@ -109,6 +112,7 @@ import re
 import secrets
 import subprocess
 import sys
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -179,7 +183,10 @@ def parse_denylist(text: str, start: int = 1) -> list[re.Pattern[str]]:
             if not source:
                 raise DenylistError(f"pattern #{index} is an empty regex")
             try:
-                patterns.append(re.compile(source))
+                # A warning from the regex compiler can quote the pattern, so none is shown.
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    patterns.append(re.compile(source))
             except re.error:
                 # The re.error text quotes the pattern, so it is not passed on.
                 raise DenylistError(f"pattern #{index} is not a valid regular expression") from None
@@ -270,15 +277,22 @@ def scan_text(text: str, patterns: list[re.Pattern[str]]) -> list[tuple[int, int
     return hits
 
 
-def scan(root: Path, files: list[str], patterns: list[re.Pattern[str]]) -> list[str]:
+def scan(root: Path, files: list[str], patterns: list[re.Pattern[str]]) -> tuple[list[str], int]:
+    """The report lines and the number of files with a hit. A path is matched too (a binary
+    file's as well). A path that matches is reported and never printed."""
     report: list[str] = []
+    files_hit = 0
     for rel in files:
+        path_hits = sorted({index for _, index in scan_text(rel, patterns)})
+        shown = WITHHELD if path_hits else safe_text(rel)
+        lines = [f"{shown}: path: pattern #{index}" for index in path_hits]
         text = read_text(root / rel)
-        if text is None:
-            continue
-        for lineno, index in scan_text(text, patterns):
-            report.append(safe_line(f"{safe_text(rel)}:{lineno}: pattern #{index}"))
-    return report
+        if text is not None:
+            lines += [f"{shown}:{lineno}: pattern #{index}" for lineno, index in scan_text(text, patterns)]
+        if lines:
+            files_hit += 1
+            report += [safe_line(line) for line in lines]
+    return report, files_hit
 
 
 # User configuration that could change what git prints, pinned for every run (see the docstring).
@@ -738,12 +752,12 @@ def main(argv: list[str] | None = None, env: dict[str, str] | None = None) -> in
     except DenylistError as err:
         print(f"check-private: {err}", file=sys.stderr)
         return 2
-    report = scan(root, files, patterns)
+    report, files_hit = scan(root, files, patterns)
     if report:
         print("\n".join(safe_line(line) for line in report))
         print(
-            f"check-private: {len(report)} hit(s) in {len({r.rsplit(':', 2)[0] for r in report})}"
-            f" file(s) against {len(patterns)} pattern(s); generalize them (see CONTRIBUTING.md)",
+            f"check-private: {len(report)} hit(s) in {files_hit}"
+            f" file(s) against {len(patterns)} pattern(s); the numbers are the denylist's",
             file=sys.stderr,
         )
         return 1
