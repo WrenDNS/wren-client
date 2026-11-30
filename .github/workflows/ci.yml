@@ -55,9 +55,9 @@ jobs:
         run: python3 scripts/check-spdx.py
 
       # The list comes from a repository secret, through the environment. It is never printed.
-      # Pushes and pull requests from this repository's own branches require it.
+      # Pushes to the repository itself and pull requests from its own branches require it.
       - name: Privacy scan, list required
-        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        if: (github.event_name == 'push' && !github.event.repository.fork) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         env:
           WREN_CLIENT_PRIVACY_DENYLIST_TEXT: ${{ secrets.WREN_CLIENT_PRIVACY_DENYLIST }}
         run: python3 scripts/check-private.py --require
@@ -66,6 +66,11 @@ jobs:
       # "skipped".
       - name: Privacy scan, pull request from a fork
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: python3 scripts/check-private.py
+
+      # A push inside a fork gets no secrets either, so it runs the scan without the list too.
+      - name: Privacy scan, push inside a fork
+        if: github.event_name == 'push' && github.event.repository.fork
         run: python3 scripts/check-private.py
 
       - name: Dependency checks (licences, advisories, bans, sources)
