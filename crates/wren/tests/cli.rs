@@ -50,3 +50,24 @@ fn with_no_status_folder_print_shows_nothing_and_check_says_not_found() {
     );
     assert!(text.contains("Status folder: /run/homexdr"));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_write_to_the_terminal_is_not_a_panic() {
+    if std::path::Path::new("/run/homexdr").exists() {
+        eprintln!("skipped: /run/homexdr exists on this computer and is not touched by tests");
+        return;
+    }
+    let Ok(full) = std::fs::OpenOptions::new().write(true).open("/dev/full") else {
+        eprintln!("skipped: /dev/full is not there");
+        return;
+    };
+    let out = Command::new(env!("CARGO_BIN_EXE_wren"))
+        .arg("--check")
+        .stdout(full)
+        .output()
+        .expect("the program runs");
+    // Every write fails with "no space left". The exit code is still the read's: not found.
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
+}

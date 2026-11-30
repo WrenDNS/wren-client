@@ -28,30 +28,78 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
-    use std::process::ExitCode;
-
-    use wren_core::clock::Clock;
+/// What the two commands print, made from the result of a read. Nothing here touches the system,
+/// so the tests run on every system. A string from the status file reaches this code only through
+/// the panel rows, which wren-core has cleaned (design section 4.1).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod render {
+    use wren_core::ifaces::LocalTime;
     use wren_core::panel::{Row, panel};
-    use wren_core::parts::notice::part::READ_DEADLINE;
-    use wren_core::status::{Outcome, check};
+    use wren_core::status::Outcome;
     use wren_core::texts::text;
-    use wren_sys_linux::{
-        LinuxLocalTime, LinuxNoticeFiles, STATUS_DIR, SystemClock, effective_uid,
-    };
-
-    /// The version of the program, as the panel's version row shows it.
-    const VERSION: &str = env!("CARGO_PKG_VERSION");
 
     /// The reason code `--check` prints for a read error. A read error carries no reason of its own
-    /// (design section 10.5), so this one is the program's.
-    const READ_ERROR_CODE: &str = "status.read";
+    /// in wren-core (design section 10.5), so this one is the program's.
+    pub const READ_ERROR_CODE: &str = "status.read";
 
     /// The words of `id` from the text table, with `placeholder` replaced by `value`.
     fn words(id: &str, placeholder: &str, value: &str) -> String {
         text(id).unwrap_or(id).replace(placeholder, value)
     }
+
+    /// The lines of `wren --check` and its exit code (design sections 5.5 and 16.6): the elevated
+    /// line first when `elevated`, then the result line, then the status folder.
+    pub fn check_lines(outcome: &Outcome, elevated: bool, folder: &str) -> (Vec<String>, u8) {
+        let mut lines = Vec::new();
+        if elevated {
+            lines.push(words("check.elevated", "", ""));
+        }
+        let (line, code) = match outcome {
+            Outcome::Good(_) => (words("check.good", "", ""), 0),
+            Outcome::NotFound => (words("check.not-found", "", ""), 1),
+            Outcome::Untrusted(reason) => (words("check.untrusted", "<code>", reason.code()), 2),
+            Outcome::ReadError => (words("check.read-error", "<code>", READ_ERROR_CODE), 3),
+        };
+        lines.push(line);
+        lines.push(words("check.folder", "<path>", folder));
+        (lines, code)
+    }
+
+    /// The lines of `wren --print`: the panel rows the tray would show, or `None` when no notice
+    /// applies (not found).
+    pub fn print_lines(
+        outcome: &Outcome,
+        local: &dyn LocalTime,
+        version: &str,
+    ) -> Option<Vec<String>> {
+        let rows = panel(outcome, local, version, None)?;
+        Some(
+            rows.into_iter()
+                .map(|row| match row {
+                    Row::Text(line) => line,
+                    Row::Link { label, url } => format!("{label}: {url}"),
+                })
+                .collect(),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::io::{self, Write};
+    use std::process::ExitCode;
+
+    use wren_core::clock::Clock;
+    use wren_core::parts::notice::part::READ_DEADLINE;
+    use wren_core::status::{Outcome, check};
+    use wren_sys_linux::{
+        LinuxLocalTime, LinuxNoticeFiles, STATUS_DIR, SystemClock, effective_uid,
+    };
+
+    use crate::render::{check_lines, print_lines};
+
+    /// The version of the program, as the panel's version row shows it.
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
 
     /// One status read at the system folder, checked at the wall clock of this moment.
     fn read_now() -> Outcome {
@@ -60,36 +108,35 @@ mod linux {
         check(files.read_status_within(READ_DEADLINE), clock.wall())
     }
 
-    /// `wren --print`: the panel rows the tray would show, or nothing when no notice applies.
-    pub fn print_panel() -> ExitCode {
-        let outcome = read_now();
-        let Some(rows) = panel(&outcome, &LinuxLocalTime, VERSION, None) else {
-            // Not found: the tray shows no notice, so there is nothing to print.
-            return ExitCode::from(1);
-        };
-        for row in rows {
-            match row {
-                Row::Text(line) => println!("{line}"),
-                Row::Link { label, url } => println!("{label}: {url}"),
+    /// Writes the lines to the terminal. A failed write (a closed pipe, a full disk) stops the
+    /// output and is not a panic; the exit code still says what the read found.
+    fn emit(lines: &[String]) {
+        let mut out = io::stdout().lock();
+        for line in lines {
+            if writeln!(out, "{line}").is_err() {
+                return;
             }
         }
-        ExitCode::SUCCESS
+        let _ = out.flush();
+    }
+
+    /// `wren --print`: the panel rows the tray would show, or nothing when no notice applies.
+    pub fn print_panel() -> ExitCode {
+        match print_lines(&read_now(), &LinuxLocalTime, VERSION) {
+            Some(lines) => {
+                emit(&lines);
+                ExitCode::SUCCESS
+            }
+            // Not found: the tray shows no notice, so there is nothing to print.
+            None => ExitCode::from(1),
+        }
     }
 
     /// `wren --check`: the result of the checks, the reason code, and the status folder. The exit
     /// code is 0 for a good read, 1 for not found, 2 for an untrusted read and 3 for a read error.
     pub fn run_check() -> ExitCode {
-        if effective_uid() == 0 {
-            println!("{}", words("check.elevated", "", ""));
-        }
-        let (line, code) = match read_now() {
-            Outcome::Good(_) => (words("check.good", "", ""), 0),
-            Outcome::NotFound => (words("check.not-found", "", ""), 1),
-            Outcome::Untrusted(reason) => (words("check.untrusted", "<code>", reason.code()), 2),
-            Outcome::ReadError => (words("check.read-error", "<code>", READ_ERROR_CODE), 3),
-        };
-        println!("{line}");
-        println!("{}", words("check.folder", "<path>", STATUS_DIR));
+        let (lines, code) = check_lines(&read_now(), effective_uid() == 0, STATUS_DIR);
+        emit(&lines);
         ExitCode::from(code)
     }
 }
@@ -111,4 +158,141 @@ fn print_panel() -> ExitCode {
 fn run_check() -> ExitCode {
     eprintln!("wren --check needs the native layer of this system, which this build does not have");
     ExitCode::from(NO_NATIVE_LAYER)
+}
+
+#[cfg(test)]
+mod tests {
+    use wren_core::ifaces::LocalTime;
+    use wren_core::status::{FileFacts, FolderFacts, Handed, Open, Outcome, Read, Reason, check};
+    use wren_core::time::parse_utc;
+
+    use crate::render::{check_lines, print_lines};
+
+    const NOW: &str = "2026-11-30T09:00:00Z";
+    const FOLDER: &str = "/run/homexdr";
+
+    struct Utc;
+    impl LocalTime for Utc {
+        fn offset_secs(&self, _unix_secs: i64) -> Option<i32> {
+            Some(0)
+        }
+    }
+
+    fn outcome_of(bytes: &[u8]) -> Outcome {
+        let handed = Handed {
+            folder: Open::Found(FolderFacts {
+                plain_dir: true,
+                owner_ok: true,
+            }),
+            file: Open::Found(FileFacts {
+                plain_file_one_link: true,
+                owner_ok: true,
+                read: Read::Bytes(bytes.to_vec()),
+            }),
+        };
+        check(handed, parse_utc(NOW).expect("time"))
+    }
+
+    /// Every character of `text` as a JSON `\u` escape, so a control character can sit in a string.
+    fn escaped(text: &str) -> String {
+        text.chars()
+            .map(|c| format!("\\u{:04x}", c as u32))
+            .collect()
+    }
+
+    /// A good file whose strings hold an escape, a bell, a line break and a right-to-left
+    /// override, and whose explain_url is refused.
+    fn hostile_file() -> Vec<u8> {
+        let contact = escaped("Ask \u{1b}[31mDad\u{7}\n\u{202e}evil");
+        let text = escaped("Programs\u{1b}]0;x\u{7} run");
+        let reason = escaped("why\u{1b}[2J\r\u{2028}now");
+        format!(
+            "{{\"schema\":1,\"product\":\"WrenXDR\",\"written_at\":\"{NOW}\",\"agent\":\"running\",\
+             \"notice\":{{\"text_id\":\"monitored-1\",\"contact_line\":\"{contact}\",\
+             \"explain_url\":\"https://x.example.test/a b\"}},\"panel\":\"live\",\
+             \"when_hidden\":\"notify_and_report\",\
+             \"recording\":[{{\"id\":\"process\",\"text\":\"{text}\",\"state\":\"running\"}}],\
+             \"admin_can\":[],\"last_contact\":\"{NOW}\",\
+             \"network\":{{\"cut_off\":true,\"by\":\"administrator\",\"reason\":\"{reason}\"}}}}"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn print_writes_only_clean_text_for_a_hostile_file() {
+        let outcome = outcome_of(&hostile_file());
+        assert!(matches!(outcome, Outcome::Good(_)), "{outcome:?}");
+        let lines = print_lines(&outcome, &Utc, "0.0.0").expect("a panel");
+        let all = lines.join("\n");
+        assert!(all.contains("Dad"), "the cleaned text is shown: {all:?}");
+        for line in &lines {
+            let bad = |c: char| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    )
+            };
+            assert!(
+                !line.chars().any(bad),
+                "a control or bidi character reached the terminal: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn print_of_not_found_is_nothing_and_of_an_untrusted_file_is_the_fixed_sentence() {
+        assert!(print_lines(&Outcome::NotFound, &Utc, "0.0.0").is_none());
+        let lines = print_lines(&Outcome::Untrusted(Reason::Owner), &Utc, "0.0.0").expect("rows");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("monitored by WrenXDR"))
+        );
+        assert!(!lines.iter().any(|line| line.contains("status.owner")));
+    }
+
+    #[test]
+    fn check_prints_exactly_the_lines_of_16_6_and_the_exit_codes_of_5_5() {
+        let (lines, code) = check_lines(&outcome_of(&hostile_file()), false, FOLDER);
+        assert_eq!(code, 0);
+        assert_eq!(
+            lines,
+            [
+                "The monitoring status file is present and passed every check. Wren shows the full notice.",
+                "Status folder: /run/homexdr"
+            ]
+        );
+        let (lines, code) = check_lines(&Outcome::NotFound, false, FOLDER);
+        assert_eq!(code, 1);
+        assert_eq!(
+            lines[0],
+            "There is no monitoring status file on this computer. Wren shows no notice."
+        );
+        let (lines, code) = check_lines(&Outcome::Untrusted(Reason::Owner), false, FOLDER);
+        assert_eq!(code, 2);
+        assert_eq!(
+            lines[0],
+            "The monitoring status file failed a check (status.owner). Wren shows the monitoring sentence alone."
+        );
+        let (lines, code) = check_lines(&Outcome::ReadError, false, FOLDER);
+        assert_eq!(code, 3);
+        assert_eq!(
+            lines[0],
+            "The monitoring status file could not be read (status.read). Wren shows the monitoring sentence, with the last good detail if it has one."
+        );
+        assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn check_prints_the_elevated_line_first_and_nothing_from_the_file() {
+        let (lines, _) = check_lines(&outcome_of(&hostile_file()), true, FOLDER);
+        assert_eq!(
+            lines[0],
+            "This check runs with administrator rights. It only reads, but run it from a normal prompt by its full path, as Wren's readme says."
+        );
+        assert_eq!(lines.len(), 3);
+        let all = lines.join("\n");
+        assert!(!all.contains("Dad") && !all.contains("Programs") && !all.contains("example"));
+    }
 }
