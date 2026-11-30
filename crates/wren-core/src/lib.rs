@@ -1,0 +1,2 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Logic and texts of the Wren tray. This crate makes no OS call and does no I/O.
