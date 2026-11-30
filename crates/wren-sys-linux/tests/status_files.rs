@@ -315,3 +315,50 @@ fn a_folder_that_fails_its_checks_is_not_asked_for_its_file() {
         );
     }
 }
+
+#[test]
+fn a_folder_in_place_of_the_file_is_untrusted() {
+    root_only!();
+    let scratch = Scratch::new("dir-as-file");
+    let files = agent_dir(&scratch, &good_bytes(), 0o755, 0o644, 0);
+    let file = scratch.join("homexdr/notice.json");
+    fs::remove_file(&file).expect("remove");
+    fs::create_dir(&file).expect("mkdir");
+    assert_eq!(outcome(&files), Outcome::Untrusted(Reason::File));
+}
+
+#[test]
+fn a_plain_file_in_place_of_the_folder_is_untrusted() {
+    root_only!();
+    let scratch = Scratch::new("file-as-folder");
+    fs::write(scratch.join("homexdr"), good_bytes()).expect("file");
+    let files = LinuxNoticeFiles::new(scratch.join("homexdr"), None);
+    assert_eq!(outcome(&files), Outcome::Untrusted(Reason::Folder));
+}
+
+#[test]
+fn a_device_node_in_place_of_the_file_is_untrusted_and_never_read() {
+    root_only!();
+    let scratch = Scratch::new("device");
+    let files = agent_dir(&scratch, &good_bytes(), 0o755, 0o644, 0);
+    let file = scratch.join("homexdr/notice.json");
+    fs::remove_file(&file).expect("remove");
+    if tw::char_device(&file).is_err() {
+        eprintln!("skipped: this container cannot make a device node");
+        return;
+    }
+    let result = finishes_within(Duration::from_secs(10), move || outcome(&files));
+    assert_eq!(result, Outcome::Untrusted(Reason::File));
+}
+
+#[test]
+fn posix_access_list_that_gives_a_user_write_on_the_folder_is_untrusted() {
+    root_only!();
+    let scratch = Scratch::new("acl-folder");
+    let files = agent_dir(&scratch, &good_bytes(), 0o755, 0o644, 0);
+    if tw::grant_acl(&scratch.join("homexdr"), USER_UID, "rwx").is_err() {
+        eprintln!("skipped: setfacl is not available");
+        return;
+    }
+    assert_eq!(outcome(&files), Outcome::Untrusted(Reason::Owner));
+}

@@ -116,3 +116,13 @@ fn run(program: &str, args: &[&std::ffi::OsStr]) -> io::Result<()> {
         Err(io::Error::other(format!("{program} failed")))
     }
 }
+
+/// Makes a character device node at `path` with the major and minor numbers of `/dev/null`
+/// (1 and 3), with the system's `mknod` command. Needs root.
+#[cfg(unix)]
+pub fn char_device(path: &Path) -> io::Result<()> {
+    run(
+        "mknod",
+        &[path.as_os_str(), "c".as_ref(), "1".as_ref(), "3".as_ref()],
+    )
+}
