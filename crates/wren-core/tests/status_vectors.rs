@@ -1005,6 +1005,208 @@ fn the_panel_mode_and_the_status_fields_are_set_for_a_live_file() {
     );
 }
 
+// ---- Review of step 3: the order of the steps, rule by rule ----
+
+fn folder_ok() -> Open<FolderFacts> {
+    Open::Found(FolderFacts {
+        plain_dir: true,
+        owner_ok: true,
+    })
+}
+
+fn file_with(plain: bool, owner_ok: bool, bytes: Vec<u8>) -> Open<FileFacts> {
+    Open::Found(FileFacts {
+        plain_file_one_link: plain,
+        owner_ok,
+        read: Read::Bytes(bytes),
+    })
+}
+
+#[test]
+fn step_2_runs_before_step_3_and_both_before_the_file_is_looked_at() {
+    let both_fail = Handed {
+        folder: Open::Found(FolderFacts {
+            plain_dir: false,
+            owner_ok: false,
+        }),
+        file: file_with(true, true, base().into_bytes()),
+    };
+    assert_eq!(check(both_fail, now()), Outcome::Untrusted(Reason::Folder));
+    // A good file in a folder that fails is never read as good.
+    let bad_owner = Handed {
+        folder: Open::Found(FolderFacts {
+            plain_dir: true,
+            owner_ok: false,
+        }),
+        file: file_with(true, true, base().into_bytes()),
+    };
+    assert_eq!(check(bad_owner, now()), Outcome::Untrusted(Reason::Owner));
+}
+
+#[test]
+fn step_5_runs_before_step_6_and_both_before_the_size_and_the_content() {
+    let both_fail = Handed {
+        folder: folder_ok(),
+        file: file_with(false, false, base().into_bytes()),
+    };
+    assert_eq!(check(both_fail, now()), Outcome::Untrusted(Reason::File));
+    let big = padded(8_193);
+    let link_and_big = Handed {
+        folder: folder_ok(),
+        file: file_with(false, true, big.clone()),
+    };
+    assert_eq!(check(link_and_big, now()), Outcome::Untrusted(Reason::File));
+    let owner_and_big = Handed {
+        folder: folder_ok(),
+        file: file_with(true, false, big),
+    };
+    assert_eq!(
+        check(owner_and_big, now()),
+        Outcome::Untrusted(Reason::Owner)
+    );
+    // A perfect document in a file that fails step 6 is never read as good.
+    let owner_and_good = Handed {
+        folder: folder_ok(),
+        file: file_with(true, false, base().into_bytes()),
+    };
+    assert_eq!(
+        check(owner_and_good, now()),
+        Outcome::Untrusted(Reason::Owner)
+    );
+}
+
+#[test]
+fn step_7_runs_before_step_8_and_step_8_before_step_9() {
+    let mut bad_utf8 = padded(8_193);
+    bad_utf8.insert(3, 0xFF);
+    assert_eq!(check_bytes(&bad_utf8), Outcome::Untrusted(Reason::Size));
+    // Not UTF-8 beats a wrong schema, a duplicate and a wrong product.
+    let mut bytes = doc_with(&[("schema", Some("2"))]).into_bytes();
+    bytes.insert(10, 0xFF);
+    assert_eq!(check_bytes(&bytes), Outcome::Untrusted(Reason::Utf8));
+    // A duplicate beats a wrong schema.
+    let dup_and_schema = format!(
+        "{{\"schema\":2,\"schema\":2,{}",
+        &doc_with(&[("schema", None)])[1..]
+    );
+    assert_eq!(untrusted(&dup_and_schema), Reason::Duplicate);
+    // A document that fails step 9 shows nothing, whatever `agent` says (step 10 never runs).
+    let stopped_bad_time = doc_with(&[
+        ("agent", Some("\"stopped\"")),
+        ("written_at", Some("\"yesterday\"")),
+    ]);
+    assert_eq!(untrusted(&stopped_bad_time), Reason::WrittenAt);
+    let stopped_bad_schema = doc_with(&[("agent", Some("\"stopped\"")), ("schema", Some("2"))]);
+    assert_eq!(untrusted(&stopped_bad_schema), Reason::Schema);
+}
+
+#[test]
+fn a_byte_order_mark_or_a_second_document_is_untrusted() {
+    let mut with_mark = vec![0xEF, 0xBB, 0xBF];
+    with_mark.extend(base().into_bytes());
+    assert_eq!(check_bytes(&with_mark), Outcome::Untrusted(Reason::Json));
+    assert_eq!(untrusted(&format!("{}{}", base(), base())), Reason::Json);
+}
+
+#[test]
+fn a_repeated_name_written_with_an_escape_is_still_a_repeat() {
+    let backslash = char::from(92u8);
+    let json = edit(
+        "\"agent\":\"running\"",
+        &format!("\"agent\":\"running\",\"ag{backslash}u0065nt\":\"stopped\""),
+    );
+    assert_eq!(untrusted(&json), Reason::Duplicate);
+}
+
+// ---- Review of step 3: nothing from a file reaches a row uncleaned ----
+
+fn escaped(codes: &[u32]) -> String {
+    let backslash = char::from(92u8);
+    codes
+        .iter()
+        .map(|code| format!("{backslash}u{code:04x}"))
+        .collect()
+}
+
+fn is_cleaned(row: &str) -> bool {
+    !row.chars().any(wren_core::text::is_replaced)
+}
+
+#[test]
+fn no_row_of_any_panel_holds_a_control_or_bidirectional_character() {
+    let mut codes: Vec<u32> = (0..=0x1F).chain(0x7F..=0x9F).collect();
+    codes.extend([
+        0x2028, 0x2029, 0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066,
+        0x2067, 0x2068, 0x2069,
+    ]);
+    // JSON does not allow a bare control character, so each goes in as an escape. Each member
+    // that can reach a row gets the same hostile text between two words.
+    let hostile = format!("a{}b<c>&d", escaped(&codes));
+    let json = format!(
+        "{{\"schema\":1,\"product\":\"WrenXDR\",\"written_at\":\"2026-11-30T09:00:00Z\",\"agent\":\"running\",\"notice\":{{\"text_id\":\"{h}\",\"contact_line\":\"{h}\",\"explain_url\":\"https://x.test/{h}\"}},\"panel\":\"live\",\"when_hidden\":\"notify_and_report\",\"admin_can\":[{{\"id\":\"{h}\",\"text\":\"{h}\"}}],\"recording\":[{{\"id\":\"{h}\",\"text\":\"{h}\",\"state\":\"running\"}}],\"last_contact\":\"2026-11-30T08:59:34Z\",\"network\":{{\"cut_off\":true,\"by\":\"{h}\",\"reason\":\"{h}\",\"since\":\"2026-11-30T06:02:11Z\"}}}}",
+        h = hostile
+    );
+    let status = good(&json);
+    let outcome = Outcome::Good(Box::new(status.clone()));
+    for last_good in [None, Some(&status)] {
+        for outcome in [&outcome, &Outcome::ReadError] {
+            let rows = lines(outcome, last_good);
+            assert!(rows.iter().all(|row| is_cleaned(row)), "{rows:?}");
+            if last_good.is_some() || matches!(outcome, Outcome::Good(_)) {
+                assert!(rows.iter().any(|row| row.contains("a b<c>&d")), "{rows:?}");
+            }
+        }
+    }
+    // The link had a control character inside it, so it is refused, not shown.
+    assert!(status.explain_url.is_none());
+}
+
+#[test]
+fn a_link_with_a_control_character_only_at_an_end_is_shown_cleaned() {
+    let json = edit(
+        "https://xdr.example.test/notice",
+        &format!(
+            "{0}u000ahttps://xdr.example.test/notice{0}u0009",
+            char::from(92u8)
+        ),
+    );
+    let status = good(&json);
+    assert_eq!(
+        status.explain_url.as_deref(),
+        Some("https://xdr.example.test/notice")
+    );
+}
+
+// ---- Review of step 3: the earlier good read is used only after a read error ----
+
+#[test]
+fn an_earlier_good_read_is_never_used_for_an_untrusted_or_not_found_answer() {
+    let earlier = good(&base());
+    let untrusted = check_text("{");
+    assert_eq!(
+        lines(&untrusted, Some(&earlier)),
+        vec![MONITORED.to_string(), VERSION.to_string()]
+    );
+    assert!(panel(&Outcome::NotFound, &zone(), VERSION, Some(&earlier)).is_none());
+    // A good read ignores the earlier one.
+    let now_good = Outcome::Good(Box::new(good(&doc_with(&[(
+        "panel",
+        Some("\"notice_only\""),
+    )]))));
+    let rows = lines(&now_good, Some(&earlier));
+    assert!(!rows.iter().any(|row| row.starts_with("Network cut off")));
+}
+
+#[test]
+fn a_read_error_after_a_notice_only_read_keeps_its_smaller_panel() {
+    let earlier = good(&doc_with(&[("panel", Some("\"notice_only\""))]));
+    let rows = lines(&Outcome::ReadError, Some(&earlier));
+    assert_eq!(rows[1], "Status unknown.");
+    assert!(!rows.iter().any(|row| row.starts_with("Network cut off")));
+    assert!(!rows.iter().any(|row| row.contains("(working)")));
+    assert!(!rows.iter().any(|row| row.starts_with("Last contact")));
+}
+
 // ---- Review of step 3: the future side of "stopped" (contract section 4) ----
 
 fn stopped_at(value: &str) -> String {
