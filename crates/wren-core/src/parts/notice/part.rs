@@ -117,7 +117,8 @@ pub struct NoticePart {
     me: ProcessId,
     /// What the panel shows: the last read result that the display keeps. `None` is the notice off.
     shown: Option<Outcome>,
-    /// The last good read's status in this run (design 4.1, read errors).
+    /// The good read whose detail a read error keeps (design 4.1): the last good read of this
+    /// run, while no untrusted read and no end of the notice has come after it.
     last_good: Option<Status>,
     /// A read in this run found the file (good or untrusted).
     found_this_run: bool,
@@ -354,6 +355,9 @@ impl NoticePart {
                     } else {
                         self.shown = None;
                         self.kept_once = false;
+                        // The notice ended. A later read error is "no good read": it must not
+                        // bring back the detail of a file that is gone.
+                        self.last_good = None;
                     }
                 }
             }
@@ -369,6 +373,9 @@ impl NoticePart {
                 self.absent_cleared = false;
                 self.found_this_run = true;
                 self.kept_once = false;
+                // The fixed sentence alone took the detail's place, "whatever came before"
+                // (design 4.1). A read error after it has no good read to keep.
+                self.last_good = None;
                 self.shown = Some(Outcome::Untrusted(reason));
             }
             Outcome::ReadError => {
