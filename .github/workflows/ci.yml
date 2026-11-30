@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Format, clippy and tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      # The toolchain is the one pinned in rust-toolchain.toml; rustup installs it on first use.
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy, warnings are errors
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  checks:
+    name: Licence line, privacy scan and dependency checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Tests of the licence-line check
+        run: python3 scripts/test_check_spdx.py
+
+      - name: Tests of the privacy scan
+        run: python3 scripts/test_check_private.py
+
+      - name: Licence-line check
+        run: python3 scripts/check-spdx.py
+
+      # The list comes from a repository secret, through the environment. It is never printed.
+      # Pushes and pull requests from this repository's own branches require it.
+      - name: Privacy scan, list required
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          WREN_CLIENT_PRIVACY_DENYLIST_TEXT: ${{ secrets.WREN_CLIENT_PRIVACY_DENYLIST }}
+        run: python3 scripts/check-private.py --require
+
+      # A pull request from a fork gets no secrets, so the scan runs without the list and reports
+      # "skipped".
+      - name: Privacy scan, pull request from a fork
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: python3 scripts/check-private.py
+
+      - name: Dependency checks (licences, advisories, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check
+          command-arguments: licenses advisories bans sources
