@@ -274,6 +274,11 @@ fn a_hard_link_made_by_a_normal_user_leaves_the_status_read_good() {
         eprintln!("skipped: this system refused the link ({:?})", err.kind());
         return;
     }
+    {
+        use std::os::unix::fs::MetadataExt;
+        let links = fs::metadata(&fx.file).expect("metadata").nlink();
+        assert_eq!(links, 2, "the test needs a file with two links");
+    }
     assert!(is_good(&fx));
     fs::remove_file(&link).expect("the link is removed");
     assert!(is_good(&fx));

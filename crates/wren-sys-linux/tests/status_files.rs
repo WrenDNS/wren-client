@@ -165,6 +165,13 @@ fn hard_link_to_the_file_reads_as_the_file_itself() {
         &elsewhere.join("notice.json"),
     )
     .expect("hard link");
+    {
+        use std::os::unix::fs::MetadataExt;
+        let links = fs::metadata(scratch.join("homexdr/notice.json"))
+            .expect("metadata")
+            .nlink();
+        assert_eq!(links, 2, "the test needs a file with two links");
+    }
     assert_eq!(outcome(&files), before);
 }
 
