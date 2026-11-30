@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# P0 opens no network socket. Clippy's disallowed-types
+# names types, not modules, so every public type of std::net is listed here.
+disallowed-types = [
+    { path = "std::net::IpAddr", reason = "P0 has no network use" },
+    { path = "std::net::Ipv4Addr", reason = "P0 has no network use" },
+    { path = "std::net::Ipv6Addr", reason = "P0 has no network use" },
+    { path = "std::net::SocketAddr", reason = "P0 has no network use" },
+    { path = "std::net::SocketAddrV4", reason = "P0 has no network use" },
+    { path = "std::net::SocketAddrV6", reason = "P0 has no network use" },
+    { path = "std::net::TcpListener", reason = "P0 opens no socket" },
+    { path = "std::net::TcpStream", reason = "P0 opens no socket" },
+    { path = "std::net::UdpSocket", reason = "P0 opens no socket" },
+]

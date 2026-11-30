@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# cargo-deny settings for the Wren client.
+# Run: cargo deny check licenses advisories bans sources
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+# No advisory is ignored. An entry added later needs a reason and a date.
+ignore = []
+
+[licenses]
+version = 2
+# Only these licences. Anything else fails, including GPL-2.0-only, which cannot be
+# combined with AGPL-3.0, and any crate with no licence.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+]
+confidence-threshold = 0.9
+# The list is a set of allowed licences; not every one is in the tree yet.
+unused-allowed-license = "allow"
+
+# The crates of this workspace are not dependencies and are not checked.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# P0 opens no network socket, so no crate that does so may be in the tree.
+# Tokio with its net feature needs mio, so mio is banned here; cargo-deny cannot ban
+# a single feature of a crate.
+deny = [
+    { crate = "reqwest", reason = "P0 opens no network socket" },
+    { crate = "hyper", reason = "P0 opens no network socket" },
+    { crate = "ureq", reason = "P0 opens no network socket" },
+    { crate = "socket2", reason = "P0 opens no network socket" },
+    { crate = "mio", reason = "P0 opens no network socket" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
