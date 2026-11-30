@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Cleaning of text taken from files for display (design sections 4.1 step 3, 10.3 and 10.4).
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::arithmetic_side_effects,
+    clippy::panic
+)]
+
 /// The longest contact line, in scalar values (contract s4).
 pub const CONTACT_LINE_MAX: usize = 120;
 /// The longest cut-off reason, in scalar values (contract s4).
@@ -55,6 +63,7 @@ pub fn clean(raw: &str, max: usize) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

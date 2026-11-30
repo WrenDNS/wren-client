@@ -2,6 +2,14 @@
 //! The explain link of the status file, checked before any system URL handler sees it
 //! (design section 4.1 step 12 and section 10.4).
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::arithmetic_side_effects,
+    clippy::panic
+)]
+
 use crate::text::{EXPLAIN_URL_MAX, clean};
 
 const SCHEME: &str = "https://";
@@ -41,7 +49,7 @@ pub fn explain_link(raw: &str) -> Option<String> {
             if !(1..=MAX_PORT_DIGITS).contains(&port_end) {
                 return None;
             }
-            &port_and_rest[port_end..]
+            port_and_rest.get(port_end..)?
         }
         None => after_host,
     };
@@ -58,11 +66,10 @@ fn allowed(c: char) -> bool {
 
 /// Every `%` is followed by two ASCII hex digits.
 fn percent_escapes_ok(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.iter().enumerate().all(|(i, &b)| {
-        b != b'%'
-            || (bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
-                && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
+    text.split('%').skip(1).all(|after| {
+        let bytes = after.as_bytes();
+        bytes.first().is_some_and(u8::is_ascii_hexdigit)
+            && bytes.get(1).is_some_and(u8::is_ascii_hexdigit)
     })
 }
 

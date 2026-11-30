@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Times of the status file and their display (design section 4.1 step 10 and section 16.2).
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::arithmetic_side_effects,
+    clippy::panic
+)]
+
 use crate::clock::UtcTime;
 use crate::ifaces::LocalTime;
 
@@ -12,34 +20,33 @@ const SECS_PER_DAY: i64 = 86_400;
 /// Leap seconds (second 60) are refused, because the agent writes times from a clock that never shows one.
 pub fn parse_utc(text: &str) -> Option<UtcTime> {
     let b = text.as_bytes();
-    if b.len() < 20 {
+    let year = digits(b.get(0..4)?)?;
+    let month = digits(b.get(5..7)?)?;
+    let day = digits(b.get(8..10)?)?;
+    let hour = digits(b.get(11..13)?)?;
+    let minute = digits(b.get(14..16)?)?;
+    let second = digits(b.get(17..19)?)?;
+    let separators = [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':')];
+    if separators
+        .iter()
+        .any(|&(at, want)| b.get(at) != Some(&want))
+    {
         return None;
     }
-    let year = digits(&b[0..4])?;
-    let month = digits(&b[5..7])?;
-    let day = digits(&b[8..10])?;
-    let hour = digits(&b[11..13])?;
-    let minute = digits(&b[14..16])?;
-    let second = digits(&b[17..19])?;
-    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
-        return None;
-    }
-    let mut i = 19;
-    let mut nanos: u32 = 0;
-    if b.get(i) == Some(&b'.') {
-        i += 1;
-        let start = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
+    let rest = b.get(19..)?;
+    let (nanos, tail) = match rest.split_first() {
+        Some((b'.', fraction)) => {
+            let count = fraction.iter().take_while(|c| c.is_ascii_digit()).count();
+            if !(1..=9).contains(&count) {
+                return None;
+            }
+            let (figures, tail) = fraction.split_at_checked(count)?;
+            let scale = 10u32.checked_pow(9u32.checked_sub(u32::try_from(count).ok()?)?)?;
+            (digits(figures)?.checked_mul(scale)?, tail)
         }
-        let count = i - start;
-        if !(1..=9).contains(&count) {
-            return None;
-        }
-        let fraction = digits(&b[start..i])?;
-        nanos = fraction * 10u32.pow(9 - u32::try_from(count).ok()?);
-    }
-    if !matches!(&b[i..], b"Z" | b"+00:00") {
+        _ => (0, rest),
+    };
+    if !matches!(tail, b"Z" | b"+00:00") {
         return None;
     }
     if !(1..=12).contains(&month)
@@ -52,8 +59,11 @@ pub fn parse_utc(text: &str) -> Option<UtcTime> {
         return None;
     }
     let days = days_from_civil(i64::from(year), i64::from(month), i64::from(day));
-    let secs =
-        days * SECS_PER_DAY + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
+    let secs = days
+        .checked_mul(SECS_PER_DAY)?
+        .checked_add(i64::from(hour).checked_mul(3600)?)?
+        .checked_add(i64::from(minute).checked_mul(60)?)?
+        .checked_add(i64::from(second))?;
     UtcTime::new(secs, nanos)
 }
 
@@ -93,7 +103,8 @@ fn digits(bytes: &[u8]) -> Option<u32> {
         return None;
     }
     bytes.iter().try_fold(0u32, |acc, &b| {
-        b.is_ascii_digit().then(|| acc * 10 + u32::from(b - b'0'))
+        let digit = char::from(b).to_digit(10)?;
+        acc.checked_mul(10)?.checked_add(digit)
     })
 }
 
@@ -111,6 +122,10 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 }
 
 /// Days from 1970-01-01 to the given date (proleptic Gregorian calendar).
+///
+/// The year is at most 9999 (four digits, read by `parse_utc`), so no step comes near the ends of
+/// `i64`.
+#[allow(clippy::arithmetic_side_effects)]
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
@@ -122,6 +137,10 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 /// The date of a day count from 1970-01-01, as (year, month, day).
+///
+/// `show` clamps the seconds to years 0000 to 9999 before this runs, so the day count is within a
+/// few million and no step comes near the ends of `i64`.
+#[allow(clippy::arithmetic_side_effects)]
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -136,6 +155,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::ifaces::FixedOffset;
