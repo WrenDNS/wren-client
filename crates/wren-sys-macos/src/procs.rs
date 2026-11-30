@@ -98,3 +98,37 @@ impl ProcessInfo for MacosProcessInfo {
         Some(theirs == mine)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(sec: u64, usec: u64) -> libc::proc_bsdinfo {
+        // SAFETY: an all-zero `proc_bsdinfo` is a valid value of the C struct (integers only).
+        let mut info: libc::proc_bsdinfo = unsafe { mem::zeroed() };
+        info.pbi_start_tvsec = sec;
+        info.pbi_start_tvusec = usec;
+        info
+    }
+
+    #[test]
+    fn the_start_value_is_seconds_times_a_million_plus_microseconds() {
+        assert_eq!(start_of(&info(0, 0)), Some(0));
+        assert_eq!(start_of(&info(5, 7)), Some(5_000_007));
+        assert_eq!(
+            start_of(&info(1_795_000_000, 999_999)),
+            Some(1_795_000_000_999_999)
+        );
+    }
+
+    #[test]
+    fn a_start_that_does_not_fit_in_64_bits_is_none_and_never_wraps() {
+        let most = u64::MAX / 1_000_000;
+        // The largest value that fits is u64::MAX, which is `most` seconds and 551_615 microseconds.
+        assert_eq!(start_of(&info(most, 551_615)), Some(u64::MAX));
+        assert_eq!(start_of(&info(most, 551_616)), None);
+        assert_eq!(start_of(&info(most + 1, 0)), None);
+        assert_eq!(start_of(&info(u64::MAX, 0)), None);
+        assert_eq!(start_of(&info(1, u64::MAX)), None);
+    }
+}

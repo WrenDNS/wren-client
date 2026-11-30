@@ -102,6 +102,37 @@ fn own_process_is_live_with_its_own_start_and_not_with_another() {
 }
 
 #[test]
+fn a_live_process_of_another_user_with_its_true_start_is_not_live_for_us() {
+    let procs = MacosProcessInfo;
+    // A normal user asks about launchd, which root owns. Root asks about a child that runs as
+    // uid 1000, a number that need not name an account.
+    let mut child = None;
+    let pid = if common::is_root() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30").uid(common::USER_UID);
+        let started = command.spawn().expect("the child of another user starts");
+        let pid = started.id();
+        child = Some(started);
+        pid
+    } else {
+        1
+    };
+    let start = procs.start_of_process(pid);
+    let live = start.map(|start| procs.is_live_same_user(ProcessId { pid, start }));
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    // The start of a process of another user may be unreadable for a normal user; if it is read,
+    // the process is still not ours.
+    if let Some(live) = live {
+        assert!(!live, "a process of another user is not live for us");
+    } else {
+        assert!(!common::is_root(), "root reads the start of its child");
+    }
+}
+
+#[test]
 fn the_start_value_of_our_own_process_agrees_with_the_elapsed_time_ps_reports() {
     let me = MacosProcessInfo.own_id().expect("own facts");
     let started_secs = me.start / 1_000_000;
