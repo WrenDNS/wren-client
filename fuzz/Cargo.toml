@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# cargo-fuzz targets for wren-core. This package is not a member of the workspace: it has its own
+# [workspace] table, and libFuzzer needs a nightly toolchain, so the pinned Docker image does not
+# build it. Run with `cargo +nightly fuzz run <target>` from this folder.
+
+[package]
+name = "wren-core-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wren-core = { path = "../crates/wren-core" }
+
+[workspace]
+
+[[bin]]
+name = "status_check"
+path = "fuzz_targets/status_check.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text_clean"
+path = "fuzz_targets/text_clean.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "explain_link"
+path = "fuzz_targets/explain_link.rs"
+test = false
+doc = false
+bench = false
