@@ -8,6 +8,9 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# An "unmaintained" notice for any crate in the tree is a failure, not only for a direct
+# dependency.
+unmaintained = "all"
 # No advisory is ignored. An entry added later needs a reason and a date.
 ignore = []
 
@@ -38,8 +41,8 @@ ignore = true
 multiple-versions = "warn"
 wildcards = "deny"
 # P0 opens no network socket, so no crate that does so may be in the tree.
-# Tokio with its net feature needs mio, so mio is banned here; cargo-deny cannot ban
-# a single feature of a crate.
+# Tokio's net feature is banned by name in [[bans.features]] below. It also needs mio, which is
+# banned here, so either rule alone stops it.
 deny = [
     { crate = "reqwest", reason = "P0 opens no network socket" },
     { crate = "hyper", reason = "P0 opens no network socket" },
@@ -47,6 +50,11 @@ deny = [
     { crate = "socket2", reason = "P0 opens no network socket" },
     { crate = "mio", reason = "P0 opens no network socket" },
 ]
+
+[[bans.features]]
+crate = "tokio"
+deny = ["net"]
+reason = "P0 opens no network socket"
 
 [sources]
 unknown-registry = "deny"
