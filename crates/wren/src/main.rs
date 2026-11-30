@@ -7,10 +7,17 @@
 //!
 //! Neither shows an icon, takes a lock, writes or deletes a file, or opens a socket.
 
+use std::io::Write;
 use std::process::ExitCode;
 
 /// The exit code of a usage error, as `sysexits.h` gives it.
 const USAGE: u8 = 64;
+
+/// Writes one line to the error stream. A failed write (a closed pipe, a full disk) is not a
+/// panic, which `eprintln!` would make of it: the exit code still says what happened.
+fn complain(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
 
 fn main() -> ExitCode {
     // `args_os` with a lossy conversion: a non-UTF-8 argument is a usage error, never a panic.
@@ -22,7 +29,7 @@ fn main() -> ExitCode {
         [flag] if flag == "--print" => print_panel(),
         [flag] if flag == "--check" => run_check(),
         _ => {
-            eprintln!("usage: wren --print | wren --check");
+            complain("usage: wren --print | wren --check");
             ExitCode::from(USAGE)
         }
     }
@@ -150,13 +157,13 @@ const NO_NATIVE_LAYER: u8 = 70;
 
 #[cfg(not(target_os = "linux"))]
 fn print_panel() -> ExitCode {
-    eprintln!("wren --print needs the native layer of this system, which this build does not have");
+    complain("wren --print needs the native layer of this system, which this build does not have");
     ExitCode::from(NO_NATIVE_LAYER)
 }
 
 #[cfg(not(target_os = "linux"))]
 fn run_check() -> ExitCode {
-    eprintln!("wren --check needs the native layer of this system, which this build does not have");
+    complain("wren --check needs the native layer of this system, which this build does not have");
     ExitCode::from(NO_NATIVE_LAYER)
 }
 

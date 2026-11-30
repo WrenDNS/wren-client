@@ -71,3 +71,19 @@ fn a_failed_write_to_the_terminal_is_not_a_panic() {
     assert_eq!(out.status.code(), Some(1));
     assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_usage_error_with_an_error_stream_that_cannot_be_written_is_not_a_panic() {
+    let Ok(full) = std::fs::OpenOptions::new().write(true).open("/dev/full") else {
+        eprintln!("skipped: /dev/full is not there");
+        return;
+    };
+    let status = Command::new(env!("CARGO_BIN_EXE_wren"))
+        .arg("--tray")
+        .stderr(full)
+        .status()
+        .expect("the program runs");
+    // A panic would end the program with code 101.
+    assert_eq!(status.code(), Some(64));
+}
