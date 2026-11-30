@@ -4,6 +4,7 @@
 #![warn(missing_docs)]
 
 pub mod clock;
+pub mod explain_url;
 pub mod ifaces;
 pub mod text;
 pub mod texts;
