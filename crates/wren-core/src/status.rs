@@ -312,7 +312,7 @@ fn not_ahead(written_at: UtcTime, now: UtcTime) -> bool {
 
 /// Step 8: UTF-8, then JSON with no repeated member name, a top-level object, and nesting within
 /// `MAX_DEPTH`.
-fn parse(bytes: &[u8]) -> Result<Json, Reason> {
+pub(crate) fn parse(bytes: &[u8]) -> Result<Json, Reason> {
     let text = std::str::from_utf8(bytes).map_err(|_| Reason::Utf8)?;
     let mut de = serde_json::Deserializer::from_str(text);
     let value = Json::deserialize(&mut de).map_err(|err| {
@@ -464,7 +464,7 @@ fn state_of(word: &str) -> Option<State> {
 
 /// The value of a member, by name. Only the first member of a name is looked at, and a repeated
 /// name has already been refused by `parse`.
-fn member<'a>(members: &'a [(String, Json)], name: &str) -> Option<&'a Json> {
+pub(crate) fn member<'a>(members: &'a [(String, Json)], name: &str) -> Option<&'a Json> {
     members
         .iter()
         .find(|(key, _)| key == name)
@@ -510,7 +510,7 @@ fn depth(value: &Json) -> usize {
 /// A parsed JSON value. Numbers keep only whether they are integers, because the file uses one
 /// number, `schema`, and that is an integer.
 #[derive(Debug)]
-enum Json {
+pub(crate) enum Json {
     Bool(bool),
     Int(i64),
     /// A null or a number that is not an integer in range. The reader never looks at it.

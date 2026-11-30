@@ -87,6 +87,24 @@ pub fn show(time: UtcTime, local: &dyn LocalTime) -> String {
     }
 }
 
+/// The time as the presence file writes it: `YYYY-MM-DDTHH:MM:SSZ`, in UTC, whole seconds (contract
+/// section 5). `None` for a time outside years 0000 to 9999, which no time the tray makes can be.
+pub fn utc_text(time: UtcTime) -> Option<String> {
+    let secs = time.unix_secs();
+    if !(MIN_SHOWN_SECS..=MAX_SHOWN_SECS).contains(&secs) {
+        return None;
+    }
+    let days = secs.div_euclid(SECS_PER_DAY);
+    let rest = secs.rem_euclid(SECS_PER_DAY);
+    let (year, month, day) = civil_from_days(days);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        (rest % 3600) / 60,
+        rest % 60
+    ))
+}
+
 /// `YYYY-MM-DD HH:MM` of a count of seconds since the epoch, with no zone applied.
 fn minute_text(secs: i64) -> String {
     let days = secs.div_euclid(SECS_PER_DAY);
