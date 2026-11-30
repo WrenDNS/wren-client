@@ -38,7 +38,10 @@ fn main() -> ExitCode {
 /// What the two commands print, made from the result of a read. Nothing here touches the system,
 /// so the tests run on every system. A string from the status file reaches this code only through
 /// the panel rows, which wren-core has cleaned (design section 4.1).
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
+    allow(dead_code)
+)]
 mod render {
     use wren_core::ifaces::LocalTime;
     use wren_core::panel::{Row, panel};
@@ -93,13 +96,15 @@ mod render {
 
 /// The two terminal commands on the systems that have a native layer. The layer's types have a
 /// name of their own on each system, given here under one name.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod native {
     use std::io::{self, Write};
     use std::process::ExitCode;
 
     use wren_core::clock::Clock;
     use wren_core::parts::notice::part::READ_DEADLINE;
+    #[cfg(windows)]
+    use wren_core::status::Reason;
     use wren_core::status::{Outcome, check};
 
     #[cfg(target_os = "linux")]
@@ -112,17 +117,72 @@ mod native {
         MacosLocalTime as LocalTime, MacosNoticeFiles as NoticeFiles, STATUS_DIR, SystemClock,
         effective_uid,
     };
+    #[cfg(target_os = "windows")]
+    use wren_sys_windows::{
+        SystemClock, WindowsLocalTime as LocalTime, WindowsNoticeFiles as NoticeFiles, is_elevated,
+    };
 
     use crate::render::{check_lines, print_lines};
 
     /// The version of the program, as the panel's version row shows it.
     const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+    /// The notice files of this computer, at the system's folders.
+    fn system_files() -> NoticeFiles {
+        NoticeFiles::system()
+    }
+
     /// One status read at the system folder, checked at the wall clock of this moment.
-    fn read_now() -> Outcome {
-        let files = NoticeFiles::system();
+    fn read_now(files: &NoticeFiles) -> Outcome {
         let clock = SystemClock::new();
         check(files.read_status_within(READ_DEADLINE), clock.wall())
+    }
+
+    /// Whether this run has administrator rights: the root user on the Unix systems, an elevated token
+    /// on Windows (design 5.5).
+    #[cfg(not(windows))]
+    fn elevated() -> bool {
+        effective_uid() == 0
+    }
+
+    #[cfg(windows)]
+    fn elevated() -> bool {
+        is_elevated()
+    }
+
+    /// The status folder as the check prints it: the fixed path on the Unix systems, the known folder
+    /// on Windows, or `unknown` when the system gives none.
+    #[cfg(not(windows))]
+    fn folder_text(_files: &NoticeFiles) -> String {
+        STATUS_DIR.to_owned()
+    }
+
+    #[cfg(windows)]
+    fn folder_text(files: &NoticeFiles) -> String {
+        files
+            .folder_path()
+            .map_or_else(|| "unknown".to_owned(), |path| path.display().to_string())
+    }
+
+    /// The lines that the system adds after the result of `--check` (design 5.5, Windows only): the link
+    /// line when the `HomeXDR` folder is a link, and the planted-folder hint for an untrusted read with the
+    /// wrong owner or a write entry. Nothing is added on the Unix systems.
+    #[cfg(not(windows))]
+    fn extra_lines(_files: &NoticeFiles, _outcome: &Outcome) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[cfg(windows)]
+    fn extra_lines(files: &NoticeFiles, outcome: &Outcome) -> Vec<String> {
+        let words = |id: &str| wren_core::texts::text(id).unwrap_or(id).to_owned();
+        let mut lines = Vec::new();
+        if files.parent_is_link() {
+            lines.push(words("check.parent-link"));
+        }
+        if matches!(outcome, Outcome::Untrusted(Reason::Owner)) {
+            lines.push(words("check.planted-hint"));
+        }
+        lines
     }
 
     /// Writes the lines to the terminal. A failed write (a closed pipe, a full disk) stops the
@@ -139,7 +199,7 @@ mod native {
 
     /// `wren --print`: the panel rows the tray would show, or nothing when no notice applies.
     pub fn print_panel() -> ExitCode {
-        match print_lines(&read_now(), &LocalTime, VERSION) {
+        match print_lines(&read_now(&system_files()), &LocalTime, VERSION) {
             Some(lines) => {
                 emit(&lines);
                 ExitCode::SUCCESS
@@ -152,26 +212,29 @@ mod native {
     /// `wren --check`: the result of the checks, the reason code, and the status folder. The exit
     /// code is 0 for a good read, 1 for not found, 2 for an untrusted read and 3 for a read error.
     pub fn run_check() -> ExitCode {
-        let (lines, code) = check_lines(&read_now(), effective_uid() == 0, STATUS_DIR);
+        let files = system_files();
+        let outcome = read_now(&files);
+        let (mut lines, code) = check_lines(&outcome, elevated(), &folder_text(&files));
+        lines.extend(extra_lines(&files, &outcome));
         emit(&lines);
         ExitCode::from(code)
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use native::{print_panel, run_check};
 
 /// The exit code of a command this build cannot run on this system.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 const NO_NATIVE_LAYER: u8 = 70;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn print_panel() -> ExitCode {
     complain("wren --print needs the native layer of this system, which this build does not have");
     ExitCode::from(NO_NATIVE_LAYER)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn run_check() -> ExitCode {
     complain("wren --check needs the native layer of this system, which this build does not have");
     ExitCode::from(NO_NATIVE_LAYER)

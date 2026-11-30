@@ -18,12 +18,15 @@ path = "src/main.rs"
 [dependencies]
 wren-core = { path = "../wren-core" }
 
-# The native layer of each system (design section 3.1). Linux and macOS have one in this step.
+# The native layer of each system (design section 3.1). Linux, macOS and Windows have one in this step.
 [target.'cfg(target_os = "linux")'.dependencies]
 wren-sys-linux = { path = "../wren-sys-linux" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wren-sys-macos = { path = "../wren-sys-macos" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wren-sys-windows = { path = "../wren-sys-windows" }
 
 [lints.rust]
 unsafe_code = "forbid"
