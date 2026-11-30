@@ -306,3 +306,23 @@ fn a_temporary_file_left_by_an_earlier_run_does_not_stop_the_write() {
     assert_eq!(fs::read(&target).expect("target"), b"keep me");
     assert_eq!(files.read_presence(), PresenceRead::Bytes(bytes));
 }
+
+#[test]
+fn runtime_folder_with_a_set_id_or_sticky_bit_is_not_mode_0700_and_is_refused() {
+    user_only!();
+    // Design 4.2 asks for mode 0700. A folder with the set-user, set-group or sticky bit has the
+    // same permission bits and another mode.
+    for mode in [0o1700, 0o2700, 0o4700, 0o7700] {
+        let scratch = Scratch::new("runtime-special-bits");
+        let run = runtime(&scratch);
+        fs::set_permissions(&run, fs::Permissions::from_mode(mode)).expect("mode");
+        let files = files_for(&run);
+        assert_eq!(
+            files.can_write_presence(),
+            Err("runtime-folder-mode"),
+            "mode {mode:o}"
+        );
+        assert!(files.write_presence(&presence_bytes(me())).is_err());
+        assert!(!run.join("wren").exists(), "nothing is made, mode {mode:o}");
+    }
+}

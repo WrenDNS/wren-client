@@ -330,7 +330,8 @@ impl LinuxNoticeFiles {
         let runtime = self.runtime().ok_or("runtime-folder")?;
         let runtime_dir = open_dir(runtime).map_err(|_| "runtime-folder")?;
         let meta = runtime_dir.metadata().map_err(|_| "runtime-folder")?;
-        let ok = meta.is_dir() && meta.uid() == effective_uid() && meta.mode() & 0o777 == 0o700;
+        // The whole mode is 0700: the permission bits, and no set-user, set-group or sticky bit.
+        let ok = meta.is_dir() && meta.uid() == effective_uid() && meta.mode() & 0o7777 == 0o700;
         if ok {
             Ok(runtime_dir)
         } else {
