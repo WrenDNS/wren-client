@@ -295,3 +295,23 @@ fn read_within_a_deadline_gives_the_same_good_result() {
     let shape = files.read_status();
     assert!(matches!(shape.folder, Open::Found(_)));
 }
+
+#[test]
+fn a_folder_that_fails_its_checks_is_not_asked_for_its_file() {
+    root_only!();
+    // Design 4.1: a failure stops the steps. The file of an untrusted folder is not opened or read.
+    for (tag, dir_mode, uid) in [("owner", 0o755, USER_UID), ("mode", 0o775, 0)] {
+        let scratch = Scratch::new(tag);
+        let files = agent_dir(&scratch, &good_bytes(), dir_mode, 0o644, uid);
+        let handed = files.read_status();
+        assert!(
+            !matches!(handed.file, Open::Found(_)),
+            "the file of an untrusted folder was opened ({tag})"
+        );
+        assert_eq!(
+            check(handed, now()),
+            Outcome::Untrusted(Reason::Owner),
+            "{tag}"
+        );
+    }
+}

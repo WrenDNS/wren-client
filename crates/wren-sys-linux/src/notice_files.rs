@@ -133,6 +133,14 @@ impl NoticeFiles for LinuxNoticeFiles {
             plain_dir: meta.is_dir(),
             owner_ok: meta.is_dir() && system_owned_ok(&meta),
         };
+        // A failure stops the steps (design 4.1): the file of a folder that failed its checks is
+        // neither opened nor read. The status check ignores the file value at this point.
+        if !(folder_facts.plain_dir && folder_facts.owner_ok) {
+            return Handed {
+                folder: Open::Found(folder_facts),
+                file: Open::Error,
+            };
+        }
         let Ok(file_name) = name(STATUS_NAME) else {
             return read_error();
         };
