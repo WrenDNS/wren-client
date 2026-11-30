@@ -6,6 +6,7 @@
 pub mod clock;
 pub mod explain_url;
 pub mod ifaces;
+pub mod panel;
 pub mod status;
 pub mod text;
 pub mod texts;
