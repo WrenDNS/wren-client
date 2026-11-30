@@ -103,6 +103,7 @@ version = "0.0.0"
 dependencies = [
  "wren-core",
  "wren-sys-linux",
+ "wren-sys-macos",
 ]
 
 [[package]]
@@ -115,6 +116,15 @@ dependencies = [
 
 [[package]]
 name = "wren-sys-linux"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "wren-core",
+ "wren-testwriter",
+]
+
+[[package]]
+name = "wren-sys-macos"
 version = "0.0.0"
 dependencies = [
  "libc",

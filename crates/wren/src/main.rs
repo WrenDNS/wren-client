@@ -38,7 +38,7 @@ fn main() -> ExitCode {
 /// What the two commands print, made from the result of a read. Nothing here touches the system,
 /// so the tests run on every system. A string from the status file reaches this code only through
 /// the panel rows, which wren-core has cleaned (design section 4.1).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 mod render {
     use wren_core::ifaces::LocalTime;
     use wren_core::panel::{Row, panel};
@@ -91,16 +91,26 @@ mod render {
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+/// The two terminal commands on the systems that have a native layer. The layer's types have a
+/// name of their own on each system, given here under one name.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod native {
     use std::io::{self, Write};
     use std::process::ExitCode;
 
     use wren_core::clock::Clock;
     use wren_core::parts::notice::part::READ_DEADLINE;
     use wren_core::status::{Outcome, check};
+
+    #[cfg(target_os = "linux")]
     use wren_sys_linux::{
-        LinuxLocalTime, LinuxNoticeFiles, STATUS_DIR, SystemClock, effective_uid,
+        LinuxLocalTime as LocalTime, LinuxNoticeFiles as NoticeFiles, STATUS_DIR, SystemClock,
+        effective_uid,
+    };
+    #[cfg(target_os = "macos")]
+    use wren_sys_macos::{
+        MacosLocalTime as LocalTime, MacosNoticeFiles as NoticeFiles, STATUS_DIR, SystemClock,
+        effective_uid,
     };
 
     use crate::render::{check_lines, print_lines};
@@ -110,7 +120,7 @@ mod linux {
 
     /// One status read at the system folder, checked at the wall clock of this moment.
     fn read_now() -> Outcome {
-        let files = LinuxNoticeFiles::system();
+        let files = NoticeFiles::system();
         let clock = SystemClock::new();
         check(files.read_status_within(READ_DEADLINE), clock.wall())
     }
@@ -129,7 +139,7 @@ mod linux {
 
     /// `wren --print`: the panel rows the tray would show, or nothing when no notice applies.
     pub fn print_panel() -> ExitCode {
-        match print_lines(&read_now(), &LinuxLocalTime, VERSION) {
+        match print_lines(&read_now(), &LocalTime, VERSION) {
             Some(lines) => {
                 emit(&lines);
                 ExitCode::SUCCESS
@@ -148,20 +158,20 @@ mod linux {
     }
 }
 
-#[cfg(target_os = "linux")]
-use linux::{print_panel, run_check};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use native::{print_panel, run_check};
 
 /// The exit code of a command this build cannot run on this system.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const NO_NATIVE_LAYER: u8 = 70;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn print_panel() -> ExitCode {
     complain("wren --print needs the native layer of this system, which this build does not have");
     ExitCode::from(NO_NATIVE_LAYER)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn run_check() -> ExitCode {
     complain("wren --check needs the native layer of this system, which this build does not have");
     ExitCode::from(NO_NATIVE_LAYER)

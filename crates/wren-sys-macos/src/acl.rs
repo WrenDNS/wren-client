@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The extended access list of a file or folder on macOS (design section 4.1, V51; contract
+//! section 4, "On macOS, the same holds for an extended access list").
+//!
+//! The mode bits do not show an extended access list, so the ownership test reads it through the
+//! handle of the file or folder. libc does not bind the access-list calls for Apple, so they are
+//! declared here, each one called from one `unsafe` block with a SAFETY comment. The permission
+//! and tag values are those of `sys/acl.h`; the unit tests check each one against the system's own
+//! `chmod +a` names, so a wrong value shows as a failed test.
+
+use std::ffi::c_void;
+use std::fs::File;
+use std::io;
+use std::os::fd::AsRawFd;
+
+/// The extended access list, the one the system keeps beside the mode (`ACL_TYPE_EXTENDED`).
+const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+/// The first entry of an access list, for `acl_get_entry`.
+const ACL_FIRST_ENTRY: libc::c_int = 0;
+/// The next entry of an access list, for `acl_get_entry`.
+const ACL_NEXT_ENTRY: libc::c_int = -1;
+/// An entry that allows the rights it names (`ACL_EXTENDED_ALLOW`).
+const ACL_EXTENDED_ALLOW: libc::c_int = 1;
+/// An entry that denies the rights it names (`ACL_EXTENDED_DENY`).
+const ACL_EXTENDED_DENY: libc::c_int = 2;
+
+/// The rights of `acl_perm_t` that the test names. Each is one bit.
+pub const READ_DATA: libc::c_int = 1 << 1;
+pub const WRITE_DATA: libc::c_int = 1 << 2;
+pub const EXECUTE: libc::c_int = 1 << 3;
+pub const DELETE: libc::c_int = 1 << 4;
+pub const APPEND_DATA: libc::c_int = 1 << 5;
+pub const DELETE_CHILD: libc::c_int = 1 << 6;
+pub const READ_ATTRIBUTES: libc::c_int = 1 << 7;
+pub const WRITE_ATTRIBUTES: libc::c_int = 1 << 8;
+pub const READ_EXTATTRIBUTES: libc::c_int = 1 << 9;
+pub const WRITE_EXTATTRIBUTES: libc::c_int = 1 << 10;
+pub const READ_SECURITY: libc::c_int = 1 << 11;
+pub const WRITE_SECURITY: libc::c_int = 1 << 12;
+pub const CHANGE_OWNER: libc::c_int = 1 << 13;
+pub const SYNCHRONIZE: libc::c_int = 1 << 20;
+
+/// The rights that change a file or folder, as design section 4.1 and contract section 4 name them:
+/// write (and add a file), append (and add a subfolder), delete, delete child, write attributes,
+/// write extended attributes, write security, and change owner.
+const WRITE_CLASS: libc::c_int = WRITE_DATA
+    | APPEND_DATA
+    | DELETE
+    | DELETE_CHILD
+    | WRITE_ATTRIBUTES
+    | WRITE_EXTATTRIBUTES
+    | WRITE_SECURITY
+    | CHANGE_OWNER;
+
+/// Every right of the list above, read from an entry one call at a time.
+const ALL_RIGHTS: [libc::c_int; 14] = [
+    READ_DATA,
+    WRITE_DATA,
+    EXECUTE,
+    DELETE,
+    APPEND_DATA,
+    DELETE_CHILD,
+    READ_ATTRIBUTES,
+    WRITE_ATTRIBUTES,
+    READ_EXTATTRIBUTES,
+    WRITE_EXTATTRIBUTES,
+    READ_SECURITY,
+    WRITE_SECURITY,
+    CHANGE_OWNER,
+    SYNCHRONIZE,
+];
+
+/// An access list, as the system returns it.
+type AclT = *mut c_void;
+/// One entry of an access list.
+type AclEntryT = *mut c_void;
+/// The rights of one entry.
+type AclPermsetT = *mut c_void;
+
+// The functions of `sys/acl.h` and of `membership.h`, which the system's C library exports, with
+// the signatures of those headers.
+unsafe extern "C" {
+    fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> AclT;
+    fn acl_get_entry(acl: AclT, entry_id: libc::c_int, entry: *mut AclEntryT) -> libc::c_int;
+    fn acl_get_tag_type(entry: AclEntryT, tag: *mut libc::c_int) -> libc::c_int;
+    fn acl_get_permset(entry: AclEntryT, permset: *mut AclPermsetT) -> libc::c_int;
+    fn acl_get_perm_np(permset: AclPermsetT, perm: libc::c_int) -> libc::c_int;
+    fn acl_get_qualifier(entry: AclEntryT) -> *mut c_void;
+    fn acl_free(object: *mut c_void) -> libc::c_int;
+    fn mbr_uid_to_uuid(id: libc::uid_t, uuid: *mut u8) -> libc::c_int;
+}
+
+/// An access list that the system gave, freed once when it is dropped.
+struct Acl(AclT);
+
+impl Drop for Acl {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an access list that `acl_get_fd_np` returned, and nothing else frees
+        // it. The result is not needed: a failed free leaks memory and nothing else.
+        let _ = unsafe { acl_free(self.0) };
+    }
+}
+
+/// The identifier of a user or group, as the system's 16-byte form of it.
+pub type Who = [u8; 16];
+
+/// One entry of an access list. `who` is read only for an allow entry that gives a write right,
+/// and is `None` for the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// `ACL_EXTENDED_ALLOW` or `ACL_EXTENDED_DENY`, or another value the system added.
+    pub tag: libc::c_int,
+    /// The rights of the entry, as the bits of the constants above.
+    pub rights: libc::c_int,
+    /// Who the entry names, when it was read.
+    pub who: Option<Who>,
+}
+
+/// The identifier of a user, as the system maps it. `Err` when the system cannot map it.
+pub fn who_of_uid(uid: libc::uid_t) -> Result<Who, ()> {
+    let mut who: Who = [0; 16];
+    // SAFETY: `who` is 16 bytes, the size of a `uuid_t`, and lives for the call.
+    let rc = unsafe { mbr_uid_to_uuid(uid, who.as_mut_ptr()) };
+    if rc == 0 { Ok(who) } else { Err(()) }
+}
+
+/// The access list of `file`, read through its handle. `Ok(None)` when it has none.
+fn read(file: &File) -> Result<Option<Acl>, ()> {
+    let fd = file.as_raw_fd();
+    // SAFETY: the descriptor is live for the call because `file` is borrowed.
+    let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+    if !acl.is_null() {
+        return Ok(Some(Acl(acl)));
+    }
+    // A file with no access list gives a null list with `ENOENT`. Any other error is not known.
+    match io::Error::last_os_error().raw_os_error() {
+        Some(libc::ENOENT) => Ok(None),
+        _ => Err(()),
+    }
+}
+
+/// The tag of an entry.
+fn tag_of(entry: AclEntryT) -> Result<libc::c_int, ()> {
+    let mut tag: libc::c_int = 0;
+    // SAFETY: `entry` is an entry of a live access list, and `tag` lives for the call.
+    let rc = unsafe { acl_get_tag_type(entry, &mut tag) };
+    if rc == 0 { Ok(tag) } else { Err(()) }
+}
+
+/// The rights of an entry, as the bits of the constants above.
+fn rights_of(entry: AclEntryT) -> Result<libc::c_int, ()> {
+    let mut permset: AclPermsetT = std::ptr::null_mut();
+    // SAFETY: `entry` is an entry of a live access list, and `permset` lives for the call.
+    let rc = unsafe { acl_get_permset(entry, &mut permset) };
+    if rc != 0 || permset.is_null() {
+        return Err(());
+    }
+    let mut rights = 0;
+    for right in ALL_RIGHTS {
+        // SAFETY: `permset` came from the entry above, and its list is still live.
+        let set = unsafe { acl_get_perm_np(permset, right) };
+        match set {
+            1 => rights |= right,
+            0 => {}
+            _ => return Err(()),
+        }
+    }
+    Ok(rights)
+}
+
+/// The identifier of an entry, copied out of the system's memory, which is then freed.
+fn who_of(entry: AclEntryT) -> Result<Who, ()> {
+    // SAFETY: `entry` is an entry of a live access list. The call returns a new object or null.
+    let qualifier = unsafe { acl_get_qualifier(entry) };
+    if qualifier.is_null() {
+        return Err(());
+    }
+    // SAFETY: the system gives a 16-byte identifier for each user and group entry, so the read of
+    // 16 bytes stays inside it. `read_unaligned` needs no alignment of the pointer.
+    let who = unsafe { std::ptr::read_unaligned(qualifier.cast::<Who>()) };
+    // SAFETY: `qualifier` came from `acl_get_qualifier` above and is freed here, once.
+    let _ = unsafe { acl_free(qualifier) };
+    Ok(who)
+}
+
+/// Every entry of the access list of `file`, read through its handle. An empty list when there is
+/// no list. An entry that gives a write right carries `who`. `Err` when the list cannot be read
+/// in full.
+pub fn entries(file: &File) -> Result<Vec<Entry>, ()> {
+    let Some(acl) = read(file)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut index = ACL_FIRST_ENTRY;
+    loop {
+        let mut entry: AclEntryT = std::ptr::null_mut();
+        // SAFETY: `acl.0` is live for the call, and `entry` lives for the call.
+        let rc = unsafe { acl_get_entry(acl.0, index, &mut entry) };
+        if rc != 0 {
+            // The list ends with `EINVAL` once every entry has been read.
+            return match io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINVAL) => Ok(out),
+                _ => Err(()),
+            };
+        }
+        index = ACL_NEXT_ENTRY;
+        let tag = tag_of(entry)?;
+        if tag == ACL_EXTENDED_DENY {
+            // A deny entry only takes rights away, so its rights are not read.
+            out.push(Entry {
+                tag,
+                rights: 0,
+                who: None,
+            });
+            continue;
+        }
+        let rights = rights_of(entry)?;
+        let who = if tag == ACL_EXTENDED_ALLOW && rights & WRITE_CLASS != 0 {
+            Some(who_of(entry)?)
+        } else {
+            None
+        };
+        out.push(Entry { tag, rights, who });
+    }
+}
+
+/// Whether one entry breaks the rule of design 4.1: an allow entry that gives a write right to
+/// anyone but one of `allowed`, or an entry of a kind the reader does not know.
+pub fn breaks_the_rule(entry: &Entry, allowed: &[Who]) -> bool {
+    match entry.tag {
+        ACL_EXTENDED_DENY => false,
+        ACL_EXTENDED_ALLOW => {
+            entry.rights & WRITE_CLASS != 0 && !entry.who.is_some_and(|who| allowed.contains(&who))
+        }
+        _ => true,
+    }
+}
+
+/// Whether the access list of `file` lets no one but root and `uid` write to it (contract section
+/// 4: "no entry may give such a right to anyone but root"). A list that cannot be read in full is
+/// not let through: the answer is `false`, which the status check reads as untrusted.
+pub fn only_uid_writes(file: &File, uid: libc::uid_t) -> bool {
+    let (Ok(root), Ok(owner)) = (who_of_uid(0), who_of_uid(uid)) else {
+        return false;
+    };
+    let allowed = [root, owner];
+    match entries(file) {
+        Ok(list) => !list.iter().any(|entry| breaks_the_rule(entry, &allowed)),
+        Err(()) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// A file of its own in the system's temporary folder, removed when dropped.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(tag: &str) -> Self {
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir()
+                .join(format!("wren-test-acl-{}-{n}-{tag}", std::process::id()));
+            std::fs::write(&path, b"x").expect("the test file is made");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn chmod_acl(path: &Path, spec: &str) {
+        let status = Command::new("/bin/chmod")
+            .arg("+a")
+            .arg(spec)
+            .arg(path)
+            .status()
+            .expect("chmod runs");
+        assert!(status.success(), "chmod +a {spec} failed");
+    }
+
+    fn open(path: &Path) -> File {
+        File::open(path).expect("the file opens")
+    }
+
+    /// The effective user id of this process, for the entries that name it.
+    fn own_uid() -> libc::uid_t {
+        crate::system::effective_uid()
+    }
+
+    /// The account name of a user, as `chmod +a` takes it. The name is asked for at run time and is
+    /// never written into the repository. `root` is the name of uid 0; the running user's name comes
+    /// from `id -un`. Only those two are asked for.
+    fn account_of(uid: libc::uid_t) -> String {
+        if uid == 0 {
+            return "root".to_owned();
+        }
+        assert_eq!(
+            uid,
+            own_uid(),
+            "the tests name only root and the running user"
+        );
+        let out = Command::new("/usr/bin/id")
+            .arg("-un")
+            .output()
+            .expect("id runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn a_file_with_no_access_list_has_no_entries() {
+        let file = TempFile::new("none");
+        assert_eq!(entries(&open(&file.0)), Ok(Vec::new()));
+        assert!(only_uid_writes(&open(&file.0), 4_242));
+    }
+
+    #[test]
+    fn each_right_named_by_chmod_is_the_constant_this_module_uses() {
+        // The names of `chmod +a`, each with the one constant it sets. A wrong constant fails here.
+        let pairs = [
+            ("read", READ_DATA),
+            ("write", WRITE_DATA),
+            ("append", APPEND_DATA),
+            ("delete", DELETE),
+            ("delete_child", DELETE_CHILD),
+            ("readattr", READ_ATTRIBUTES),
+            ("writeattr", WRITE_ATTRIBUTES),
+            ("readextattr", READ_EXTATTRIBUTES),
+            ("writeextattr", WRITE_EXTATTRIBUTES),
+            ("readsecurity", READ_SECURITY),
+            ("writesecurity", WRITE_SECURITY),
+            ("chown", CHANGE_OWNER),
+        ];
+        for (name, expected) in pairs {
+            let file = TempFile::new(name);
+            chmod_acl(&file.0, &format!("everyone allow {name}"));
+            let list = entries(&open(&file.0)).expect("the list is read");
+            assert_eq!(list.len(), 1, "{name}");
+            assert_eq!(list[0].tag, ACL_EXTENDED_ALLOW, "{name}");
+            assert_eq!(list[0].rights, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_write_right_for_everyone_breaks_the_rule_and_a_read_right_does_not() {
+        let file = TempFile::new("everyone-write");
+        chmod_acl(&file.0, "everyone allow write");
+        assert!(!only_uid_writes(&open(&file.0), 4_242));
+
+        let read_only = TempFile::new("everyone-read");
+        chmod_acl(&read_only.0, "everyone allow read");
+        assert!(only_uid_writes(&open(&read_only.0), 4_242));
+    }
+
+    #[test]
+    fn a_write_right_for_one_user_is_that_users_own_and_breaks_the_rule_for_others() {
+        if own_uid() == 0 {
+            // Under root the named user is root, which is always allowed: the root case is the next test.
+            eprintln!("skipped: this test needs a normal user");
+            return;
+        }
+        let file = TempFile::new("user-write");
+        let own = own_uid();
+        chmod_acl(&file.0, &format!("{} allow write", account_of(own)));
+        // The user named in the entry may write: that is the owner's own grant.
+        assert!(only_uid_writes(&open(&file.0), own));
+        // Any other user may not.
+        assert!(!only_uid_writes(&open(&file.0), own.wrapping_add(1)));
+    }
+
+    #[test]
+    fn a_write_right_for_root_is_not_a_break() {
+        let file = TempFile::new("root-write");
+        chmod_acl(&file.0, &format!("{} allow write", account_of(0)));
+        assert!(only_uid_writes(&open(&file.0), 4_242));
+    }
+
+    #[test]
+    fn a_deny_entry_is_not_counted() {
+        let file = TempFile::new("deny");
+        chmod_acl(&file.0, "everyone deny write");
+        assert!(only_uid_writes(&open(&file.0), 4_242));
+    }
+
+    #[test]
+    fn a_folder_with_a_write_entry_breaks_the_rule() {
+        let dir = std::env::temp_dir().join(format!("wren-test-acl-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("the folder is made");
+        chmod_acl(&dir, "everyone allow add_file");
+        let answer = only_uid_writes(&open(&dir), 4_242);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!answer);
+    }
+}

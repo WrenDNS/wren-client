@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The macOS native layer of the notice part (design sections 3.1, 3.4 and 3.5). P0 uses libc for the
+# calls that std does not give: open, openat, mkdirat, renameat and unlinkat relative to a folder
+# handle (design 4.1 step 4, 4.2), the access-list calls of the system (design 4.1 and V51, declared
+# in acl.rs because libc does not bind them for Apple), proc_pidinfo (design 3.4), getpwuid_r (design
+# 4.2), geteuid, getsid and localtime_r. libc is MIT OR Apache-2.0 (design 3.5). The crate builds on
+# other systems as an empty library, so the workspace checks run there.
+[package]
+name = "wren-sys-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wren-core = { path = "../wren-core" }
+libc = "0.2"
+
+[dev-dependencies]
+wren-testwriter = { path = "../../tools/wren-testwriter" }

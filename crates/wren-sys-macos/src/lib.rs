@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The macOS native layer of the notice part (design sections 3.3, 3.4 and 4; contract sections 4
+//! and 5): the status and presence files through the system calls of design section 4, the
+//! extended access lists that the ownership test reads, process facts through `proc_pidinfo`, and
+//! the system clock and local zone.
+//!
+//! Everything here is compiled for macOS only. On other systems the crate is empty.
+
+#![cfg(target_os = "macos")]
+
+mod acl;
+mod fsx;
+mod notice_files;
+mod procs;
+mod system;
+
+pub use notice_files::{MacosNoticeFiles, STATUS_DIR};
+pub use procs::MacosProcessInfo;
+pub use system::{MacosLocalTime, SystemClock, effective_uid};
