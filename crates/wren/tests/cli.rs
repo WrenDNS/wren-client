@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Tests of the terminal commands (design sections 5.5 and 16.6). They never write to the system's
+//! status folder: the folder-dependent test runs only where that folder is absent.
+
+use std::process::Command;
+
+fn wren(args: &[&std::ffi::OsStr]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_wren"))
+        .args(args)
+        .output()
+        .expect("the program runs")
+}
+
+#[test]
+fn no_argument_or_an_unknown_one_is_a_usage_error() {
+    for args in [vec![], vec!["--tray"], vec!["--print", "extra"]] {
+        let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| std::ffi::OsStr::new(*a)).collect();
+        let out = wren(&args);
+        assert_eq!(out.status.code(), Some(64));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("usage"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_argument_is_a_usage_error_and_not_a_panic() {
+    use std::os::unix::ffi::OsStrExt;
+    let bad = std::ffi::OsStr::from_bytes(&[0xff, 0xfe, b'-']);
+    let out = wren(&[bad]);
+    assert_eq!(out.status.code(), Some(64));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn with_no_status_folder_print_shows_nothing_and_check_says_not_found() {
+    if std::path::Path::new("/run/homexdr").exists() {
+        eprintln!("skipped: /run/homexdr exists on this computer and is not touched by tests");
+        return;
+    }
+    let printed = wren(&[std::ffi::OsStr::new("--print")]);
+    assert_eq!(printed.status.code(), Some(1));
+    assert!(printed.stdout.is_empty());
+
+    let checked = wren(&[std::ffi::OsStr::new("--check")]);
+    assert_eq!(checked.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&checked.stdout).into_owned();
+    assert!(
+        text.contains("There is no monitoring status file on this computer. Wren shows no notice.")
+    );
+    assert!(text.contains("Status folder: /run/homexdr"));
+}

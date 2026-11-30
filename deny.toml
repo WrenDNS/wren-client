@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # cargo-deny settings for the Wren client.
 # Run: cargo deny check licenses advisories bans sources
+#
+# Direct dependencies the design allows (design sections 3.1, 3.4, 3.5 and 8.4), by crate:
+#   serde, serde_json   wren-core (the status and presence parsers) and wren-testwriter (dev only)
+#   libc                wren-sys-linux (open, openat, mkdirat, renameat, unlinkat, geteuid,
+#                       localtime_r; design 3.5 lists it; MIT OR Apache-2.0)
+# The Windows and macOS crates (windows, objc2 family), zbus and the tray crates are not in the
+# tree yet. Each is added with the step that needs it, and this list is extended then.
 
 [graph]
 all-features = true

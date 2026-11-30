@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The program (design section 3.1). In this step it has only the terminal commands `--print` and
+# `--check` (design sections 5.5 and 16.6). The tray, the watcher and the notification come later.
+# Packaging builds this crate alone (`cargo build -p wren --release`): the test writer is not a
+# dependency of it, so it is never shipped.
+[package]
+name = "wren"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "wren"
+path = "src/main.rs"
+
+[dependencies]
+wren-core = { path = "../wren-core" }
+
+# The native layer of each system (design section 3.1). Only Linux has one in this step.
+[target.'cfg(target_os = "linux")'.dependencies]
+wren-sys-linux = { path = "../wren-sys-linux" }
+
+[lints.rust]
+unsafe_code = "forbid"
