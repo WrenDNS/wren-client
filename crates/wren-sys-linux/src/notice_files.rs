@@ -257,7 +257,7 @@ impl NoticeFiles for LinuxNoticeFiles {
             }
             Err(_) => return Err("presence-create"),
         };
-        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        let written = file.write_all(bytes);
         drop(file);
         if written.is_err() {
             let _ = unlink_in(&folder, &tmp);
