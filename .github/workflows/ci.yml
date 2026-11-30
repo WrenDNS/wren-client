@@ -27,8 +27,10 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      # The two -F flags forbid the std::net rules of clippy.toml, so no `allow` attribute in
+      # the code can switch them off.
       - name: Clippy, warnings are errors
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings -F clippy::disallowed_types -F clippy::disallowed_methods
 
       - name: Tests
         run: cargo test --workspace --locked

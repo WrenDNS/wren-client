@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# P0 opens no network socket. Clippy's disallowed-types
-# names types, not modules, so every public type of std::net is listed here.
+# P0 opens no network socket. Clippy's disallowed-types names types and traits, not modules,
+# so every public item of std::net is listed here. CI runs clippy with
+# `-F clippy::disallowed_types -F clippy::disallowed_methods`, so an `allow` attribute in the
+# code cannot switch the rule off.
 disallowed-types = [
     { path = "std::net::IpAddr", reason = "P0 has no network use" },
     { path = "std::net::Ipv4Addr", reason = "P0 has no network use" },
@@ -11,4 +13,12 @@ disallowed-types = [
     { path = "std::net::TcpListener", reason = "P0 opens no socket" },
     { path = "std::net::TcpStream", reason = "P0 opens no socket" },
     { path = "std::net::UdpSocket", reason = "P0 opens no socket" },
+    { path = "std::net::Incoming", reason = "P0 opens no socket" },
+    { path = "std::net::Shutdown", reason = "P0 opens no socket" },
+    { path = "std::net::AddrParseError", reason = "P0 has no network use" },
+    { path = "std::net::ToSocketAddrs", reason = "P0 has no network use; this trait can look a name up" },
+]
+# A name look-up needs no std::net type in the code: ("host", 80).to_socket_addrs().
+disallowed-methods = [
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "P0 has no network use; this call can look a name up" },
 ]
