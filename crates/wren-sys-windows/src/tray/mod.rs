@@ -13,6 +13,7 @@
 mod config;
 mod files;
 mod launch;
+mod panic;
 mod ui;
 mod worker;
 
@@ -54,6 +55,7 @@ pub fn run_tray() -> u8 {
         let _ = ui::post_show_notice(&config.window_class, &config.show_message);
         return 0;
     }
+    panic::install(config.log.clone());
     if config.product {
         set_application_id();
     }

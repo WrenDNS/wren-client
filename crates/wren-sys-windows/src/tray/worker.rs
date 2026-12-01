@@ -18,7 +18,8 @@ use wren_core::ifaces::{NoticeFiles, ProcessId};
 use wren_core::parts::notice::part::Env;
 
 use super::files::Files;
-use super::ui::{UiCmd, WM_APP_CMD};
+use super::panic;
+use super::ui::{UiCmd, WM_APP_CMD, WM_APP_PING};
 use crate::log::WindowsLog;
 use crate::procs::WindowsProcessInfo;
 use crate::system::{SystemClock, WindowsLocalTime};
@@ -115,13 +116,16 @@ pub fn run_driver(mut ctx: DriverContext) {
                 local: &ctx.local,
                 version: ctx.version,
             };
-            driver.handle(msg, &env)
+            // A panic in the step gives the safe answer, never a silent notice (design 3.2).
+            panic::guarded(|| driver.handle(msg, &env))
+                .unwrap_or_else(|| driver.after_panic(ctx.version))
         };
         for cmd in cmds {
             match cmd {
                 Cmd::StartRead => start_read(&ctx),
                 Cmd::Balloon => to_ui(&ctx, UiCmd::Balloon),
                 Cmd::Icon(rows) => to_ui(&ctx, UiCmd::Icon(rows)),
+                Cmd::PingUi => post_to_window(ctx.window, WM_APP_PING, 0, 0),
                 Cmd::Log(event) => {
                     if let Some(log) = ctx.log.as_mut() {
                         let _ = log.write(ctx.clock.wall(), event);

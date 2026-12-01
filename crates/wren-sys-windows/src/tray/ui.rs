@@ -36,12 +36,12 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, HICON,
-    ICONINFO, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SPI_GETHIGHCONTRAST,
-    SW_SHOWNORMAL, SetForegroundWindow, SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
-    WM_DPICHANGED, WM_ENDSESSION, WM_NULL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETTINGCHANGE,
-    WM_USER, WNDCLASSEXW,
+    HMENU, ICONINFO, IDI_APPLICATION, LoadIconW, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SM_CXSMICON, SPI_GETHIGHCONTRAST, SW_SHOWNORMAL, SetForegroundWindow, SystemParametersInfoW,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_NULL, WM_POWERBROADCAST,
+    WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_USER, WNDCLASSEXW,
 };
 use wren_core::art::{self, Style};
 use wren_core::driver::Msg;
@@ -58,9 +58,15 @@ pub const WM_APP_TRAY: u32 = WM_APP + 1;
 pub const WM_APP_CMD: u32 = WM_APP + 2;
 /// The window message that says the stop event was signalled (design 5.3).
 pub const WM_APP_STOP: u32 = WM_APP + 3;
+/// The window message with which the driver asks whether this thread is alive (design 3.4).
+pub const WM_APP_PING: u32 = WM_APP + 5;
 /// The window message a test posts to choose a menu row by its index (test hooks only).
 #[cfg(feature = "test-hooks")]
 pub const WM_APP_TEST_CHOOSE: u32 = WM_APP + 4;
+/// The window message a test posts to build and destroy the panel's menu many times, to measure that no
+/// system object is left behind (test hooks only). The count is the first parameter.
+#[cfg(feature = "test-hooks")]
+pub const WM_APP_TEST_MENUS: u32 = WM_APP + 6;
 
 /// The notification-area event for a key that selects the icon (`WM_USER` + 1, design 2.6).
 const NIN_KEYSELECT: u32 = WM_USER + 1;
@@ -111,6 +117,8 @@ struct Ui {
     reported: Option<bool>,
     /// The icon picture, or null.
     icon: HICON,
+    /// The picture is this program's own (destroyed by it), not the system's shared stand-in.
+    icon_owned: bool,
     /// The side of `icon` in pixels, and its look.
     side: u32,
     style: Style,
@@ -221,6 +229,7 @@ pub fn create(
         wanted: None,
         reported: None,
         icon: null_mut(),
+        icon_owned: false,
         side: 0,
         style: Style::Colour,
         stopping: false,
@@ -289,12 +298,18 @@ unsafe extern "system" fn window_procedure(
         return 0;
     }
     if message != 0 && message == show {
+        #[cfg(feature = "test-hooks")]
+        with_ui(|ui| {
+            let _ = ui
+                .inbound
+                .send(Inbound::Probe("second-instance-asked".to_owned()));
+        });
         send(Msg::SecondInstance);
         return 0;
     }
     match message {
         WM_APP_TRAY => {
-            on_callback(lparam);
+            on_callback(wparam, lparam);
             0
         }
         WM_APP_CMD => {
@@ -305,8 +320,12 @@ unsafe extern "system" fn window_procedure(
             stop();
             0
         }
+        WM_APP_PING => {
+            send(Msg::UiAlive);
+            0
+        }
         WM_CONTEXTMENU => {
-            show_menu();
+            show_menu(None);
             0
         }
         WM_QUERYENDSESSION => 1,
@@ -337,6 +356,11 @@ unsafe extern "system" fn window_procedure(
             test_choose(wparam);
             0
         }
+        #[cfg(feature = "test-hooks")]
+        WM_APP_TEST_MENUS => {
+            test_menus(wparam);
+            0
+        }
         // SAFETY: the default procedure takes the arguments the system gave this procedure.
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
@@ -349,13 +373,42 @@ fn send(msg: Msg) {
     });
 }
 
-/// The notification-area callback: the event is the low word of `lparam` under version 4 (design 3.4).
-fn on_callback(lparam: LPARAM) {
-    let event = u32::try_from(lparam & 0xffff).unwrap_or(0);
+/// What an event of the notification-area callback asks for (design 3.4, 2.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Callback {
+    /// The system showed the balloon.
+    BalloonShown,
+    /// Open the menu: a mouse select, a keyboard select, or the context menu (right click, menu key).
+    OpenMenu,
+    /// Nothing is done.
+    Ignore,
+}
+
+/// The meaning of one callback event. Under version 4 the event is the low word of `lparam`, and the
+/// right click and the menu key arrive as `WM_CONTEXTMENU` in that word, not as a window message.
+fn callback_of(event: u32) -> Callback {
     match event {
-        NIN_BALLOONSHOW => send(Msg::Answer(Answer::Shown)),
-        NIN_SELECT | NIN_KEYSELECT => show_menu(),
-        _ => {}
+        NIN_BALLOONSHOW => Callback::BalloonShown,
+        NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU => Callback::OpenMenu,
+        _ => Callback::Ignore,
+    }
+}
+
+/// The anchor point of a menu event under version 4: the signed low and high words of `wparam`, which can
+/// be negative on a screen to the left of or above the main one.
+fn anchor_of(wparam: WPARAM) -> (i32, i32) {
+    let x = i32::from((wparam & 0xffff) as u16 as i16);
+    let y = i32::from(((wparam >> 16) & 0xffff) as u16 as i16);
+    (x, y)
+}
+
+/// The notification-area callback: the event is the low word of `lparam` under version 4 (design 3.4).
+fn on_callback(wparam: WPARAM, lparam: LPARAM) {
+    let event = u32::try_from(lparam & 0xffff).unwrap_or(0);
+    match callback_of(event) {
+        Callback::BalloonShown => send(Msg::Answer(Answer::Shown)),
+        Callback::OpenMenu => show_menu(Some(anchor_of(wparam))),
+        Callback::Ignore => {}
     }
 }
 
@@ -439,7 +492,12 @@ fn add_icon(ui: &mut Ui) -> bool {
     }
     record.Anonymous.uVersion = NOTIFYICON_VERSION_4;
     // SAFETY: as above; the version is the only change, and the add already succeeded.
-    unsafe { Shell_NotifyIconW(NIM_SETVERSION, &record) };
+    if unsafe { Shell_NotifyIconW(NIM_SETVERSION, &record) } == 0 {
+        // Without version 4 the callback has another layout, and the menu and the balloon answer would
+        // be read wrongly. The icon is taken down again and counts as not added, so it is tried again.
+        delete_icon(ui);
+        return false;
+    }
     true
 }
 
@@ -484,14 +542,28 @@ fn ensure_icon(ui: &mut Ui) {
     if !ui.icon.is_null() && ui.side == side && ui.style == style {
         return;
     }
-    if !ui.icon.is_null() {
-        // SAFETY: the icon was made by `make_icon`, is not in use by the notification area when it is
-        // replaced (the caller modifies the record after this), and is destroyed once here.
-        unsafe { DestroyIcon(ui.icon) };
-    }
+    release_icon(ui);
     ui.icon = make_icon(side, style);
+    ui.icon_owned = !ui.icon.is_null();
+    if ui.icon.is_null() {
+        // The picture could not be made: the system's own application icon stands in, so the notice is
+        // never an empty square. It is shared, never destroyed by this program.
+        // SAFETY: a null module and a system icon id; the call gives a shared icon.
+        ui.icon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+    }
     ui.side = side;
     ui.style = style;
+}
+
+/// Destroys the icon picture when it is this program's own, and forgets it. The notification area keeps
+/// its own copy, so a picture replaced while the icon is shown is not in use.
+fn release_icon(ui: &mut Ui) {
+    if ui.icon_owned && !ui.icon.is_null() {
+        // SAFETY: the icon was made by `make_icon`, and is destroyed once here (the pointer is cleared).
+        unsafe { DestroyIcon(ui.icon) };
+    }
+    ui.icon = null_mut();
+    ui.icon_owned = false;
 }
 
 /// Makes the icon picture from the placeholder art (wren-core's `art`): a 32-bit colour bitmap with its
@@ -538,6 +610,10 @@ fn make_icon(side: u32, style: Style) -> HICON {
         colour
     };
     if colour.is_null() || bits.is_null() {
+        if !colour.is_null() {
+            // SAFETY: the section was made above, is not selected into any context, and is deleted once.
+            unsafe { DeleteObject(colour) };
+        }
         return null_mut();
     }
     // SAFETY: the section has `pixels * 4` bytes at `bits`, and `bgra` has exactly that many.
@@ -547,6 +623,11 @@ fn make_icon(side: u32, style: Style) -> HICON {
     let mask = vec![0_u8; mask_stride * side as usize];
     // SAFETY: the mask buffer holds the rows the call reads (`mask_stride` bytes per row).
     let mask_bitmap = unsafe { CreateBitmap(side as i32, side as i32, 1, 1, mask.as_ptr().cast()) };
+    if mask_bitmap.is_null() {
+        // SAFETY: the section was made above and is deleted once.
+        unsafe { DeleteObject(colour) };
+        return null_mut();
+    }
     let info = ICONINFO {
         fIcon: 1,
         xHotspot: 0,
@@ -596,19 +677,13 @@ fn refresh_icon() {
     });
 }
 
-/// Shows the menu of the panel rows (design 2.3) at the pointer, and carries out the row that is chosen.
-/// No borrow of the state is held while the menu runs, because it runs its own message loop.
-fn show_menu() {
-    let Some((window, rows)) = with_ui(|ui| (ui.window, ui.wanted.clone())) else {
-        return;
-    };
-    let Some(rows) = rows else {
-        return;
-    };
-    // SAFETY: a plain call that makes a menu owned by this thread, destroyed below.
+/// Makes the popup menu of the panel rows (design 2.3, 10.4): one plain-text item per row, with each `&`
+/// doubled. The caller destroys it. Null when the system cannot make one.
+fn build_menu(rows: &[Row]) -> HMENU {
+    // SAFETY: a plain call that makes a menu owned by this thread; the caller destroys it.
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
-        return;
+        return menu;
     }
     for (index, row) in rows.iter().enumerate() {
         let label = match row {
@@ -619,7 +694,7 @@ fn show_menu() {
         let Ok(offset) = u32::try_from(index) else {
             continue;
         };
-        // SAFETY: `text` is NUL-terminated and lives for the call; the item id is a plain number.
+        // SAFETY: `text` is NUL-terminated and lives for the call, which copies it; the item id is a number.
         unsafe {
             AppendMenuW(
                 menu,
@@ -629,9 +704,30 @@ fn show_menu() {
             )
         };
     }
+    menu
+}
+
+/// Shows the menu of the panel rows (design 2.3) at the pointer, and carries out the row that is chosen.
+/// No borrow of the state is held while the menu runs, because it runs its own message loop.
+fn show_menu(anchor: Option<(i32, i32)>) {
+    let Some((window, rows)) = with_ui(|ui| (ui.window, ui.wanted.clone())) else {
+        return;
+    };
+    let Some(rows) = rows else {
+        return;
+    };
+    let menu = build_menu(&rows);
+    if menu.is_null() {
+        return;
+    }
     let mut point = POINT { x: 0, y: 0 };
-    // SAFETY: `point` is a valid output for the call.
-    unsafe { GetCursorPos(&mut point) };
+    match anchor {
+        Some((x, y)) => point = POINT { x, y },
+        // SAFETY: `point` is a valid output for the call.
+        None => unsafe {
+            GetCursorPos(&mut point);
+        },
+    }
     // SAFETY: the window belongs to this thread; the menu is taken down by the system before the call returns.
     let chosen = unsafe {
         SetForegroundWindow(window);
@@ -695,6 +791,26 @@ fn open_link(window: HWND, opener: Opener, url: &str, inbound: &Sender<Inbound>)
     }
 }
 
+/// Builds and destroys the panel's menu `count` times, for the leak measurement (test hooks only).
+#[cfg(feature = "test-hooks")]
+fn test_menus(count: usize) {
+    let rows = with_ui(|ui| ui.wanted.clone())
+        .flatten()
+        .unwrap_or_default();
+    for _ in 0..count.min(100_000) {
+        let menu = build_menu(&rows);
+        if !menu.is_null() {
+            // SAFETY: the menu was made above and is destroyed once.
+            unsafe { DestroyMenu(menu) };
+        }
+    }
+    with_ui(|ui| {
+        let _ = ui
+            .inbound
+            .send(Inbound::Probe(format!("menus-built {count}")));
+    });
+}
+
 /// Chooses row `index` of the current panel, as a test asks for (test hooks only).
 #[cfg(feature = "test-hooks")]
 fn test_choose(index: usize) {
@@ -726,11 +842,7 @@ fn stop() {
             delete_icon(ui);
             ui.icon_present = false;
         }
-        if !ui.icon.is_null() {
-            // SAFETY: the icon is not in use any more (the record was removed above) and is destroyed once.
-            unsafe { DestroyIcon(ui.icon) };
-            ui.icon = null_mut();
-        }
+        release_icon(ui);
         ui.window
     });
     if let Some(window) = window {
@@ -760,6 +872,26 @@ mod tests {
         let text = wide("Wren");
         assert_eq!(text.last(), Some(&0));
         assert_eq!(text.len(), 5);
+    }
+
+    #[test]
+    fn the_right_click_the_keyboard_and_the_select_open_the_menu_and_the_balloon_answers() {
+        assert_eq!(callback_of(WM_CONTEXTMENU), Callback::OpenMenu);
+        assert_eq!(callback_of(NIN_SELECT), Callback::OpenMenu);
+        assert_eq!(callback_of(NIN_KEYSELECT), Callback::OpenMenu);
+        assert_eq!(callback_of(NIN_BALLOONSHOW), Callback::BalloonShown);
+        // A mouse move, a balloon timeout and a click on the balloon do nothing (design 2.4).
+        for other in [0x200_u32, 0x405, 0x406, 0x407, 0] {
+            assert_eq!(callback_of(other), Callback::Ignore, "{other:#x}");
+        }
+    }
+
+    #[test]
+    fn the_menu_anchor_is_the_signed_low_and_high_words() {
+        assert_eq!(anchor_of(0x0010_0020), (0x20, 0x10));
+        // A screen to the left and above the main one has negative coordinates.
+        assert_eq!(anchor_of(0xfff6_fff0), (-16, -10));
+        assert_eq!(anchor_of(0), (0, 0));
     }
 
     #[test]
