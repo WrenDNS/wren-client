@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The pure decisions of the macOS tray (design sections 2.3, 2.4, 2.6, 3.4 and 5.4): the menu's
+//! item list, the icon's picture size and tooltip, the icon state from the system's placement
+//! facts, the notification path, the answer of macOS's authorisation, the workspace notes, the
+//! hand-over of commands to the main thread, and the test folder's name rule.
+//!
+//! Nothing here calls AppKit or a system function, so every test runs on every system. The macOS
+//! layer (`wren-sys-macos`) and the program's glue (`crates/wren`, `macos_tray`) only carry these
+//! answers out.
+
+use std::collections::VecDeque;
+use std::sync::{Mutex, PoisonError};
+
+use crate::driver::Msg;
+use crate::ifaces::IconState;
+use crate::panel::Row;
+use crate::parts::notice::notify::{Answer, MacAuthorization};
+use crate::tray::tooltip;
+
+/// The side of the status item picture in pixels: the menu bar's 18 points at two times (a retina
+/// picture). The picture is a template image, so the system colours it.
+pub const ICON_SIDE: u32 = 36;
+
+/// What choosing a menu item does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuAction {
+    /// Nothing: the item is a row of text (design 2.3, 2.6). The item stays readable, not greyed.
+    None,
+    /// The row at this index of the panel is chosen; `wren-core` decides what it does.
+    Choose(usize),
+}
+
+/// One item of the status item's menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuItem {
+    /// The words of the item, plain: macOS menu titles take no escaping (design 10.4).
+    pub title: String,
+    /// What choosing it does.
+    pub action: MenuAction,
+}
+
+/// The menu for the panel rows, top to bottom: one item per row, one sentence each (design 2.3).
+/// A text row has no action; the link row chooses its own index.
+pub fn menu_items(rows: &[Row]) -> Vec<MenuItem> {
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| match row {
+            Row::Text(words) => MenuItem {
+                title: words.clone(),
+                action: MenuAction::None,
+            },
+            Row::Link { label, .. } => MenuItem {
+                title: label.clone(),
+                action: MenuAction::Choose(index),
+            },
+        })
+        .collect()
+}
+
+/// What the status item shows for the icon's wanted state (design 2.2, 2.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IconPlan {
+    /// No icon is wanted: the status item is removed.
+    Remove,
+    /// The icon is wanted: its tooltip and accessible name are the fixed sentence (design 2.6).
+    Show {
+        /// The tooltip, from `wren-core`.
+        tooltip: String,
+        /// The accessible label of the button: the same sentence.
+        accessible: String,
+    },
+}
+
+/// The plan for the icon. `wanted` is the panel rows the driver sends with the icon, or `None` when
+/// the icon is not wanted. The words come from `wren-core` only.
+pub fn icon_plan(wanted: Option<&[Row]>) -> IconPlan {
+    match wanted {
+        None => IconPlan::Remove,
+        Some(_) => {
+            let words = tooltip();
+            IconPlan::Show {
+                accessible: words.clone(),
+                tooltip: words,
+            }
+        }
+    }
+}
+
+/// The facts the system gives about the status item's button, once it has been asked (design 4.2,
+/// V13): whether its window exists, whether that window is on a screen, and whether its occlusion
+/// state says visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    /// The button has a window.
+    pub has_window: bool,
+    /// The window is on a screen.
+    pub on_screen: bool,
+    /// The window's occlusion state says visible.
+    pub occlusion_visible: bool,
+}
+
+/// The icon state for the presence file (design 4.2, macOS): `shown` when the item is visible on a
+/// screen and not occluded; `hidden` when any of those is false; `unknown` until the system has
+/// said anything (no facts yet).
+pub fn icon_state(placement: Option<Placement>) -> IconState {
+    match placement {
+        None => IconState::Unknown,
+        Some(p) if p.has_window && p.on_screen && p.occlusion_visible => IconState::Shown,
+        Some(_) => IconState::Hidden,
+    }
+}
+
+/// Where the sign-in notification goes (design 2.4, V5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyPath {
+    /// The program runs outside an app bundle. The notification centre must not be touched: the
+    /// call aborts the process there. Nothing is shown and `notified_at` stays out.
+    NotInBundle,
+    /// The program runs from its bundle: the notification centre is asked.
+    InBundle,
+}
+
+/// The notification path from the running bundle's identifier (`NSBundle` main bundle). No
+/// identifier, or an empty one, is outside a bundle. The code never names the identifier itself.
+pub fn notify_path(bundle_identifier: Option<&str>) -> NotifyPath {
+    match bundle_identifier {
+        Some(id) if !id.is_empty() => NotifyPath::InBundle,
+        _ => NotifyPath::NotInBundle,
+    }
+}
+
+/// The answer for a notification that was never asked for: not shown (design 2.4). Nothing is
+/// retried and `notified_at` stays out.
+pub fn answer_outside_bundle() -> Answer {
+    Answer::Refused
+}
+
+/// The authorisation status the notification centre reports, as the number it uses (0 not
+/// determined, 1 denied, 2 authorized, 3 provisional, anything else other).
+pub fn map_authorization(status: i64) -> MacAuthorization {
+    match status {
+        0 => MacAuthorization::NotDetermined,
+        1 => MacAuthorization::Denied,
+        2 => MacAuthorization::Authorized,
+        3 => MacAuthorization::Provisional,
+        _ => MacAuthorization::Other,
+    }
+}
+
+/// The notifications the workspace gives the tray (design 3.4, 5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceNote {
+    /// The machine woke from sleep (`NSWorkspaceDidWakeNotification`).
+    Wake,
+    /// A user session became the active one (fast user switching).
+    SessionActive,
+    /// A user session stopped being the active one.
+    SessionResigned,
+}
+
+/// What the tray does for a workspace note (design 3.4 and 5.4). A wake polls at once. A session
+/// change changes nothing: each session keeps its own tray and keeps writing (design 5.4), and the
+/// macOS console session is the only one the lead reads as graphical (V43).
+pub fn workspace_reaction(note: WorkspaceNote) -> Option<Msg> {
+    match note {
+        WorkspaceNote::Wake => Some(Msg::Wake),
+        WorkspaceNote::SessionActive | WorkspaceNote::SessionResigned => None,
+    }
+}
+
+/// The exit code of the tray's clean stop (design 5.3).
+pub const EXIT_CLEAN: i32 = 0;
+/// The exit code of a panic outside a guarded step (design 3.2): the process ends and launchd starts
+/// it again.
+pub const EXIT_PANIC: i32 = 3;
+
+/// A queue for work that other threads hand to the main thread. `post` says whether the main thread
+/// must be woken: only when the queue was empty, so a burst of posts wakes it once. `take_all`
+/// returns everything in the order posted and is called only on the main thread.
+#[derive(Debug)]
+pub struct Mailbox<T> {
+    items: Mutex<VecDeque<T>>,
+}
+
+impl<T> Default for Mailbox<T> {
+    fn default() -> Self {
+        Self {
+            items: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
+impl<T> Mailbox<T> {
+    /// An empty mailbox.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queues `item`. `true` when the queue was empty before, so the caller wakes the main thread.
+    pub fn post(&self, item: T) -> bool {
+        let mut items = self.items.lock().unwrap_or_else(PoisonError::into_inner);
+        let was_empty = items.is_empty();
+        items.push_back(item);
+        was_empty
+    }
+
+    /// Takes everything queued, oldest first.
+    pub fn take_all(&self) -> Vec<T> {
+        let mut items = self.items.lock().unwrap_or_else(PoisonError::into_inner);
+        items.drain(..).collect()
+    }
+}
+
+/// The name a test folder must have (the test hooks only): it begins with `wren-test-`, and holds
+/// only lower-case letters, digits, dashes and underscores after it, at most 48 of them. A test
+/// never runs under another name (design 1 and the test rules of the build).
+pub fn test_root_name_ok(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("wren-test-") else {
+        return false;
+    };
+    (1..=48).contains(&rest.len())
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tray::{Choice, choose};
+
+    fn text(words: &str) -> Row {
+        Row::Text(words.to_owned())
+    }
+
+    fn link(url: &str) -> Row {
+        Row::Link {
+            label: "Read more about this monitoring".to_owned(),
+            url: url.to_owned(),
+        }
+    }
+
+    #[test]
+    fn each_row_is_one_menu_item_in_order_and_only_the_link_row_has_an_action() {
+        let rows = vec![
+            text("This computer is monitored by WrenXDR for your household's security."),
+            text("Status unknown."),
+            link("https://xdr.example.test/monitoring"),
+            text("Wren 0.1.0"),
+        ];
+        let items = menu_items(&rows);
+        assert_eq!(items.len(), rows.len(), "one item per row");
+        assert_eq!(
+            items[0].title,
+            "This computer is monitored by WrenXDR for your household's security."
+        );
+        assert_eq!(
+            items[0].action,
+            MenuAction::None,
+            "text does nothing when chosen"
+        );
+        assert_eq!(items[2].title, "Read more about this monitoring");
+        assert_eq!(items[2].action, MenuAction::Choose(2));
+        assert_eq!(items[3].action, MenuAction::None);
+    }
+
+    #[test]
+    fn a_chosen_link_index_leads_to_the_checked_address_only() {
+        let rows = vec![text("x"), link("https://xdr.example.test/a b")];
+        let items = menu_items(&rows);
+        let MenuAction::Choose(index) = items[1].action else {
+            panic!("the link row has an action");
+        };
+        // A link that does not pass the check is nothing, as wren-core decides.
+        assert_eq!(choose(&rows, index), Choice::Nothing);
+    }
+
+    #[test]
+    fn no_icon_wanted_removes_the_item_and_a_wanted_icon_has_the_fixed_sentence_as_its_words() {
+        assert_eq!(icon_plan(None), IconPlan::Remove);
+        let rows = vec![text("anything")];
+        let expected = "This computer is monitored by WrenXDR for your household's security.";
+        assert_eq!(
+            icon_plan(Some(&rows)),
+            IconPlan::Show {
+                tooltip: expected.to_owned(),
+                accessible: expected.to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn the_picture_is_the_menu_bar_size_at_two_times() {
+        assert_eq!(ICON_SIDE, 36);
+        assert!(crate::art::mark(ICON_SIDE, crate::art::Style::Colour).is_some());
+    }
+
+    #[test]
+    fn the_icon_state_is_unknown_until_asked_then_shown_only_when_all_three_facts_hold() {
+        assert_eq!(icon_state(None), IconState::Unknown);
+        let all = Placement {
+            has_window: true,
+            on_screen: true,
+            occlusion_visible: true,
+        };
+        assert_eq!(icon_state(Some(all)), IconState::Shown);
+        for missing in 0..3 {
+            let mut p = all;
+            match missing {
+                0 => p.has_window = false,
+                1 => p.on_screen = false,
+                _ => p.occlusion_visible = false,
+            }
+            assert_eq!(
+                icon_state(Some(p)),
+                IconState::Hidden,
+                "missing fact {missing}"
+            );
+        }
+    }
+
+    #[test]
+    fn outside_a_bundle_the_notification_centre_is_never_asked_and_nothing_is_shown() {
+        assert_eq!(notify_path(None), NotifyPath::NotInBundle);
+        assert_eq!(notify_path(Some("")), NotifyPath::NotInBundle);
+        assert_eq!(notify_path(Some("x")), NotifyPath::InBundle);
+        assert_eq!(
+            answer_outside_bundle(),
+            Answer::Refused,
+            "not shown, so notified_at stays out"
+        );
+    }
+
+    #[test]
+    fn only_authorized_counts_as_a_working_notification_from_the_settings() {
+        assert_eq!(map_authorization(0), MacAuthorization::NotDetermined);
+        assert_eq!(map_authorization(1), MacAuthorization::Denied);
+        assert_eq!(map_authorization(2), MacAuthorization::Authorized);
+        assert_eq!(map_authorization(3), MacAuthorization::Provisional);
+        assert_eq!(map_authorization(4), MacAuthorization::Other);
+        assert_eq!(map_authorization(-1), MacAuthorization::Other);
+        assert_eq!(
+            crate::parts::notice::notify::answer_macos(true, map_authorization(2)),
+            Answer::Shown
+        );
+        assert_eq!(
+            crate::parts::notice::notify::answer_macos(true, map_authorization(3)),
+            Answer::Refused
+        );
+    }
+
+    #[test]
+    fn a_wake_polls_at_once_and_the_session_changes_change_nothing() {
+        assert_eq!(workspace_reaction(WorkspaceNote::Wake), Some(Msg::Wake));
+        assert_eq!(workspace_reaction(WorkspaceNote::SessionActive), None);
+        assert_eq!(workspace_reaction(WorkspaceNote::SessionResigned), None);
+    }
+
+    #[test]
+    fn the_exit_codes_are_the_design_codes() {
+        assert_eq!(EXIT_CLEAN, 0);
+        assert_eq!(EXIT_PANIC, 3);
+    }
+
+    #[test]
+    fn a_post_wakes_the_main_thread_only_when_the_queue_was_empty() {
+        let mailbox = Mailbox::new();
+        assert!(mailbox.post(1), "the first post wakes");
+        assert!(!mailbox.post(2), "a second one does not wake again");
+        assert_eq!(mailbox.take_all(), vec![1, 2], "oldest first");
+        assert!(mailbox.take_all().is_empty());
+        assert!(mailbox.post(3), "after a drain the next post wakes");
+    }
+
+    #[test]
+    fn posts_from_other_threads_all_arrive_once_in_their_order_per_thread() {
+        let mailbox = std::sync::Arc::new(Mailbox::new());
+        let mut handles = Vec::new();
+        for worker in 0..4_u32 {
+            let mailbox = std::sync::Arc::clone(&mailbox);
+            handles.push(std::thread::spawn(move || {
+                for n in 0..200_u32 {
+                    mailbox.post((worker, n));
+                }
+            }));
+        }
+        let mut got = Vec::new();
+        for handle in handles {
+            handle.join().expect("the poster ends");
+        }
+        got.extend(mailbox.take_all());
+        assert_eq!(got.len(), 800, "no post is lost");
+        for worker in 0..4_u32 {
+            let mine: Vec<u32> = got
+                .iter()
+                .filter(|(w, _)| *w == worker)
+                .map(|(_, n)| *n)
+                .collect();
+            assert_eq!(
+                mine,
+                (0..200).collect::<Vec<u32>>(),
+                "worker {worker} keeps its order"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_wren_test_folder_name_is_a_test_root() {
+        assert!(test_root_name_ok("wren-test-menu_1"));
+        assert!(
+            !test_root_name_ok("wren-test-"),
+            "needs a name after the prefix"
+        );
+        assert!(!test_root_name_ok("wren-tray"), "the prefix is required");
+        assert!(!test_root_name_ok("Wren-test-x"), "lower case only");
+        assert!(!test_root_name_ok("wren-test-a/b"), "no separator");
+        assert!(!test_root_name_ok("wren-test-x y"), "no space");
+        assert!(!test_root_name_ok(&format!("wren-test-{}", "a".repeat(49))));
+    }
+}

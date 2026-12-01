@@ -38,6 +38,8 @@ pub enum Msg {
     Answer(Answer),
     /// The user interface added (`true`) or could not add (`false`) the icon.
     IconAdded(bool),
+    /// The icon's state as the system reports it now (macOS: the placement of the status item, V13).
+    IconSeen(IconState),
     /// The machine woke from sleep (design 4.4).
     Wake,
     /// A second instance asked for the notice (design 5.2).
@@ -195,6 +197,7 @@ impl Driver {
                 self.icon_added = added;
                 input.icon = self.icon;
             }
+            Msg::IconSeen(state) => self.icon = state,
             Msg::Wake => self.part.wake(env.clock),
             Msg::SecondInstance => {
                 if self.icon_added && self.part.second_instance_offer() {
@@ -655,6 +658,20 @@ mod tests {
         assert!(
             has(&rig.send(Msg::Tick), &Cmd::Balloon),
             "retried after 5 minutes"
+        );
+    }
+
+    #[test]
+    fn an_icon_the_system_shows_suppresses_the_sign_in_balloon() {
+        let mut rig = Rig::new(handed(Some(good_file("notify_and_report"))));
+        rig.send(Msg::Tick);
+        rig.send(Msg::Read(handed(Some(good_file("notify_and_report")))));
+        rig.send(Msg::IconAdded(true));
+        rig.send(Msg::IconSeen(IconState::Shown));
+        rig.wait(Duration::from_secs(6));
+        assert!(
+            !has(&rig.send(Msg::Tick), &Cmd::Balloon),
+            "an icon the system shows is not announced again (design 2.4)"
         );
     }
 
