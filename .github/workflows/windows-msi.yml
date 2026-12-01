@@ -80,22 +80,57 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "build of $version failed" }
           }
 
-      # The install tests (design 7.1 and 11.4). Output goes to the job log.
-      - name: Install tests on the runner
+      # The install tests (design 7.1 and 11.4) run detached: the step that starts them returns at once,
+      # and the next step follows their output file, with a limit. A process that a step leaves
+      # running holds that step's handles on the runner, so the tests never share this step's handles.
+      - name: Start the install tests (detached)
         shell: pwsh
-        timeout-minutes: 25
         run: |
-          $out = Join-Path $env:RUNNER_TEMP 'msi'
+          $out = Join-Path $env:RUNNER_TEMP 'install-tests-out.txt'
+          $err = Join-Path $env:RUNNER_TEMP 'install-tests-err.txt'
+          $in = Join-Path $env:RUNNER_TEMP 'install-tests-in.txt'
+          $done = Join-Path $env:RUNNER_TEMP 'install-tests-exit.txt'
+          '' | Set-Content -LiteralPath $in -Encoding ASCII
+          Remove-Item -LiteralPath $done -ErrorAction SilentlyContinue
+          $out_msi = Join-Path $env:RUNNER_TEMP 'msi'
           $program = (Resolve-Path 'target\release\wren.exe').Path
           $hash = (Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash
-          & (Join-Path $PWD 'packaging\windows\test\run-tests.ps1') `
-            -MsiA (Join-Path $out "wren-$env:WREN_MSI_VERSION_A.msi") `
-            -MsiB (Join-Path $out "wren-$env:WREN_MSI_VERSION_B.msi") `
-            -ProgramSha256 $hash `
-            -Manufacturer $env:WREN_MSI_TEST_PUBLISHER `
-            -VersionA $env:WREN_MSI_VERSION_A `
-            -VersionB $env:WREN_MSI_VERSION_B
-          if ($LASTEXITCODE -ne 0) { throw 'install tests failed' }
+          $script = (Resolve-Path 'packaging\windows\test\run-tests.ps1').Path
+          $wrapper = Join-Path $env:RUNNER_TEMP 'run-install-tests.ps1'
+          $lines = @(
+            "& '$script' -MsiA '$(Join-Path $out_msi "wren-$env:WREN_MSI_VERSION_A.msi")' -MsiB '$(Join-Path $out_msi "wren-$env:WREN_MSI_VERSION_B.msi")' -ProgramSha256 '$hash' -Manufacturer '$env:WREN_MSI_TEST_PUBLISHER' -VersionA '$env:WREN_MSI_VERSION_A' -VersionB '$env:WREN_MSI_VERSION_B'",
+            "Set-Content -LiteralPath '$done' -Value `$LASTEXITCODE"
+          )
+          $lines | Set-Content -LiteralPath $wrapper -Encoding UTF8
+          $p = Start-Process -FilePath 'pwsh.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $wrapper) `
+            -PassThru -WindowStyle Hidden -RedirectStandardInput $in -RedirectStandardOutput $out -RedirectStandardError $err
+          Write-Output "install tests started, process $($p.Id)"
+
+      - name: Follow the install tests (limit 25 minutes)
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'install-tests-out.txt'
+          $err = Join-Path $env:RUNNER_TEMP 'install-tests-err.txt'
+          $done = Join-Path $env:RUNNER_TEMP 'install-tests-exit.txt'
+          $deadline = (Get-Date).AddMinutes(25)
+          $shown = 0
+          while (-not (Test-Path -LiteralPath $done) -and (Get-Date) -lt $deadline) {
+            if (Test-Path -LiteralPath $out) {
+              $all = @(Get-Content -LiteralPath $out)
+              for ($i = $shown; $i -lt $all.Count; $i++) { Write-Output $all[$i] }
+              $shown = $all.Count
+            }
+            Start-Sleep -Seconds 10
+          }
+          if (Test-Path -LiteralPath $out) {
+            $all = @(Get-Content -LiteralPath $out)
+            for ($i = $shown; $i -lt $all.Count; $i++) { Write-Output $all[$i] }
+          }
+          if (Test-Path -LiteralPath $err) { Write-Output '--- error stream ---'; Get-Content -LiteralPath $err | Write-Output }
+          if (-not (Test-Path -LiteralPath $done)) { throw 'the install tests did not finish within the limit' }
+          $code = [int](Get-Content -LiteralPath $done | Select-Object -First 1)
+          Write-Output "install tests exit code $code"
+          if ($code -ne 0) { throw 'install tests failed' }
 
       # Ends whatever the tests left running (a tray, a watcher), so that no process of the test
       # holds the job open. The installer's own uninstall is the test's job, not this step's.
