@@ -9,13 +9,18 @@
 
 mod acl;
 mod fsx;
+pub mod instance;
+pub mod log;
 mod notice_files;
 mod paths;
 mod procs;
 mod security;
+pub mod stop;
 mod system;
 
+pub use instance::{WindowsInstance, take_named as take_instance_lock_named};
+pub use log::{WindowsLog, open_log_at};
 pub use notice_files::WindowsNoticeFiles;
 pub use procs::{WindowsProcessInfo, start_value};
-pub use security::is_elevated;
+pub use security::{current_user_sid, is_elevated};
 pub use system::{SystemClock, WindowsLocalTime};

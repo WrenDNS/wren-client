@@ -167,3 +167,17 @@ pub fn finishes_within<T: Send + 'static>(
         Err(_) => panic!("the job did not finish within {limit:?}"),
     }
 }
+
+/// A name for one test's lock or event: `prefix` with a suffix that is unique in this run, so no
+/// test can use the product's own name or another test's.
+pub fn unique_name(prefix: &str) -> String {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    format!(
+        "{prefix}.{}.{n}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    )
+}
