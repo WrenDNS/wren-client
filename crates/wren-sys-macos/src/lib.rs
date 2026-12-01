@@ -17,10 +17,11 @@ mod notice_files;
 mod procs;
 pub mod stop;
 mod system;
+pub mod tray;
 mod user_files;
 
 pub use lock::{InstanceLock, take as take_instance_lock};
 pub use log::MacosLog;
 pub use notice_files::{MacosNoticeFiles, STATUS_DIR};
 pub use procs::MacosProcessInfo;
-pub use system::{MacosLocalTime, SystemClock, effective_uid};
+pub use system::{MacosLocalTime, SystemClock, effective_uid, home_dir};
