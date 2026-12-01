@@ -17,7 +17,7 @@ use wren_core::clock::UtcTime;
 use wren_core::ifaces::NoticeFiles;
 use wren_core::status::{Outcome, check};
 use wren_core::time::parse_utc;
-use wren_sys_windows::{WindowsNoticeFiles, is_elevated};
+use wren_sys_windows::{WindowsNoticeFiles, current_user_sid, is_elevated};
 
 /// The wall clock the status tests use. The good files are written with the same time.
 pub const NOW_TEXT: &str = "2026-11-30T09:00:00Z";
@@ -231,4 +231,36 @@ pub fn make_event(name: &str, sddl: Option<&str>) -> std::os::windows::io::Owned
     assert!(!handle.is_null(), "the event is made");
     // SAFETY: `handle` is a new handle from `CreateEventW`, owned by nothing else.
     unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) }
+}
+
+/// Makes a folder (and its parents) that the user owns, as the product's own folder in the user's profile
+/// is. A standard run owns what it makes. An elevated run makes folders owned by the Administrators group,
+/// which the presence reader refuses as not the user's own (design 4.2), so the owner is set to the user.
+pub fn make_user_folder(path: &Path) {
+    fs::create_dir_all(path).expect("the folder is made");
+    if is_elevated() {
+        let me = current_user_sid().expect("the user's SID");
+        let done = Command::new("icacls")
+            .arg(path)
+            .arg("/setowner")
+            .arg(format!("*{}", sid_text(&me)))
+            .output()
+            .expect("icacls runs");
+        assert!(done.status.success(), "the owner of the folder is set");
+    }
+}
+
+/// The text form of a binary SID, `S-1-5-...`.
+fn sid_text(sid: &[u8]) -> String {
+    let authority = sid[2..8]
+        .iter()
+        .fold(0_u64, |all, byte| (all << 8) | u64::from(*byte));
+    let mut text = format!("S-{}-{authority}", sid[0]);
+    let mut at = 8;
+    while let Some(part) = sid.get(at..at + 4) {
+        let value = u32::from_le_bytes([part[0], part[1], part[2], part[3]]);
+        text.push_str(&format!("-{value}"));
+        at += 4;
+    }
+    text
 }

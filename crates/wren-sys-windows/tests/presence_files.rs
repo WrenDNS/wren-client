@@ -11,7 +11,7 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::{NOW_TEXT, Scratch, elevated_run, make_junction};
+use common::{NOW_TEXT, Scratch, elevated_run, make_junction, make_user_folder};
 use wren_core::ifaces::{NoticeFiles, PresenceRead, ProcessId};
 use wren_sys_windows::{WindowsNoticeFiles, WindowsProcessInfo};
 
@@ -81,7 +81,7 @@ fn a_second_write_replaces_the_first_and_leaves_no_temporary_file_behind() {
 fn a_temporary_file_left_by_an_earlier_run_with_this_pid_does_not_stop_the_write() {
     let scratch = Scratch::new("presence-stale-temp");
     let wren = wren_of(scratch.path());
-    fs::create_dir(&wren).expect("the folder is made");
+    make_user_folder(&wren);
     let stale = wren.join(wren_core_temp_name());
     fs::write(&stale, b"left over").expect("the stale file is made");
     let files = files_in(scratch.path());
@@ -239,7 +239,8 @@ fn a_folder_in_place_of_the_presence_file_is_unusable_and_the_write_is_refused_w
 {
     let scratch = Scratch::new("presence-folder-as-file");
     let wren = wren_of(scratch.path());
-    fs::create_dir_all(wren.join(PRESENCE_NAME)).expect("the folder in the way is made");
+    make_user_folder(&wren);
+    fs::create_dir(wren.join(PRESENCE_NAME)).expect("the folder in the way is made");
     let files = files_in(scratch.path());
     assert_eq!(
         files.read_presence(),
@@ -277,7 +278,7 @@ fn a_file_in_place_of_the_wren_folder_is_refused_for_the_read_the_write_and_the_
 fn a_stale_temporary_file_with_a_second_link_is_removed_by_its_name_and_the_other_name_is_kept() {
     let scratch = Scratch::new("presence-stale-linked");
     let wren = wren_of(scratch.path());
-    fs::create_dir(&wren).expect("the folder is made");
+    make_user_folder(&wren);
     let stale = wren.join(wren_core_temp_name());
     fs::write(&stale, b"left over").expect("the stale file is made");
     let other_name = scratch.join("other-name.tmp");
@@ -324,7 +325,7 @@ fn a_presence_file_with_a_second_link_is_replaced_by_name_and_the_other_link_kee
 fn a_junction_as_the_stale_temporary_name_stops_the_write_and_its_target_is_never_touched() {
     let scratch = Scratch::new("presence-stale-junction");
     let wren = wren_of(scratch.path());
-    fs::create_dir(&wren).expect("the folder is made");
+    make_user_folder(&wren);
     let target = scratch.join("target");
     fs::create_dir(&target).expect("the target is made");
     fs::write(target.join("keep.txt"), b"keep").expect("the file in the target is made");
