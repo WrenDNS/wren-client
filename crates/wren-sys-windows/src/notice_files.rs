@@ -997,12 +997,37 @@ mod tests {
     /// Replaces the access list of `path` with these entries only, with nothing inherited. The owner of an
     /// object may always set its list, so a standard user can do this to a fixture of its own.
     fn only_these_entries(path: &Path, entries: &[&str]) -> bool {
-        Command::new("icacls")
+        let set = Command::new("icacls")
             .arg(path)
             .args(["/inheritance:r", "/grant:r"])
             .args(entries)
             .output()
-            .is_ok_and(|done| done.status.success())
+            .is_ok_and(|done| done.status.success());
+        // An elevated run can leave an entry of the running user behind (the user is not the owner there, the
+        // Administrators group is), and the fixture is the agent's lists only, so it is taken out by its SID.
+        let me = current_user_sid().expect("a token");
+        let removed = Command::new("icacls")
+            .arg(path)
+            .arg("/remove:g")
+            .arg(format!("*{}", sid_text(&me)))
+            .output()
+            .is_ok_and(|done| done.status.success());
+        set && removed
+    }
+
+    /// The text form of a binary SID, `S-1-5-...`.
+    fn sid_text(sid: &[u8]) -> String {
+        let authority = sid[2..8]
+            .iter()
+            .fold(0_u64, |all, byte| (all << 8) | u64::from(*byte));
+        let mut text = format!("S-{}-{authority}", sid[0]);
+        let mut at = 8;
+        while let Some(part) = sid.get(at..at + 4) {
+            let value = u32::from_le_bytes([part[0], part[1], part[2], part[3]]);
+            text.push_str(&format!("-{value}"));
+            at += 4;
+        }
+        text
     }
 
     /// The rights that the list of an open handle gives to the Users group on the object itself.
