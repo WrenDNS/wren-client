@@ -39,3 +39,24 @@ path = "fuzz_targets/explain_link.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "dbus_message"
+path = "fuzz_targets/dbus_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sasl_line"
+path = "fuzz_targets/sasl_line.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dbus_body"
+path = "fuzz_targets/dbus_body.rs"
+test = false
+doc = false
+bench = false

@@ -5,10 +5,12 @@
 
 pub mod art;
 pub mod clock;
+pub mod dbus;
 pub mod driver;
 pub mod explain_url;
 pub mod ifaces;
 pub mod instance;
+pub mod linux_tray;
 pub mod log;
 pub mod panel;
 pub mod parts;

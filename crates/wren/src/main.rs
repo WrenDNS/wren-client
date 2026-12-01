@@ -16,6 +16,11 @@
 use std::io::Write;
 use std::process::ExitCode;
 
+#[cfg(target_os = "linux")]
+mod linux_tray;
+#[cfg(target_os = "linux")]
+use linux_tray::{run_tray, run_watcher};
+
 /// The exit code of a usage error, as `sysexits.h` gives it.
 const USAGE: u8 = 64;
 
@@ -58,15 +63,15 @@ fn run_watcher() -> ExitCode {
     }
 }
 
-/// The tray and the watcher exist on Windows only in this step.
-#[cfg(not(windows))]
+/// The tray and the watcher exist on Windows and Linux only in this step.
+#[cfg(not(any(windows, target_os = "linux")))]
 fn run_tray() -> ExitCode {
     complain("wren --tray needs the Windows tray, which this build does not have on this system");
     ExitCode::from(NO_NATIVE_LAYER)
 }
 
 /// See [`run_tray`].
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn run_watcher() -> ExitCode {
     complain("usage: wren --print | wren --check | wren --tray");
     ExitCode::from(USAGE)
@@ -274,7 +279,7 @@ mod native {
 use native::{print_panel, run_check};
 
 /// The exit code of a command this system has no native layer for (the tray is Windows only so far).
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 const NO_NATIVE_LAYER: u8 = 70;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

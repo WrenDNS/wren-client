@@ -160,7 +160,7 @@ fn list_rows(entries: &[Entry], prefix: &str) -> Vec<Row> {
 }
 
 /// One entry's words, with its state word in brackets when it has one.
-fn entry_line(entry: &Entry, prefix: &str) -> String {
+pub(crate) fn entry_line(entry: &Entry, prefix: &str) -> String {
     let sentence = entry_sentence(entry, prefix);
     match entry.state {
         Some(state) => format!("{sentence} ({})", fixed(state_id(state))),
@@ -199,7 +199,7 @@ fn version_line(version: &str) -> String {
 }
 
 /// The text with this id. The table has every id used here, and a test checks that.
-fn fixed(id: &str) -> String {
+pub(crate) fn fixed(id: &str) -> String {
     text(id).unwrap_or_default().to_owned()
 }
 
