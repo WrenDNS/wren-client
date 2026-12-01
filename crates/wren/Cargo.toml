@@ -18,6 +18,10 @@ path = "src/main.rs"
 [dependencies]
 wren-core = { path = "../wren-core" }
 
+# Test hooks for live runs only (off by default; see wren-sys-windows/Cargo.toml).
+[features]
+test-hooks = ["wren-sys-windows/test-hooks"]
+
 # The native layer of each system (design section 3.1). Linux, macOS and Windows have one in this step.
 [target.'cfg(target_os = "linux")'.dependencies]
 wren-sys-linux = { path = "../wren-sys-linux" }

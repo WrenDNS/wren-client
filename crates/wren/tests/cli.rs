@@ -11,14 +11,26 @@ fn wren(args: &[&std::ffi::OsStr]) -> std::process::Output {
         .expect("the program runs")
 }
 
+/// An argument the program does not know is a usage error on every system. The commands that start
+/// the tray or the watcher are never run here: on Windows they start a real tray in the session.
 #[test]
-fn no_argument_or_an_unknown_one_is_a_usage_error() {
-    for args in [vec![], vec!["--tray"], vec!["--print", "extra"]] {
+fn an_unknown_argument_is_a_usage_error() {
+    for args in [vec!["--print", "extra"], vec!["--bogus"]] {
         let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| std::ffi::OsStr::new(*a)).collect();
         let out = wren(&args);
         assert_eq!(out.status.code(), Some(64));
         assert!(String::from_utf8_lossy(&out.stderr).contains("usage"));
     }
+}
+
+/// With no argument, the program is the watcher on Windows (design 5.1), and a usage error elsewhere
+/// in this build. Only the usage case runs here.
+#[cfg(not(windows))]
+#[test]
+fn no_argument_is_a_usage_error_on_this_system() {
+    let out = wren(&[]);
+    assert_eq!(out.status.code(), Some(64));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("usage"));
 }
 
 #[cfg(unix)]

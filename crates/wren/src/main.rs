@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The `wren` program. In this build it has two terminal commands (design sections 5.5 and 16.6):
+//! The `wren` program (design section 5). Its commands (design sections 5.5, 5.1 and 16.6):
 //!
 //! - `wren --print` prints the panel the tray would show now, in the words of section 2.3.
 //! - `wren --check` runs the checks of section 4.1 once and prints what it found, in the words of
 //!   section 16.6, with the reason code of a failed check. It never prints anything from the file.
+//! - `wren --tray` runs the tray of this session (Windows): the icon, the menu, the notice.
+//! - `wren` with no argument is the watcher (Windows): it starts `wren --tray` and restarts it.
 //!
-//! Neither shows an icon, takes a lock, writes or deletes a file, or opens a socket.
+//! The terminal commands show no icon, take no lock, write or delete no file and open no socket.
+
+// A windowed program on Windows: the watcher and the tray start with no console window. The terminal
+// commands attach to their parent's console (design 5.5).
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -28,11 +34,42 @@ fn main() -> ExitCode {
     match args.as_slice() {
         [flag] if flag == "--print" => print_panel(),
         [flag] if flag == "--check" => run_check(),
+        [flag] if flag == "--tray" => run_tray(),
+        [] => run_watcher(),
         _ => {
-            complain("usage: wren --print | wren --check");
+            complain("usage: wren --print | wren --check | wren --tray, or wren with no argument");
             ExitCode::from(USAGE)
         }
     }
+}
+
+/// `wren --tray`: the tray of this session. Its exit code is 0 for a clean stop (design 5.3).
+#[cfg(windows)]
+fn run_tray() -> ExitCode {
+    ExitCode::from(wren_sys_windows::tray::run_tray())
+}
+
+/// `wren` with no argument: the watcher (design 5.1), on Windows.
+#[cfg(windows)]
+fn run_watcher() -> ExitCode {
+    match wren_sys_windows::tray::Config::for_run() {
+        Ok(config) => ExitCode::from(wren_sys_windows::watcher::run(&config.stop_name)),
+        Err(_) => ExitCode::from(2),
+    }
+}
+
+/// The tray and the watcher exist on Windows only in this step.
+#[cfg(not(windows))]
+fn run_tray() -> ExitCode {
+    complain("wren --tray needs the Windows tray, which this build does not have on this system");
+    ExitCode::from(NO_NATIVE_LAYER)
+}
+
+/// See [`run_tray`].
+#[cfg(not(windows))]
+fn run_watcher() -> ExitCode {
+    complain("usage: wren --print | wren --check | wren --tray");
+    ExitCode::from(USAGE)
 }
 
 /// What the two commands print, made from the result of a read. Nothing here touches the system,
@@ -207,6 +244,8 @@ mod native {
 
     /// `wren --print`: the panel rows the tray would show, or nothing when no notice applies.
     pub fn print_panel() -> ExitCode {
+        #[cfg(windows)]
+        wren_sys_windows::console::attach_to_parent_when_no_output();
         match print_lines(&read_now(&system_files()), &LocalTime, VERSION) {
             Some(lines) => {
                 emit(&lines);
@@ -220,6 +259,8 @@ mod native {
     /// `wren --check`: the result of the checks, the reason code, and the status folder. The exit
     /// code is 0 for a good read, 1 for not found, 2 for an untrusted read and 3 for a read error.
     pub fn run_check() -> ExitCode {
+        #[cfg(windows)]
+        wren_sys_windows::console::attach_to_parent_when_no_output();
         let files = system_files();
         let outcome = read_now(&files);
         let (mut lines, code) = check_lines(&outcome, elevated(), &folder_text(&files));
