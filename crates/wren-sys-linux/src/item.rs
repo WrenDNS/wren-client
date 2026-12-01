@@ -21,10 +21,20 @@ const ITEM_IFACE: &str = "org.kde.StatusNotifierItem";
 const MENU_IFACE: &str = "com.canonical.dbusmenu";
 const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 const PEER_IFACE: &str = "org.freedesktop.DBus.Peer";
+const INTROSPECTABLE_IFACE: &str = "org.freedesktop.DBus.Introspectable";
 /// The icon name a host looks up first. No icon theme ships it, so hosts use the pixmap.
 const ICON_NAME: &str = "wren-monitoring";
-/// The error a call the item does not have gets (design 10.1: a real error reply, not silence).
+/// The error a call to a method the item does not have gets (design 10.1: a real error reply, not
+/// silence).
 const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
+/// The error a call to an object path the tray does not serve gets.
+const UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
+/// The error a call to an interface the object does not have gets.
+const UNKNOWN_INTERFACE: &str = "org.freedesktop.DBus.Error.UnknownInterface";
+/// The error a read or write of a property the interface does not have gets.
+const UNKNOWN_PROPERTY: &str = "org.freedesktop.DBus.Error.UnknownProperty";
+/// The error a write of a property gets: every property of the item is read only.
+const PROPERTY_READ_ONLY: &str = "org.freedesktop.DBus.Error.PropertyReadOnly";
 /// The error a call with other arguments than its method takes gets.
 const INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
 
@@ -105,13 +115,32 @@ impl Item {
         if self.active { "Active" } else { "Passive" }
     }
 
-    /// Answers one method call addressed to the item or the menu, and reports what else to do. A
-    /// call the item does not have gets the error `UnknownMethod`; a call whose arguments are not
-    /// the ones its method takes gets `InvalidArgs`. Both are real error replies (design 10.1).
+    /// Answers one method call addressed to the item or the menu, and reports what else to do. Every
+    /// call that cannot be served gets a real error reply (design 10.1): `UnknownObject` for a path
+    /// the tray does not have, `UnknownInterface` for an interface the object does not have (also
+    /// as the argument of the property calls), `UnknownMethod` for a method the interface does not
+    /// have, `InvalidArgs` for arguments other than the method takes, `UnknownProperty` and
+    /// `PropertyReadOnly` for the property calls.
     pub fn serve(&self, bus: &mut Bus, call: Message) -> Served {
         let path = call.path.clone().unwrap_or_default();
         let interface = call.interface.clone().unwrap_or_default();
         let member = call.member.clone().unwrap_or_default();
+        let own = match path.as_str() {
+            ITEM_PATH => ITEM_IFACE,
+            MENU_PATH => MENU_IFACE,
+            _ => {
+                bus.reply_error(&call, UNKNOWN_OBJECT);
+                return Served::Nothing;
+            }
+        };
+        let known_interface = matches!(
+            interface.as_str(),
+            PEER_IFACE | PROPERTIES_IFACE | INTROSPECTABLE_IFACE
+        ) || interface == own;
+        if !known_interface && !interface.is_empty() {
+            bus.reply_error(&call, UNKNOWN_INTERFACE);
+            return Served::Nothing;
+        }
         let Some(expected) = expected_args(&path, &interface, &member) else {
             bus.reply_error(&call, UNKNOWN_METHOD);
             return Served::Nothing;
@@ -120,8 +149,31 @@ impl Item {
             bus.reply_error(&call, INVALID_ARGS);
             return Served::Nothing;
         }
+        if interface == PROPERTIES_IFACE && call.text_arg(0) != Some(own) {
+            bus.reply_error(&call, UNKNOWN_INTERFACE);
+            return Served::Nothing;
+        }
         match (path.as_str(), interface.as_str(), member.as_str()) {
             (_, PEER_IFACE, "Ping") => bus.reply(&call, &[]),
+            (_, INTROSPECTABLE_IFACE, "Introspect") => {
+                let xml = if path == ITEM_PATH {
+                    ITEM_XML
+                } else {
+                    MENU_XML
+                };
+                bus.reply(&call, &[s(xml)]);
+            }
+            (_, PROPERTIES_IFACE, "Set") => {
+                let known = call
+                    .text_arg(1)
+                    .is_some_and(|name| self.property(own, name).is_some());
+                let error = if known {
+                    PROPERTY_READ_ONLY
+                } else {
+                    UNKNOWN_PROPERTY
+                };
+                bus.reply_error(&call, error);
+            }
             (ITEM_PATH, PROPERTIES_IFACE, "Get") => self.property_reply(bus, &call, ITEM_IFACE),
             (ITEM_PATH, PROPERTIES_IFACE, "GetAll") => {
                 self.all_properties_reply(bus, &call, ITEM_IFACE)
@@ -201,20 +253,27 @@ impl Item {
             .map(|(_, value)| value)
     }
 
+    /// The value of one property of `interface` (the item's or the menu's), or `None` for a name it
+    /// does not have.
+    fn property(&self, interface: &str, name: &str) -> Option<Value> {
+        match (interface, name) {
+            (ITEM_IFACE, name) => self.item_property(name),
+            (MENU_IFACE, "Version") => Some(u(3)),
+            (MENU_IFACE, "TextDirection") => Some(s("ltr")),
+            (MENU_IFACE, "Status") => Some(s("normal")),
+            (MENU_IFACE, "IconThemePath") => array("s", Vec::new()).ok(),
+            _ => None,
+        }
+    }
+
     /// The reply to `Properties.Get` for `interface`: the value in a variant.
     fn property_reply(&self, bus: &mut Bus, call: &Message, interface: &str) {
-        let name = call.text_arg(1).map(str::to_owned);
-        let value = match (interface, name.as_deref()) {
-            (ITEM_IFACE, Some(name)) => self.item_property(name),
-            (MENU_IFACE, Some("Version")) => Some(u(3)),
-            (MENU_IFACE, Some("TextDirection")) => Some(s("ltr")),
-            (MENU_IFACE, Some("Status")) => Some(s("normal")),
-            (MENU_IFACE, Some("IconThemePath")) => array("s", Vec::new()).ok(),
-            _ => None,
-        };
+        let value = call
+            .text_arg(1)
+            .and_then(|name| self.property(interface, name));
         match value {
             Some(value) => bus.reply(call, &[variant(value)]),
-            None => bus.reply_error(call, "org.freedesktop.DBus.Error.UnknownProperty"),
+            None => bus.reply_error(call, UNKNOWN_PROPERTY),
         }
     }
 
@@ -230,11 +289,10 @@ impl Item {
                 all.push(("IconPixmap".to_owned(), Self::pixmap_value()));
                 all
             }
-            _ => vec![
-                ("Version".to_owned(), u(3)),
-                ("TextDirection".to_owned(), s("ltr")),
-                ("Status".to_owned(), s("normal")),
-            ],
+            _ => MENU_PROPERTIES
+                .iter()
+                .filter_map(|name| Some(((*name).to_owned(), self.property(MENU_IFACE, name)?)))
+                .collect(),
         };
         let entries: Vec<(String, Value)> = entries
             .into_iter()
@@ -320,6 +378,81 @@ impl Item {
     }
 }
 
+/// The properties of the menu interface, in the order `GetAll` lists them.
+const MENU_PROPERTIES: [&str; 4] = ["Version", "TextDirection", "Status", "IconThemePath"];
+
+/// The introspection of the item's object: the interfaces it has, for the tools that ask
+/// (`gdbus introspect`, `busctl introspect`, and `gdbus call` to type its arguments).
+const ITEM_XML: &str = concat!(
+    "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" ",
+    "\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n",
+    "<node>\n",
+    " <interface name=\"org.freedesktop.DBus.Introspectable\">\n",
+    "  <method name=\"Introspect\"><arg name=\"xml\" type=\"s\" direction=\"out\"/></method>\n",
+    " </interface>\n",
+    " <interface name=\"org.freedesktop.DBus.Peer\">\n",
+    "  <method name=\"Ping\"/>\n",
+    " </interface>\n",
+    " <interface name=\"org.freedesktop.DBus.Properties\">\n",
+    "  <method name=\"Get\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method>\n",
+    "  <method name=\"GetAll\"><arg type=\"s\" direction=\"in\"/><arg type=\"a{sv}\" direction=\"out\"/></method>\n",
+    "  <method name=\"Set\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/></method>\n",
+    " </interface>\n",
+    " <interface name=\"org.kde.StatusNotifierItem\">\n",
+    "  <method name=\"ContextMenu\"><arg name=\"x\" type=\"i\" direction=\"in\"/><arg name=\"y\" type=\"i\" direction=\"in\"/></method>\n",
+    "  <method name=\"Activate\"><arg name=\"x\" type=\"i\" direction=\"in\"/><arg name=\"y\" type=\"i\" direction=\"in\"/></method>\n",
+    "  <method name=\"SecondaryActivate\"><arg name=\"x\" type=\"i\" direction=\"in\"/><arg name=\"y\" type=\"i\" direction=\"in\"/></method>\n",
+    "  <method name=\"Scroll\"><arg name=\"delta\" type=\"i\" direction=\"in\"/><arg name=\"orientation\" type=\"s\" direction=\"in\"/></method>\n",
+    "  <signal name=\"NewIcon\"/>\n",
+    "  <signal name=\"NewToolTip\"/>\n",
+    "  <signal name=\"NewStatus\"><arg type=\"s\"/></signal>\n",
+    "  <property name=\"Category\" type=\"s\" access=\"read\"/>\n",
+    "  <property name=\"Id\" type=\"s\" access=\"read\"/>\n",
+    "  <property name=\"Title\" type=\"s\" access=\"read\"/>\n",
+    "  <property name=\"Status\" type=\"s\" access=\"read\"/>\n",
+    "  <property name=\"WindowId\" type=\"i\" access=\"read\"/>\n",
+    "  <property name=\"IconName\" type=\"s\" access=\"read\"/>\n",
+    "  <property name=\"IconPixmap\" type=\"a(iiay)\" access=\"read\"/>\n",
+    "  <property name=\"OverlayIconName\" type=\"s\" access=\"read\"/>\n",
+    "  <property name=\"AttentionIconName\" type=\"s\" access=\"read\"/>\n",
+    "  <property name=\"ToolTip\" type=\"(sa(iiay)ss)\" access=\"read\"/>\n",
+    "  <property name=\"ItemIsMenu\" type=\"b\" access=\"read\"/>\n",
+    "  <property name=\"Menu\" type=\"o\" access=\"read\"/>\n",
+    "  <property name=\"IconThemePath\" type=\"s\" access=\"read\"/>\n",
+    " </interface>\n",
+    "</node>\n",
+);
+
+/// The introspection of the menu's object (see [`ITEM_XML`]).
+const MENU_XML: &str = concat!(
+    "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" ",
+    "\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n",
+    "<node>\n",
+    " <interface name=\"org.freedesktop.DBus.Introspectable\">\n",
+    "  <method name=\"Introspect\"><arg name=\"xml\" type=\"s\" direction=\"out\"/></method>\n",
+    " </interface>\n",
+    " <interface name=\"org.freedesktop.DBus.Peer\">\n",
+    "  <method name=\"Ping\"/>\n",
+    " </interface>\n",
+    " <interface name=\"org.freedesktop.DBus.Properties\">\n",
+    "  <method name=\"Get\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method>\n",
+    "  <method name=\"GetAll\"><arg type=\"s\" direction=\"in\"/><arg type=\"a{sv}\" direction=\"out\"/></method>\n",
+    "  <method name=\"Set\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/></method>\n",
+    " </interface>\n",
+    " <interface name=\"com.canonical.dbusmenu\">\n",
+    "  <method name=\"GetLayout\"><arg name=\"parentId\" type=\"i\" direction=\"in\"/><arg name=\"recursionDepth\" type=\"i\" direction=\"in\"/><arg name=\"propertyNames\" type=\"as\" direction=\"in\"/><arg name=\"revision\" type=\"u\" direction=\"out\"/><arg name=\"layout\" type=\"(ia{sv}av)\" direction=\"out\"/></method>\n",
+    "  <method name=\"GetGroupProperties\"><arg name=\"ids\" type=\"ai\" direction=\"in\"/><arg name=\"propertyNames\" type=\"as\" direction=\"in\"/><arg name=\"properties\" type=\"a(ia{sv})\" direction=\"out\"/></method>\n",
+    "  <method name=\"AboutToShow\"><arg name=\"id\" type=\"i\" direction=\"in\"/><arg name=\"needUpdate\" type=\"b\" direction=\"out\"/></method>\n",
+    "  <method name=\"Event\"><arg name=\"id\" type=\"i\" direction=\"in\"/><arg name=\"eventId\" type=\"s\" direction=\"in\"/><arg name=\"data\" type=\"v\" direction=\"in\"/><arg name=\"timestamp\" type=\"u\" direction=\"in\"/></method>\n",
+    "  <signal name=\"LayoutUpdated\"><arg name=\"revision\" type=\"u\"/><arg name=\"parent\" type=\"i\"/></signal>\n",
+    "  <property name=\"Version\" type=\"u\" access=\"read\"/>\n",
+    "  <property name=\"TextDirection\" type=\"s\" access=\"read\"/>\n",
+    "  <property name=\"Status\" type=\"s\" access=\"read\"/>\n",
+    "  <property name=\"IconThemePath\" type=\"as\" access=\"read\"/>\n",
+    " </interface>\n",
+    "</node>\n",
+);
+
 /// The product's name as the text table has it (the title of the sign-in notification).
 fn product_name() -> String {
     balloon().0
@@ -345,6 +478,8 @@ fn array_empty() -> Value {
 fn expected_args(path: &str, interface: &str, member: &str) -> Option<&'static str> {
     match (path, interface, member) {
         (_, PEER_IFACE, "Ping") => Some(""),
+        (_, INTROSPECTABLE_IFACE, "Introspect") => Some(""),
+        (_, PROPERTIES_IFACE, "Set") => Some("ssv"),
         (ITEM_PATH | MENU_PATH, PROPERTIES_IFACE, "Get") => Some("ss"),
         (ITEM_PATH | MENU_PATH, PROPERTIES_IFACE, "GetAll") => Some("s"),
         (ITEM_PATH, ITEM_IFACE, "Activate" | "SecondaryActivate" | "ContextMenu") => Some("ii"),

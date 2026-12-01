@@ -1305,6 +1305,226 @@ fn an_unknown_method_and_bad_arguments_get_real_error_replies_the_bus_delivers()
     assert_eq!(end(stop, tray), 0);
 }
 
+/// One refused call: what it is, its path, interface, member and arguments, and the error name.
+struct Case(
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    Vec<Value>,
+    &'static str,
+);
+
+/// The error name of a refused call, or the text of the reply when the call was not refused.
+fn refusal(client: &mut Conn, path: &str, iface: &str, member: &str, args: &[Value]) -> String {
+    match call(client, &item_name(), path, iface, member, args) {
+        Ok(reply) => format!("accepted: {:?}", reply.body),
+        Err(error) => error,
+    }
+}
+
+#[test]
+fn every_call_the_tray_cannot_serve_gets_the_error_the_protocol_names_for_it() {
+    let _guard = serial();
+    if !is_root() {
+        eprintln!("skipped: the status file must be owned by root (design 4.1)");
+        return;
+    }
+    let scratch = Scratch::new("tray-error-names");
+    let bus = Bus::start(scratch.path());
+    let _watch = watcher(bus.socket.clone(), true, Arc::default());
+    let (options, stop) = options(status_dir(&scratch, "icon_only"), bus.socket.clone());
+    let tray = thread::spawn(move || run(options));
+    let mut client = connect(&bus.socket);
+    assert!(
+        wait_for(Duration::from_secs(10), || item_text(&mut client, "Id")
+            .is_some()),
+        "the tray is on the bus"
+    );
+    let item = "org.kde.StatusNotifierItem";
+    let menu = "com.canonical.dbusmenu";
+    let props = "org.freedesktop.DBus.Properties";
+    let cases: Vec<Case> = vec![
+        Case(
+            "an object path the tray does not have",
+            "/Other",
+            item,
+            "Activate",
+            vec![i(0), i(0)],
+            "UnknownObject",
+        ),
+        Case(
+            "an interface the object does not have",
+            "/StatusNotifierItem",
+            "com.example.Nope",
+            "Do",
+            vec![],
+            "UnknownInterface",
+        ),
+        Case(
+            "the menu's interface on the item's path",
+            "/StatusNotifierItem",
+            menu,
+            "AboutToShow",
+            vec![i(0)],
+            "UnknownInterface",
+        ),
+        Case(
+            "a method the interface does not have",
+            "/MenuBar",
+            menu,
+            "NoSuchMethod",
+            vec![],
+            "UnknownMethod",
+        ),
+        Case(
+            "Get of another interface",
+            "/StatusNotifierItem",
+            props,
+            "Get",
+            vec![s("com.example.Nope"), s("Title")],
+            "UnknownInterface",
+        ),
+        Case(
+            "Get of the menu's interface on the item's path",
+            "/StatusNotifierItem",
+            props,
+            "Get",
+            vec![s(menu), s("Version")],
+            "UnknownInterface",
+        ),
+        Case(
+            "GetAll of another interface",
+            "/MenuBar",
+            props,
+            "GetAll",
+            vec![s("com.example.Nope")],
+            "UnknownInterface",
+        ),
+        Case(
+            "Get of a property that does not exist",
+            "/StatusNotifierItem",
+            props,
+            "Get",
+            vec![s(item), s("NoSuchProperty")],
+            "UnknownProperty",
+        ),
+        Case(
+            "Set of a property of the item",
+            "/StatusNotifierItem",
+            props,
+            "Set",
+            vec![s(item), s("Title"), variant(s("x"))],
+            "PropertyReadOnly",
+        ),
+        Case(
+            "Set of a property that does not exist",
+            "/StatusNotifierItem",
+            props,
+            "Set",
+            vec![s(item), s("NoSuchProperty"), variant(s("x"))],
+            "UnknownProperty",
+        ),
+        Case(
+            "Set of another interface",
+            "/StatusNotifierItem",
+            props,
+            "Set",
+            vec![s("com.example.Nope"), s("Title"), variant(s("x"))],
+            "UnknownInterface",
+        ),
+        Case(
+            "arguments of the wrong type",
+            "/StatusNotifierItem",
+            item,
+            "Scroll",
+            vec![i(1), i(2)],
+            "InvalidArgs",
+        ),
+    ];
+    for Case(what, path, iface, member, args, name) in cases {
+        let got = refusal(&mut client, path, iface, member, &args);
+        assert!(
+            got.contains(&format!("org.freedesktop.DBus.Error.{name}")),
+            "{what}: {got}"
+        );
+    }
+    assert_eq!(end(stop, tray), 0);
+}
+
+#[test]
+fn the_item_and_the_menu_introspect_and_the_listed_names_are_served() {
+    let _guard = serial();
+    if !is_root() {
+        eprintln!("skipped: the status file must be owned by root (design 4.1)");
+        return;
+    }
+    let scratch = Scratch::new("tray-introspect");
+    let bus = Bus::start(scratch.path());
+    let _watch = watcher(bus.socket.clone(), true, Arc::default());
+    let (options, stop) = options(status_dir(&scratch, "icon_only"), bus.socket.clone());
+    let tray = thread::spawn(move || run(options));
+    let mut client = connect(&bus.socket);
+    assert!(
+        wait_for(Duration::from_secs(10), || item_text(&mut client, "Id")
+            .is_some()),
+        "the tray is on the bus"
+    );
+    let introspectable = "org.freedesktop.DBus.Introspectable";
+    for (path, expected) in [
+        ("/StatusNotifierItem", "org.kde.StatusNotifierItem"),
+        ("/MenuBar", "com.canonical.dbusmenu"),
+    ] {
+        let reply = call(
+            &mut client,
+            &item_name(),
+            path,
+            introspectable,
+            "Introspect",
+            &[],
+        )
+        .expect("the object introspects");
+        let xml = reply.body.first().and_then(text_of).expect("a string");
+        assert!(xml.contains("<node>"), "{path}");
+        assert!(xml.contains(expected), "{path}: {xml}");
+        assert!(xml.contains(introspectable), "{path}");
+    }
+    // Every property the introspection names is served by Get, and none is writable.
+    let reply = call(
+        &mut client,
+        &item_name(),
+        "/StatusNotifierItem",
+        introspectable,
+        "Introspect",
+        &[],
+    )
+    .expect("introspects");
+    let xml = reply.body.first().and_then(text_of).expect("a string");
+    let names: Vec<&str> = xml
+        .lines()
+        .filter(|line| line.contains("<property "))
+        .filter_map(|line| line.split("name=\"").nth(1)?.split('"').next())
+        .collect();
+    assert!(names.len() >= 10, "{names:?}");
+    for name in names {
+        assert!(
+            item_text(&mut client, name).is_some()
+                || call(
+                    &mut client,
+                    &item_name(),
+                    "/StatusNotifierItem",
+                    "org.freedesktop.DBus.Properties",
+                    "Get",
+                    &[s("org.kde.StatusNotifierItem"), s(name)],
+                )
+                .is_ok(),
+            "{name} is named by the introspection and is served"
+        );
+    }
+    assert!(!xml.contains("access=\"write\"") && !xml.contains("readwrite"));
+    assert_eq!(end(stop, tray), 0);
+}
+
 #[test]
 fn a_peer_that_sends_an_oversized_frame_ends_the_tray_with_code_one() {
     let _guard = serial();
