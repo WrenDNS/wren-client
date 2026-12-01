@@ -79,7 +79,7 @@ pub fn panel(
 }
 
 /// Rows 1 and 9: the fixed sentence and the version line.
-fn fixed_alone(version: &str) -> Vec<Row> {
+pub fn fixed_alone(version: &str) -> Vec<Row> {
     vec![
         Row::Text(fixed("notice.monitored-1")),
         Row::Text(version_line(version)),

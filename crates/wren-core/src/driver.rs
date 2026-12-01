@@ -18,9 +18,9 @@
 
 use std::time::Duration;
 
-use crate::ifaces::{IconState, ProcessId};
+use crate::ifaces::{IconState, NoticeFiles, PresenceRead, ProcessId};
 use crate::log::Event;
-use crate::panel::Row;
+use crate::panel::{Row, fixed_alone};
 use crate::parts::notice::notify::Answer;
 use crate::parts::notice::part::{Env, Input, NoticePart, PresenceStep, ReadFeed, Report};
 use crate::parts::notice::yield_rule::Role;
@@ -46,7 +46,17 @@ pub enum Msg {
     Note(Event),
     /// The program stops cleanly (design 5.3).
     Stop,
+    /// The user interface thread answered a ping (design 3.4).
+    UiAlive,
 }
+
+/// How long the presence file may be written after the user interface thread last answered a ping
+/// (design 3.4: a hung user interface thread lets the presence file go stale, and the agent reports it).
+pub const UI_ANSWER_WITHIN: Duration = Duration::from_secs(60);
+/// How often the driver pings the user interface thread.
+const PING_EVERY: Duration = Duration::from_secs(10);
+/// The error code of a presence write that the ping rule refused.
+pub const UI_SILENT: &str = "ui-silent";
 
 /// What the native layer does for the driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +72,37 @@ pub enum Cmd {
     Log(Event),
     /// The driver has stopped: the presence file is deleted and the thread may end.
     Stopped,
+    /// Ask the user interface thread to answer with [`Msg::UiAlive`].
+    PingUi,
+}
+
+/// The notice files with the ping rule applied: while the user interface thread has been silent for too
+/// long, no presence write is made. Reads and deletes pass through.
+struct Gated<'a> {
+    inner: &'a dyn NoticeFiles,
+    ui_alive: bool,
+}
+
+impl NoticeFiles for Gated<'_> {
+    fn read_status(&self) -> Handed {
+        self.inner.read_status()
+    }
+    fn read_presence(&self) -> PresenceRead {
+        self.inner.read_presence()
+    }
+    fn write_presence(&self, bytes: &[u8]) -> Result<(), &'static str> {
+        if self.ui_alive {
+            self.inner.write_presence(bytes)
+        } else {
+            Err(UI_SILENT)
+        }
+    }
+    fn delete_own_presence(&self, me: ProcessId) -> Result<(), &'static str> {
+        self.inner.delete_own_presence(me)
+    }
+    fn can_write_presence(&self) -> Result<(), &'static str> {
+        self.inner.can_write_presence()
+    }
 }
 
 /// The driver's state for one run of the tray.
@@ -79,6 +120,12 @@ pub struct Driver {
     last_role: Option<Role>,
     /// The reason code of the last untrusted read that was logged, so each new reason logs once.
     last_untrusted: Option<&'static str>,
+    /// The steady time of the first message, which starts the user interface's grace period.
+    ui_since: Option<Duration>,
+    /// The steady time of the user interface's last answer.
+    ui_answered: Option<Duration>,
+    /// The steady time of the last ping.
+    last_ping: Option<Duration>,
 }
 
 impl Driver {
@@ -92,7 +139,23 @@ impl Driver {
             last_on: false,
             last_role: None,
             last_untrusted: None,
+            ui_since: None,
+            ui_answered: None,
+            last_ping: None,
         }
+    }
+
+    /// The commands after a panic in this driver's step (design 3.2, 10.2): the safe answer of the step is
+    /// the fixed sentence alone, which claims monitoring and hides nothing.
+    pub fn after_panic(&self, version: &str) -> Vec<Cmd> {
+        vec![Cmd::Icon(Some(fixed_alone(version)))]
+    }
+
+    /// Whether the user interface thread has answered within [`UI_ANSWER_WITHIN`] of `now`. Before its
+    /// first answer, the time since the driver's first message counts.
+    fn ui_alive(&self, now: Duration) -> bool {
+        let last = self.ui_answered.or(self.ui_since).unwrap_or(now);
+        now.saturating_sub(last) <= UI_ANSWER_WITHIN
     }
 
     /// The notice part, for the tests and for the native layer's own checks.
@@ -108,9 +171,15 @@ impl Driver {
 
     /// Handles one message at the moment `env` describes, and returns what must be done.
     pub fn handle(&mut self, msg: Msg, env: &Env<'_>) -> Vec<Cmd> {
+        let now = env.clock.steady();
+        self.ui_since.get_or_insert(now);
         let mut cmds = Vec::new();
         let mut input = Input::idle(self.icon);
         match msg {
+            Msg::UiAlive => {
+                self.ui_answered = Some(now);
+                return cmds;
+            }
             Msg::Stop => return self.stop(env),
             Msg::Note(event) => return vec![Cmd::Log(event)],
             Msg::Tick => {}
@@ -134,8 +203,26 @@ impl Driver {
             }
         }
         input.icon = self.icon;
-        let report = self.part.step(env, input);
+        let gated = Gated {
+            inner: env.files,
+            ui_alive: self.ui_alive(now),
+        };
+        let gated_env = Env {
+            clock: env.clock,
+            files: &gated,
+            procs: env.procs,
+            local: env.local,
+            version: env.version,
+        };
+        let report = self.part.step(&gated_env, input);
         self.collect(&report, &mut cmds);
+        if self
+            .last_ping
+            .is_none_or(|at| now.saturating_sub(at) >= PING_EVERY)
+        {
+            self.last_ping = Some(now);
+            cmds.push(Cmd::PingUi);
+        }
         cmds
     }
 
@@ -386,6 +473,83 @@ mod tests {
         assert!(
             !has(&cmds, &Cmd::StartRead),
             "the stuck read is still in flight"
+        );
+    }
+
+    /// One poll: the tick that asks for a read, then the read's result.
+    fn poll(rig: &mut Rig) {
+        rig.send(Msg::Tick);
+        rig.send(Msg::Read(handed(Some(good_file("icon_only")))));
+    }
+
+    #[test]
+    fn the_user_interface_is_pinged_at_the_first_step_and_then_every_ten_seconds() {
+        let mut rig = Rig::new(handed(None));
+        assert!(has(&rig.send(Msg::Tick), &Cmd::PingUi), "the first step");
+        rig.wait(Duration::from_secs(9));
+        assert!(!has(&rig.send(Msg::Tick), &Cmd::PingUi), "9 s: too soon");
+        rig.wait(Duration::from_secs(1));
+        assert!(
+            has(&rig.send(Msg::Tick), &Cmd::PingUi),
+            "10 s after the last"
+        );
+    }
+
+    #[test]
+    fn the_presence_file_is_not_written_while_the_user_interface_is_silent_for_over_a_minute() {
+        let mut rig = Rig::new(handed(Some(good_file("icon_only"))));
+        poll(&mut rig);
+        assert_eq!(
+            rig.files.writes.borrow().len(),
+            1,
+            "written at the first poll"
+        );
+        // No answer to any ping for 61 s: the next poll's write is refused (design 3.4).
+        rig.wait(Duration::from_secs(61));
+        poll(&mut rig);
+        assert_eq!(
+            rig.files.writes.borrow().len(),
+            1,
+            "a hung user interface thread lets the file go stale"
+        );
+        // The thread answers: the next poll writes again.
+        rig.send(Msg::UiAlive);
+        rig.wait(Duration::from_secs(30));
+        poll(&mut rig);
+        assert_eq!(rig.files.writes.borrow().len(), 2);
+    }
+
+    #[test]
+    fn answers_within_a_minute_keep_the_presence_file_written() {
+        let mut rig = Rig::new(handed(Some(good_file("icon_only"))));
+        poll(&mut rig);
+        for _ in 0..4 {
+            rig.wait(Duration::from_secs(30));
+            rig.send(Msg::UiAlive);
+            poll(&mut rig);
+        }
+        assert_eq!(rig.files.writes.borrow().len(), 5);
+    }
+
+    #[test]
+    fn the_stop_deletes_the_own_file_even_when_the_user_interface_is_silent() {
+        let mut rig = Rig::new(handed(Some(good_file("icon_only"))));
+        poll(&mut rig);
+        rig.wait(Duration::from_secs(300));
+        let before = *rig.files.deletes.borrow();
+        let cmds = rig.send(Msg::Stop);
+        assert!(has(&cmds, &Cmd::Stopped));
+        assert_eq!(*rig.files.deletes.borrow(), before + 1);
+    }
+
+    #[test]
+    fn after_a_panic_the_safe_answer_is_the_fixed_sentence_alone() {
+        let rig = Rig::new(handed(None));
+        let cmds = rig.driver.after_panic("0.0.0");
+        let rows = icon_of(&cmds).cloned().flatten().unwrap_or_default();
+        assert_eq!(rows.len(), 2, "the fixed sentence and the version line");
+        assert!(
+            matches!(rows.first(), Some(Row::Text(t)) if t.starts_with("This computer is monitored"))
         );
     }
 

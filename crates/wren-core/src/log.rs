@@ -52,6 +52,13 @@ pub enum Event {
     CeasedWriter,
     /// Another program holds the stop event's name; this program does not use it. The installer falls back to ending the process.
     StopNameNotOurs,
+    /// A panic: the source file's name and the line, never the panic's message (design 10.2, 10.5).
+    Panic {
+        /// The source file's own name, without its folders (see [`panic_site`]).
+        file: &'static str,
+        /// The line in that file.
+        line: u32,
+    },
 }
 
 /// The most bytes a code or a word of an event may hold.
@@ -74,6 +81,7 @@ impl Event {
         match self {
             Self::Start { version, system } => plain_word(version) && plain_word(system),
             Self::Untrusted(code) | Self::PresenceFailed(code) => plain_word(code),
+            Self::Panic { file, .. } => plain_word(file),
             _ => true,
         }
     }
@@ -92,8 +100,20 @@ impl Event {
             Self::BecameWriter => "writer on".to_owned(),
             Self::CeasedWriter => "writer off".to_owned(),
             Self::StopNameNotOurs => "stop name not ours".to_owned(),
+            Self::Panic { file, line } => format!("panic file={file} line={line}"),
         }
     }
+}
+
+/// The event for a panic at `path` and `line`, as the panic's location gives them (design 10.2). Only
+/// the last part of the path is kept, cut from the front to fit a word, so no folder of the build
+/// computer reaches the log. A name that is still not a plain word gives no line.
+pub fn panic_site(path: &'static str, line: u32) -> Event {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or("");
+    let name = name
+        .get(name.len().saturating_sub(WORD_MAX_BYTES)..)
+        .unwrap_or("");
+    Event::Panic { file: name, line }
 }
 
 /// Whether a log may be written at all (design section 6 and 10.5): never by uid 0, and never by an
@@ -164,6 +184,10 @@ mod tests {
             Event::BecameWriter,
             Event::CeasedWriter,
             Event::StopNameNotOurs,
+            Event::Panic {
+                file: "driver.rs",
+                line: u32::MAX,
+            },
         ];
         for event in events {
             let text = line(time, event).unwrap_or_default();
@@ -205,6 +229,34 @@ mod tests {
         for code in ["status.owner", "presence-rename", "0.0.0-dev.1", "a_b"] {
             assert!(line(time, Event::Untrusted(code)).is_some(), "{code:?}");
         }
+    }
+
+    #[test]
+    fn a_panic_is_logged_by_the_file_name_and_line_only() {
+        let time = UtcTime::EPOCH;
+        let event = panic_site("crates/wren-core/src/status.rs", 412);
+        assert_eq!(
+            line(time, event).as_deref(),
+            Some("1970-01-01T00:00:00Z panic file=status.rs line=412\n")
+        );
+        // A path of the build computer, with either separator, never reaches the line.
+        for path in [
+            "C:\\Users\\name\\work\\src\\a.rs",
+            "/home/name/work/src/a.rs",
+        ] {
+            let text = line(time, panic_site(path, 7)).unwrap_or_default();
+            assert!(text.contains("file=a.rs line=7"), "{text}");
+            assert!(!text.contains("name"), "{text}");
+        }
+        // A name too long for a word is cut from the front; a name that is not plain gives no line.
+        let long = "x".repeat(60) + ".rs";
+        let text = line(time, panic_site(Box::leak(long.into_boxed_str()), 1)).unwrap_or_default();
+        assert!(
+            text.ends_with(".rs line=1\n") && text.len() <= LINE_MAX_BYTES,
+            "{text}"
+        );
+        assert_eq!(line(time, panic_site("sp ace.rs", 1)), None);
+        assert_eq!(line(time, panic_site("", 1)), None);
     }
 
     #[test]
