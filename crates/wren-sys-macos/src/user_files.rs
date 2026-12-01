@@ -75,6 +75,9 @@ pub fn open_or_make_private_dir(
     open_private_dir(parent, child, owner)
 }
 
+/// How many more times an open that makes a file is tried when the system answers "not found".
+const CREATE_RETRIES: u32 = 10;
+
 /// Opens the regular file `file_name` inside `folder` with `flags` and `mode`, following no link,
 /// then checks it on the handle: a regular file owned by `owner` with one link and an access list
 /// that lets no one else write. A file that fails the check is an error and is not read or written.
@@ -87,12 +90,24 @@ pub fn open_file(
 ) -> io::Result<File> {
     // `O_NONBLOCK` so that a pipe in place of the file fails to open at once and never holds the
     // tray; it changes nothing for a regular file.
-    let file = open_at(
-        folder,
-        file_name,
-        flags | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        mode,
-    )?;
+    let open_flags = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let mut tries = 0_u32;
+    let file = loop {
+        match open_at(folder, file_name, open_flags, mode) {
+            Ok(file) => break file,
+            // Two processes that make the same file at the same moment can make the system answer
+            // "not found" to one of them although the folder is there. The open is tried again.
+            Err(err)
+                if err.raw_os_error() == Some(libc::ENOENT)
+                    && flags & libc::O_CREAT != 0
+                    && tries < CREATE_RETRIES =>
+            {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(err) => return Err(err),
+        }
+    };
     let meta = file.metadata()?;
     if meta.is_file()
         && meta.nlink() == 1
