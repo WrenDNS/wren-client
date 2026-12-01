@@ -68,9 +68,9 @@ function Invoke-Msiexec([string[]]$Arguments, [string]$LogName) {
     $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList $all -Wait -PassThru
     if ($process.ExitCode -ne 0 -and (Test-Path -LiteralPath $log)) {
         # The lines that say which action failed and why (the Wren actions log their own steps).
-        Write-Output "   msiexec $($Arguments -join ' ') exit $($process.ExitCode); log lines:"
+        Write-Host "   msiexec $($Arguments -join ' ') exit $($process.ExitCode); log lines:"
         Get-Content -LiteralPath $log | Select-String -Pattern 'Wren|Return value|1603|1605|1638|Error|error' |
-            Select-Object -First 60 | ForEach-Object { Write-Output ("   " + $_.Line) }
+            Select-Object -First 60 | ForEach-Object { Write-Host ("   " + $_.Line) } | Out-Null
     }
     return [pscustomobject]@{ Code = $process.ExitCode; Log = $log }
 }
