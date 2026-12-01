@@ -38,6 +38,9 @@ pub enum Msg {
     Answer(Answer),
     /// The user interface added (`true`) or could not add (`false`) the icon.
     IconAdded(bool),
+    /// The Linux item is on the bus and its host reports this state (design 4.2: `shown` only with a
+    /// registered host). The sign-in balloon may follow when the state is not `shown` (design 2.4).
+    ItemState(IconState),
     /// The machine woke from sleep (design 4.4).
     Wake,
     /// A second instance asked for the notice (design 5.2).
@@ -193,6 +196,11 @@ impl Driver {
             Msg::IconAdded(added) => {
                 self.icon = icon_state_after_add(added);
                 self.icon_added = added;
+                input.icon = self.icon;
+            }
+            Msg::ItemState(state) => {
+                self.icon = state;
+                self.icon_added = true;
                 input.icon = self.icon;
             }
             Msg::Wake => self.part.wake(env.clock),
@@ -671,6 +679,30 @@ mod tests {
             icon_of(&cmds).cloned().flatten().is_some(),
             "the icon is still wanted"
         );
+    }
+
+    #[test]
+    fn a_linux_item_with_no_host_is_hidden_and_its_balloon_is_offered_at_the_delay() {
+        let mut rig = Rig::new(handed(Some(good_file("notify_and_report"))));
+        rig.send(Msg::Tick);
+        rig.send(Msg::Read(handed(Some(good_file("notify_and_report")))));
+        rig.send(Msg::ItemState(IconState::Hidden));
+        rig.wait(Duration::from_secs(6));
+        assert!(
+            has(&rig.send(Msg::Tick), &Cmd::Balloon),
+            "no host: the notice is the balloon"
+        );
+    }
+
+    #[test]
+    fn a_linux_item_shown_by_a_host_gets_no_balloon() {
+        let mut rig = Rig::new(handed(Some(good_file("notify_and_report"))));
+        rig.send(Msg::Tick);
+        rig.send(Msg::Read(handed(Some(good_file("notify_and_report")))));
+        rig.send(Msg::ItemState(IconState::Shown));
+        rig.wait(Duration::from_secs(6));
+        let cmds = rig.send(Msg::Tick);
+        assert!(!has(&cmds, &Cmd::Balloon), "shown: no balloon");
     }
 
     #[test]
