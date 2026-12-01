@@ -50,6 +50,93 @@ pub fn markup(words: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Where a session bus listens: the one kind of address the tray connects to (design 10.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BusAddress {
+    /// A unix socket at an absolute path of the file system (`unix:path=`), as its bytes.
+    Path(Vec<u8>),
+    /// A unix socket with an abstract name (`unix:abstract=`), as its bytes.
+    Abstract(Vec<u8>),
+}
+
+/// The socket of the session bus that the text of `DBUS_SESSION_BUS_ADDRESS` names, or `None`
+/// (design 10.1). The variable is the user's to set, and D-Bus knows transports that open a network
+/// socket (`tcp:`, `nonce-tcp:`) or start a program (`unixexec:`, `autolaunch:`, `launchd:`,
+/// `systemd:`). The tray takes none of them: of the entries, separated by `;`, the first that is a
+/// `unix:` entry with a `path` or an `abstract` key is the answer, and every other entry is passed
+/// over. Nothing is looked up, opened or started here.
+pub fn session_bus_address(value: &str) -> Option<BusAddress> {
+    value.split(';').find_map(unix_entry)
+}
+
+/// The socket of one `unix:` entry, or `None` for any other entry.
+fn unix_entry(entry: &str) -> Option<BusAddress> {
+    let pairs = entry.strip_prefix("unix:")?;
+    pairs.split(',').find_map(|pair| {
+        let (key, escaped) = pair.split_once('=')?;
+        match key {
+            "path" => unescape(escaped)
+                .filter(|path| path.first() == Some(&b'/'))
+                .map(BusAddress::Path),
+            "abstract" => unescape(escaped).map(BusAddress::Abstract),
+            _ => None,
+        }
+    })
+}
+
+/// The bytes of an address value: `%` and two hexadecimal digits stand for one byte, as the D-Bus
+/// address form says. `None` for a broken escape, an empty value, or a value with a zero byte.
+fn unescape(escaped: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(escaped.len());
+    let mut bytes = escaped.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = hex_digit(bytes.next()?)?;
+            let low = hex_digit(bytes.next()?)?;
+            out.push(high.checked_mul(16)?.checked_add(low)?);
+        } else {
+            out.push(byte);
+        }
+    }
+    (!out.is_empty() && !out.contains(&0)).then_some(out)
+}
+
+/// The value of one hexadecimal digit.
+fn hex_digit(byte: u8) -> Option<u8> {
+    char::from(byte)
+        .to_digit(16)
+        .and_then(|digit| u8::try_from(digit).ok())
+}
+
+/// Whether the process at the other end of the session bus's socket may be this user's bus (design
+/// 10.6, another user). `peer_uid` is the user the system reports for that process, `None` when it
+/// reports none. Only a bus of the tray's own user is taken: a bus of another user could own the
+/// tray watcher's name, say that a host is registered, and so hold the sign-in notice back.
+pub fn bus_peer_ok(peer_uid: Option<u32>, own_uid: u32) -> bool {
+    peer_uid == Some(own_uid)
+}
+
+/// Whether an `ActionInvoked` signal is the person's choice of the action of the tray's own notice
+/// (design 2.4). `shown` is the id the service gave and the bus name of the connection that gave
+/// it; `invoked` is the signal's id and key. The id and the key must match, and the signal must
+/// come from that same connection: ids are small numbers that any program of the session can name.
+pub fn action_is_ours(
+    shown: (u32, &str),
+    invoked: (u32, &str),
+    action_key: &str,
+    sender: Option<&str>,
+) -> bool {
+    let (shown_id, shown_by) = shown;
+    let (id, key) = invoked;
+    id == shown_id && key == action_key && !shown_by.is_empty() && sender == Some(shown_by)
+}
+
+/// Whether a `NameOwnerChanged` signal comes from the bus itself, which alone says who owns a name
+/// (design 4.2). Another program can send the same words to the tray's connection.
+pub fn from_the_bus(sender: Option<&str>) -> bool {
+    sender == Some("org.freedesktop.DBus")
+}
+
 /// One item of the menu (design 2.3). The ids are the row's place plus one: DBusMenu's root is 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuItem {
@@ -200,6 +287,107 @@ mod tests {
         assert_eq!(icon_state_for_host(true, false), IconState::Hidden);
         assert_eq!(icon_state_for_host(false, true), IconState::Hidden);
         assert_eq!(icon_state_for_host(false, false), IconState::Hidden);
+    }
+
+    #[test]
+    fn only_a_unix_socket_is_a_session_bus_address() {
+        let path = |text: &str| Some(BusAddress::Path(text.as_bytes().to_vec()));
+        assert_eq!(
+            session_bus_address("unix:path=/run/user/1000/bus"),
+            path("/run/user/1000/bus")
+        );
+        assert_eq!(
+            session_bus_address("unix:path=/tmp/dbus-AbC,guid=0123abcd"),
+            path("/tmp/dbus-AbC")
+        );
+        assert_eq!(
+            session_bus_address("unix:guid=0123abcd,path=/tmp/dbus-AbC"),
+            path("/tmp/dbus-AbC")
+        );
+        assert_eq!(
+            session_bus_address("unix:path=/tmp/a%20b%2Cc"),
+            path("/tmp/a b,c")
+        );
+        assert_eq!(
+            session_bus_address("unix:abstract=/tmp/dbus-x,guid=1"),
+            Some(BusAddress::Abstract(b"/tmp/dbus-x".to_vec()))
+        );
+    }
+
+    #[test]
+    fn an_address_that_opens_a_network_socket_or_starts_a_program_is_no_address() {
+        for refused in [
+            "",
+            "tcp:host=127.0.0.1,port=5555",
+            "tcp:host=localhost,port=5555,family=ipv4",
+            "nonce-tcp:host=127.0.0.1,port=5555,noncefile=/tmp/nonce",
+            "unixexec:path=/bin/sh,argv1=-c,argv2=id",
+            "autolaunch:",
+            "autolaunch:scope=*user",
+            "launchd:env=DBUS_LAUNCHD_SESSION_BUS_SOCKET",
+            "systemd:",
+            "unix:",
+            "unix:path=",
+            "unix:path=relative/bus",
+            "unix:path=/tmp/a%zzb",
+            "unix:path=/tmp/a%2",
+            "unix:path=/tmp/a%00b",
+            "unix:dir=/tmp",
+            "unix:tmpdir=/tmp",
+            "unix:runtime=yes",
+            "UNIX:path=/tmp/bus",
+            " unix:path=/tmp/bus",
+            "path=/tmp/bus",
+            "/tmp/bus",
+            "::::=,,;;%00",
+        ] {
+            assert_eq!(session_bus_address(refused), None, "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn in_a_list_the_first_unix_entry_is_taken_and_the_others_are_passed_over() {
+        assert_eq!(
+            session_bus_address("tcp:host=127.0.0.1,port=5555;unix:path=/run/user/1000/bus"),
+            Some(BusAddress::Path(b"/run/user/1000/bus".to_vec()))
+        );
+        assert_eq!(
+            session_bus_address("unix:path=/a;unixexec:path=/bin/sh;unix:path=/b"),
+            Some(BusAddress::Path(b"/a".to_vec()))
+        );
+        assert_eq!(
+            session_bus_address("unixexec:path=/bin/sh;autolaunch:"),
+            None
+        );
+    }
+
+    #[test]
+    fn only_a_bus_of_the_same_user_is_taken() {
+        assert!(bus_peer_ok(Some(1000), 1000));
+        assert!(!bus_peer_ok(Some(1001), 1000));
+        assert!(!bus_peer_ok(Some(0), 1000), "not the bus of root either");
+        assert!(!bus_peer_ok(None, 1000), "an unknown peer is not taken");
+    }
+
+    #[test]
+    fn an_action_counts_only_with_the_id_the_key_and_the_sender_of_the_notice() {
+        let shown = (7, ":1.4");
+        assert!(action_is_ours(shown, (7, "open"), "open", Some(":1.4")));
+        assert!(!action_is_ours(shown, (8, "open"), "open", Some(":1.4")));
+        assert!(!action_is_ours(shown, (7, "default"), "open", Some(":1.4")));
+        assert!(!action_is_ours(shown, (7, "open"), "open", Some(":1.9")));
+        assert!(!action_is_ours(shown, (7, "open"), "open", None));
+        assert!(
+            !action_is_ours((7, ""), (7, "open"), "open", Some("")),
+            "a notice with no known sender has no action"
+        );
+    }
+
+    #[test]
+    fn only_the_bus_says_who_owns_a_name() {
+        assert!(from_the_bus(Some("org.freedesktop.DBus")));
+        assert!(!from_the_bus(Some(":1.7")));
+        assert!(!from_the_bus(None));
     }
 
     #[test]
