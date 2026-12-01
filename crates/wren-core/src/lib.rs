@@ -5,6 +5,7 @@
 
 pub mod art;
 pub mod clock;
+pub mod dbus;
 pub mod driver;
 pub mod explain_url;
 pub mod ifaces;
