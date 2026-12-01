@@ -8,6 +8,7 @@
 #![cfg(target_os = "windows")]
 
 mod acl;
+pub mod console;
 mod fsx;
 pub mod instance;
 pub mod log;
@@ -17,6 +18,8 @@ mod procs;
 mod security;
 pub mod stop;
 mod system;
+pub mod tray;
+pub mod watcher;
 
 pub use instance::{WindowsInstance, take_named as take_instance_lock_named};
 pub use log::{WindowsLog, open_log_at};

@@ -28,7 +28,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, SYNCHRONIZE};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
+    CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject,
 };
 
 use crate::security::current_user_sid;
@@ -307,6 +307,47 @@ impl StopEvent {
         // SAFETY: the handle is live for the call (owned by `self`), and the timeout is zero.
         unsafe { WaitForSingleObject(self.handle.as_raw_handle() as HANDLE, 0) == WAIT_OBJECT_0 }
     }
+
+    /// Waits until the event is signalled. Used by the thread that ends the tray on a stop.
+    pub fn wait_forever(&self) {
+        // SAFETY: the handle is live for the call (owned by `self`); the wait has no timeout.
+        unsafe { WaitForSingleObject(self.handle.as_raw_handle() as HANDLE, INFINITE) };
+    }
+}
+
+/// Opens the stop event named `name` for a wait only, when it exists. The event is never created
+/// here, so a watcher that looks at it leaves nothing behind.
+fn open_for_wait(name: &str) -> Option<OwnedHandle> {
+    let text = wide(name);
+    // SAFETY: `text` is NUL-terminated and lives for the call.
+    let handle = unsafe { OpenEventW(SYNCHRONIZE, 0, text.as_ptr()) };
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: `handle` is a new handle from `OpenEventW`, owned by nothing else.
+    Some(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// Whether the event named `name` exists and is signalled now. Waits no time; an event that does not
+/// exist is not signalled.
+pub fn is_signalled(name: &str) -> bool {
+    open_for_wait(name).is_some_and(|event| {
+        // SAFETY: the handle is live for the call (owned by `event`); the timeout is zero.
+        unsafe { WaitForSingleObject(event.as_raw_handle() as HANDLE, 0) == WAIT_OBJECT_0 }
+    })
+}
+
+/// Waits up to `wait` for the event named `name` to be signalled. Returns true when it was. When the
+/// event does not exist, the wait is a plain sleep and the answer is false (the watcher then starts
+/// the tray again after its wait).
+pub fn wait_named(name: &str, wait: std::time::Duration) -> bool {
+    let Some(event) = open_for_wait(name) else {
+        std::thread::sleep(wait);
+        return false;
+    };
+    let millis = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+    // SAFETY: the handle is live for the call (owned by `event`).
+    unsafe { WaitForSingleObject(event.as_raw_handle() as HANDLE, millis) == WAIT_OBJECT_0 }
 }
 
 /// Signals the stop event named `name`, when it exists and this process may signal it. Used by a

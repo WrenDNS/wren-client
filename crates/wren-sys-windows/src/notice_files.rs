@@ -244,6 +244,17 @@ fn discard(file: std::fs::File) {
 }
 
 impl WindowsNoticeFiles {
+    /// The status read with the ownership test replaced by "the owner is this user" and no access-list
+    /// test. Only the live test runs of the tray use it (feature `test-hooks`), on folders the test
+    /// writer made as the current user; the product's read is [`NoticeFiles::read_status`].
+    #[cfg(feature = "test-hooks")]
+    pub fn read_status_with_injected_owner(&self) -> Handed {
+        let Some(me) = current_user_sid() else {
+            return read_error();
+        };
+        self.read_status_with(&|file| owner_is(file, &me))
+    }
+
     /// Steps 1 to 7 of design section 4.1 on the handles. `owner_test` is the ownership test of steps
     /// 3 and 6 on a handle; the system's own is [`holder_ok`], and a test gives another, so the steps
     /// around it can be proved as a standard user.

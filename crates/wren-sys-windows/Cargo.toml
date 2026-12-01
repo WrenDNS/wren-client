@@ -13,6 +13,12 @@ publish.workspace = true
 [dependencies]
 wren-core = { path = "../wren-core" }
 
+# Test hooks for the live runs of the tray (design 11.5 and the step 7 notes). Off by default: a release
+# build has none of the test names, folders or owner injection. It is enabled only by the test runs,
+# with `--features test-hooks`, and the program reads its test folders from the environment only then.
+[features]
+test-hooks = []
+
 [dev-dependencies]
 wren-testwriter = { path = "../../tools/wren-testwriter" }
 
@@ -22,14 +28,20 @@ windows-sys = { version = "0.59", default-features = false, features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
     "Win32_System_IO",
     "Win32_System_Kernel",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
