@@ -16,25 +16,26 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBitmapImageRep, NSEvent,
-    NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
-    NSVariableStatusItemLength, NSWindowOcclusionState, NSWorkspace,
-    NSWorkspaceDidWakeNotification,
+    NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSApplicationTerminateReply, NSBitmapImageRep, NSEvent, NSEventModifierFlags, NSEventType,
+    NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSWindowOcclusionState, NSWorkspace, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
-    NSInteger, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSSize, NSString, NSTimer,
-    NSURL,
+    NSAppleEventDescriptor, NSAppleEventManager, NSInteger, NSNotification, NSObject,
+    NSObjectProtocol, NSPoint, NSSize, NSString, NSTimer, NSURL,
 };
 use wren_core::art::{Style, mark};
 use wren_core::driver::Msg;
 use wren_core::macos_tray::{
     ICON_SIDE, IconPlan, IconReport, Mailbox, MenuAction, Placement, WorkspaceNote, icon_plan,
-    icon_state, menu_changed, menu_items, status_item_ready, workspace_reaction,
+    icon_state, menu_changed, menu_items, quit_kind, quit_reaction, status_item_ready,
+    workspace_reaction,
 };
 use wren_core::panel::Row;
 use wren_core::tray::{Choice, choose};
@@ -48,6 +49,26 @@ const EXIT_FAILED: i32 = 1;
 const TIMER_EVERY: f64 = 2.0;
 /// How long a stop waits for the driver's acknowledgement before the process ends anyway (design 5.3).
 const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long a quit (a session end or a quit request) waits for the driver's acknowledgement (design 5.3).
+/// The driver deletes the presence file at once, so the wait is short, and a logout or a shut down is
+/// never held for longer.
+const QUIT_WAIT: Duration = Duration::from_secs(3);
+/// The keyword of the quit reason, an attribute of the quit Apple event (`kAEQuitReason`, `'why?'`).
+const QUIT_REASON_KEYWORD: u32 = u32::from_be_bytes(*b"why?");
+
+/// The quit reason of the Apple event being handled, as its four-character code, or `None` when there
+/// is no current event or the event gives no reason (design 5.3, 10.6). AppKit calls the application's
+/// terminate request while the quit event is the current one, on the main thread.
+fn current_quit_reason() -> Option<u32> {
+    let event = NSAppleEventManager::sharedAppleEventManager().currentAppleEvent()?;
+    // SAFETY: `attributeDescriptorForKeyword:` takes one keyword (a four-character code, a 32-bit
+    // integer) and returns the attribute's descriptor, or nil. The descriptor is retained by the
+    // return value, and the event is a live object of this call. The method is not in the typed
+    // bindings of objc2-foundation 0.3.2 without the objc2-core-services crate, so it is sent directly.
+    let reason: Option<Retained<NSAppleEventDescriptor>> =
+        unsafe { msg_send![&*event, attributeDescriptorForKeyword: QUIT_REASON_KEYWORD] };
+    Some(reason?.enumCodeValue())
+}
 
 /// Where a link goes: the system's URL handler, or a file in a test folder (the test hooks only).
 #[derive(Debug, Clone)]
@@ -181,6 +202,12 @@ pub struct Ivars {
     opener: Opener,
     state: RefCell<State>,
     exit_code: Cell<Option<i32>>,
+    /// Whether the quit has been started: it runs once, however many times the system asks.
+    quit_started: Cell<bool>,
+    /// When the quit was passed to the driver, for the wait that ends it if the driver is stuck.
+    quit_sent_at: Cell<Option<Instant>>,
+    /// Whether the system's terminate request is waiting for this application's answer.
+    terminate_waiting: Cell<bool>,
 }
 
 /// The state the main thread keeps between calls.
@@ -234,6 +261,25 @@ define_class!(
         #[unsafe(method(wake:))]
         fn wake(&self, _notification: Option<&NSNotification>) {
             self.workspace(WorkspaceNote::Wake);
+        }
+
+    }
+
+    // SAFETY: the protocol's methods are optional, and the one implemented below has the signature
+    // AppKit calls it with.
+    unsafe impl NSApplicationDelegate for Target {
+        // SAFETY: AppKit passes the application object; the signature matches the selector. A quit is
+        // never refused (design 5.3): the answer is "later" only while the driver's acknowledgement is
+        // awaited, and `finish` gives the answer "now" then.
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn application_should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
+            self.start_quit(quit_reaction(quit_kind(current_quit_reason())));
+            let ivars = self.ivars();
+            if ivars.exit_code.get().is_some() {
+                return NSApplicationTerminateReply::TerminateNow;
+            }
+            ivars.terminate_waiting.set(true);
+            NSApplicationTerminateReply::TerminateLater
         }
     }
 );
@@ -395,13 +441,22 @@ impl Target {
     }
 
     /// Asks the driver's acknowledgement, without waiting. A driver that ended without one ends the
-    /// run with a failure code.
+    /// run with a failure code. A quit the driver has not answered in [`QUIT_WAIT`] ends the run
+    /// anyway, so a stuck driver never holds a sign-out for longer.
     fn check_driver(&self) {
         let ivars = self.ivars();
         match ivars.acks.try_recv() {
             Ok(()) => self.finish(0),
             Err(TryRecvError::Disconnected) => self.finish(EXIT_FAILED),
-            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Empty) => {
+                let overdue = ivars
+                    .quit_sent_at
+                    .get()
+                    .is_some_and(|sent| sent.elapsed() >= QUIT_WAIT);
+                if overdue {
+                    self.finish(0);
+                }
+            }
         }
     }
 
@@ -453,6 +508,19 @@ impl Target {
         }
     }
 
+    /// Starts the quit (design 5.3): `msg` is the session end or the quit request. The driver deletes
+    /// the presence file, as at a stop, and then acknowledges, which ends the run in
+    /// [`Target::check_driver`]. It runs at most once, and it never waits here, so the main thread stays
+    /// free while the driver works (the hand-over wakes it when the acknowledgement comes).
+    fn start_quit(&self, msg: Msg) {
+        let ivars = self.ivars();
+        if ivars.quit_started.replace(true) {
+            return;
+        }
+        let _ = ivars.to_driver.send(msg);
+        ivars.quit_sent_at.set(Some(Instant::now()));
+    }
+
     /// Ends the run with `code`: the status item goes, and the run loop stops.
     fn finish(&self, code: i32) {
         let ivars = self.ivars();
@@ -464,6 +532,10 @@ impl Target {
             NSStatusBar::systemStatusBar().removeStatusItem(&item);
         }
         let app = NSApplication::sharedApplication(self.mtm());
+        if ivars.terminate_waiting.replace(false) {
+            // The system's terminate request waits for this answer, given once the quit is done.
+            app.replyToApplicationShouldTerminate(true);
+        }
         app.stop(None);
         // `stop:` takes effect when the loop next looks at its events, so an application event is
         // posted to make it look now (the usual way to end a run loop from a callback).
@@ -563,12 +635,17 @@ pub fn run(args: RunArgs) -> i32 {
             opener,
             state: RefCell::new(State::default()),
             exit_code: Cell::new(None),
+            quit_started: Cell::new(false),
+            quit_sent_at: Cell::new(None),
+            terminate_waiting: Cell::new(false),
         },
     );
     // The one reference the process keeps: the address for the worker's hand-over stays valid after
-    // this function returns, so it is never freed.
+    // this function returns, so it is never freed. The application's delegate is weak, so the same
+    // object is kept alive by this reference too.
     let address = Retained::into_raw(target.clone()) as usize;
     let _ = TARGET.set(address);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     // SAFETY: the selector is `wake:`, which the target implements with the notification's signature.
     // The observer is removed by nothing: the process ends with the run loop.
     unsafe {

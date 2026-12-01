@@ -13,25 +13,42 @@
 //!
 //! The placement the window server gives is printed, not judged: a session with no screen reports the
 //! item as hidden, and the test still passes, because the layer's job is to report what the system
-//! says. Outside macOS the file has only an empty `main`.
+//! says. Last, the quit (design 5.3): the stand-in driver deletes this process's presence file when the
+//! tray hands it the quit, and the run ends with 0. The terminate request (the application's delegate, `applicationShouldTerminate:`) is
+//! tested in a child process of the same program, because the first quit ends the run: the main thread
+//! must still answer a ping while the driver holds its acknowledgement. The test has no Apple event, so
+//! the request is a quit request (no logout reason), and the log's session end is not driven here. A
+//! posted will-power-off note is tested too: it must neither delete the presence file nor end the run
+//! (design 5.3: a logout can still be cancelled after that note). Outside macOS the file has only an
+//! empty `main`.
 
 #[cfg(target_os = "macos")]
 mod on_macos {
-    use std::process::ExitCode;
+    use std::process::{Command, ExitCode, Stdio};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::mpsc::Sender;
+
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send, sel};
-    use objc2_app_kit::{NSWorkspace, NSWorkspaceDidWakeNotification};
+    use objc2_app_kit::{
+        NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceWillPowerOffNotification,
+    };
     use objc2_foundation::{NSDictionary, NSNotification, NSNumber, NSString};
+    use wren_core::clock::UtcTime;
     use wren_core::driver::Msg;
-    use wren_core::ifaces::IconState;
+    use wren_core::ifaces::{IconState, NoticeFiles, ProcessId};
     use wren_core::panel::Row;
     use wren_core::parts::notice::notify::Answer;
+    use wren_core::parts::notice::presence::{Content, content};
     use wren_sys_macos::tray::{Opener, RunArgs, UiCmd, UiSender, command_channel, run};
+    use wren_sys_macos::{MacosNoticeFiles, MacosProcessInfo};
+    use wren_testwriter as tw;
 
     /// How long each step may wait for the main thread's answer.
     const WAIT: Duration = Duration::from_secs(8);
@@ -91,6 +108,148 @@ mod on_macos {
             }
         }
         Ok(true)
+    }
+
+    /// Posts the workspace's will-power-off note on the main thread, as the system does at a logout, a
+    /// restart or a shut down. The note goes to this process's own notification centre only.
+    fn post_power_off_on_main() {
+        // SAFETY: the name is AppKit's constant, and the note carries no object.
+        let note = unsafe {
+            NSNotification::notificationWithName_object(NSWorkspaceWillPowerOffNotification, None)
+        };
+        let centre = NSWorkspace::sharedWorkspace().notificationCenter();
+        // SAFETY: `performSelectorOnMainThread:` may be sent from any thread; `postNotification:`
+        // takes one notification, which is the object given, and the centre keeps it until it runs.
+        let _: () = unsafe {
+            msg_send![&*centre, performSelectorOnMainThread: sel!(postNotification:), withObject: &*note, waitUntilDone: false]
+        };
+    }
+
+    /// A folder of this test run under the system's temporary folder, made fresh.
+    fn test_folder(name: &str) -> Result<PathBuf, String> {
+        let dir =
+            std::env::temp_dir().join(format!("wren-test-appkit-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| format!("a folder for the test: {e}"))?;
+        Ok(dir)
+    }
+
+    /// This process's presence file, written as the tray writes it in a fresh test home. Returns the
+    /// folder to remove at the end, the notice files, this process's identity and the file's path.
+    fn write_test_presence(
+        name: &str,
+    ) -> Result<(PathBuf, MacosNoticeFiles, ProcessId, PathBuf), String> {
+        let dir = test_folder(name)?;
+        let home = dir.join("home");
+        let support = home.join("Library/Application Support");
+        fs::create_dir_all(&support).map_err(|e| format!("the support folder: {e}"))?;
+        tw::set_mode(&home, 0o700).map_err(|e| format!("mode: {e}"))?;
+        tw::set_mode(&support, 0o700).map_err(|e| format!("mode: {e}"))?;
+        let files = MacosNoticeFiles::new(dir.join("status"), Some(home.clone()));
+        let me: ProcessId = MacosProcessInfo
+            .own_id()
+            .ok_or_else(|| "no process identity".to_owned())?;
+        let at = UtcTime::new(1_795_000_000, 0).ok_or_else(|| "time".to_owned())?;
+        let bytes = content(&Content {
+            me,
+            written_at: at,
+            app_version: "0.0.0",
+            icon: IconState::Shown,
+            notified_at: None,
+        })
+        .map_err(|_| "presence content".to_owned())?;
+        files
+            .write_presence(&bytes)
+            .map_err(|e| format!("the presence write: {e}"))?;
+        let presence = support.join("Wren/xdr-presence.json");
+        if !presence.exists() {
+            return Err("the test's presence file was not written".to_owned());
+        }
+        Ok((dir, files, me, presence))
+    }
+
+    /// Asks the application's delegate for `applicationShouldTerminate:` on the main thread, as AppKit
+    /// does for a terminate request (a logout, or a quit from another program). The delegate is read
+    /// from the application, so a missing delegate sends nothing, and the step then fails.
+    fn ask_terminate_on_main() -> Result<(), String> {
+        // SAFETY: `sharedApplication` is a class method without arguments that returns the application.
+        let app: Retained<AnyObject> =
+            unsafe { msg_send![class!(NSApplication), sharedApplication] };
+        // SAFETY: `delegate` is a getter without arguments that returns the delegate or nil.
+        let delegate: Option<Retained<AnyObject>> = unsafe { msg_send![&*app, delegate] };
+        let delegate = delegate.ok_or_else(|| "the application has no delegate".to_owned())?;
+        // SAFETY: `performSelectorOnMainThread:withObject:waitUntilDone:` takes a selector and one object;
+        // the delegate implements `applicationShouldTerminate:` with the application as its one argument.
+        let _: () = unsafe {
+            msg_send![&*delegate, performSelectorOnMainThread: sel!(applicationShouldTerminate:), withObject: &*app, waitUntilDone: false]
+        };
+        Ok(())
+    }
+
+    /// The terminate step (design 5.3), run in a process of its own, because the first quit ends the run.
+    /// The application's delegate gets the terminate request. The test has no Apple event, so there is
+    /// no logout reason, and the tray must hand a quit request to the driver. The stand-in driver holds
+    /// its acknowledgement, and meanwhile the main thread still answers a ping: a quit never blocks it.
+    /// Then the driver deletes the file and acknowledges, and the run ends with 0.
+    fn terminate_step(
+        ui: &UiSender,
+        from_ui: &Receiver<Msg>,
+        acks: &Sender<()>,
+    ) -> Result<String, String> {
+        let (dir, files, me, presence) = write_test_presence("terminate")?;
+        let mut placed = None;
+        ask_terminate_on_main()?;
+        match expect(from_ui, "the terminate request's quit", &mut placed)? {
+            Msg::QuitRequest => {}
+            other => return Err(format!("the terminate request gave {other:?}")),
+        }
+        ui.send(UiCmd::Ping);
+        match expect(from_ui, "the ping answer during the quit", &mut placed)? {
+            Msg::UiAlive => {}
+            other => return Err(format!("the answer to the ping was {other:?}")),
+        }
+        // The stand-in driver: the same delete the driver makes at a stop.
+        files
+            .delete_own_presence(me)
+            .map_err(|e| format!("the delete: {e}"))?;
+        if presence.exists() {
+            return Err("the presence file is still there after the quit".to_owned());
+        }
+        let _ = acks.send(());
+        ui.wake();
+        let _ = fs::remove_dir_all(&dir);
+        Ok("the terminate request reached the driver as a quit request, the main thread answered a ping while the driver held its acknowledgement, and the presence file went".to_owned())
+    }
+
+    /// The will-power-off step (design 5.3): a posted will-power-off note must not end the tray. A logout
+    /// can still be cancelled after that note, so the tray sends the driver nothing: the presence file
+    /// stays, and the main thread goes on answering (a ping is answered, and no stop comes first). The
+    /// file goes only at a quit request, which the terminate step checks.
+    fn power_off_note_step(
+        ui: &UiSender,
+        from_ui: &Receiver<Msg>,
+        placed: &mut Option<IconState>,
+    ) -> Result<String, String> {
+        let (dir, _files, _me, presence) = write_test_presence("power-off")?;
+        post_power_off_on_main();
+        // The note is taken by the main thread in its own time: a stop the note would send comes before
+        // the ping's answer, and `expect` reports it.
+        thread::sleep(Duration::from_millis(500));
+        ui.send(UiCmd::Ping);
+        match expect(
+            from_ui,
+            "the ping answer after the will-power-off note",
+            placed,
+        )? {
+            Msg::UiAlive => {}
+            other => return Err(format!("the will-power-off note gave {other:?}")),
+        }
+        if !presence.exists() {
+            return Err("the will-power-off note deleted the presence file".to_owned());
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok("a posted will-power-off note sent the driver nothing, deleted nothing and ended nothing"
+            .to_owned())
     }
 
     /// Posts the workspace's wake note on the main thread, as the system does after a sleep. The
@@ -240,12 +399,72 @@ mod on_macos {
                 "SKIPPED: this window server never showed the item, so the default that hides it was not judged"
             }
         };
+        let power_off = power_off_note_step(ui, from_ui, &mut placed)?;
         Ok(format!(
-            "first placement {placed_word}; the status item, the menu, the ping, the wake note, the no-bundle balloon answer, the hostile rows and the stop; {judged}"
+            "first placement {placed_word}; the status item, the menu, the ping, the wake note, the no-bundle balloon answer, the hostile rows and the stop; {judged}; {power_off}"
         ))
     }
 
+    /// Which steps a process runs: all of them, or only the terminate step (run in a child process).
+    #[derive(Clone, Copy)]
+    enum Part {
+        Main,
+        Terminate,
+    }
+
+    /// Set in the child process, which runs the terminate step only.
+    const PART_VAR: &str = "WREN_APPKIT_PART";
+
     pub fn run_test() -> ExitCode {
+        if std::env::var(PART_VAR).is_ok_and(|v| v == "terminate") {
+            return if run_part(Part::Terminate) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            };
+        }
+        if !run_part(Part::Main) {
+            return ExitCode::from(1);
+        }
+        // The first session end ends the run, so the terminate request runs in a process of its own.
+        run_terminate_in_child()
+    }
+
+    /// Runs the terminate step in this program again, with its part set, and passes its output on.
+    fn run_terminate_in_child() -> ExitCode {
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(e) => {
+                println!("appkit: FAILED: the test program's path: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let output = Command::new(exe)
+            .env(PART_VAR, "terminate")
+            .stdin(Stdio::null())
+            .output();
+        match output {
+            Ok(output) => {
+                print!("{}", String::from_utf8_lossy(&output.stdout));
+                if output.status.success() {
+                    ExitCode::SUCCESS
+                } else {
+                    println!(
+                        "appkit: FAILED: the terminate part ended with {}",
+                        output.status
+                    );
+                    ExitCode::from(1)
+                }
+            }
+            Err(e) => {
+                println!("appkit: FAILED: the terminate part did not start: {e}");
+                ExitCode::from(1)
+            }
+        }
+    }
+
+    /// Runs one part of the test on the main thread and prints its outcome. `true` when it passed.
+    fn run_part(part: Part) -> bool {
         let (ui, commands) = command_channel();
         let (to_driver, from_ui) = channel::<Msg>();
         let (acks_tx, acks) = channel::<()>();
@@ -269,7 +488,10 @@ mod on_macos {
                 // The worker starts on its own thread; the main thread goes on into the run loop. It always
                 // ends the run, with the stop it sends after its last step, even when a step failed.
                 thread::spawn(move || {
-                    let outcome = steps(&worker_ui, &from_ui);
+                    let outcome = match part {
+                        Part::Main => steps(&worker_ui, &from_ui),
+                        Part::Terminate => terminate_step(&worker_ui, &from_ui, &acks_tx),
+                    };
                     let _ = acks_tx.send(());
                     worker_ui.wake();
                     let _ = report_tx.send(outcome);
@@ -284,15 +506,15 @@ mod on_macos {
             Ok(words) => {
                 println!("appkit: ok: {words}");
                 if code == 0 {
-                    ExitCode::SUCCESS
+                    true
                 } else {
                     println!("appkit: run ended with {code}");
-                    ExitCode::from(1)
+                    false
                 }
             }
             Err(why) => {
                 println!("appkit: FAILED: {why}");
-                ExitCode::from(1)
+                false
             }
         }
     }

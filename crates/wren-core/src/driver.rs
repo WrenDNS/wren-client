@@ -51,6 +51,12 @@ pub enum Msg {
     Note(Event),
     /// The program stops cleanly (design 5.3).
     Stop,
+    /// The user's session ends: logout, restart or shut down (macOS, design 5.3). It stops the
+    /// tray the same way as [`Msg::Stop`], and is logged as a session end.
+    SessionEnd,
+    /// A quit request that carries no logout reason (macOS, design 5.3 and 10.6). It stops the tray
+    /// the same way as [`Msg::Stop`], and is logged as a quit request.
+    QuitRequest,
     /// The user interface thread answered a ping (design 3.4).
     UiAlive,
 }
@@ -196,7 +202,9 @@ impl Driver {
                 self.ui_answered = Some(now);
                 return cmds;
             }
-            Msg::Stop => return self.stop(env),
+            Msg::Stop => return self.stop(env, Event::Stop),
+            Msg::SessionEnd => return self.stop(env, Event::SessionEnd),
+            Msg::QuitRequest => return self.stop(env, Event::QuitRequest),
             Msg::Note(event) => return vec![Cmd::Log(event)],
             Msg::Tick => {}
             Msg::Read(handed) => {
@@ -248,12 +256,13 @@ impl Driver {
         cmds
     }
 
-    /// The stop of design 5.3: the presence file is deleted when it is this process's own.
-    fn stop(&mut self, env: &Env<'_>) -> Vec<Cmd> {
+    /// The stop of design 5.3: the presence file is deleted when it is this process's own. `event` is
+    /// the log line: a stop signal or a session end.
+    fn stop(&mut self, env: &Env<'_>, event: Event) -> Vec<Cmd> {
         // A failed delete is not a reason to keep running: the file then goes stale, and the agent
         // reports it (design 5.3). The result is not logged, so no error text is written.
         let _ = env.files.delete_own_presence(self.me);
-        vec![Cmd::Log(Event::Stop), Cmd::Stopped]
+        vec![Cmd::Log(event), Cmd::Stopped]
     }
 
     /// The log line for an untrusted read, once per reason code (design 10.5). A read that is not
@@ -760,6 +769,36 @@ mod tests {
             *rig.files.deletes.borrow(),
             before + 1,
             "the stop deletes the file once"
+        );
+    }
+
+    #[test]
+    fn a_session_end_deletes_the_presence_file_and_ends_the_driver_with_the_session_end_logged() {
+        let mut rig = Rig::new(handed(Some(good_file("icon_only"))));
+        rig.send(Msg::Tick);
+        rig.send(Msg::Read(handed(Some(good_file("icon_only")))));
+        let before = *rig.files.deletes.borrow();
+        let cmds = rig.send(Msg::SessionEnd);
+        assert_eq!(cmds, vec![Cmd::Log(Event::SessionEnd), Cmd::Stopped]);
+        assert_eq!(
+            *rig.files.deletes.borrow(),
+            before + 1,
+            "the session end deletes the file once, as a stop does"
+        );
+    }
+
+    #[test]
+    fn a_quit_request_deletes_the_presence_file_and_ends_the_driver_with_the_quit_request_logged() {
+        let mut rig = Rig::new(handed(Some(good_file("icon_only"))));
+        rig.send(Msg::Tick);
+        rig.send(Msg::Read(handed(Some(good_file("icon_only")))));
+        let before = *rig.files.deletes.borrow();
+        let cmds = rig.send(Msg::QuitRequest);
+        assert_eq!(cmds, vec![Cmd::Log(Event::QuitRequest), Cmd::Stopped]);
+        assert_eq!(
+            *rig.files.deletes.borrow(),
+            before + 1,
+            "a quit request deletes the file once, as a stop does"
         );
     }
 

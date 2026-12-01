@@ -208,6 +208,47 @@ pub fn workspace_reaction(note: WorkspaceNote) -> Option<Msg> {
     }
 }
 
+/// Why the system asks the tray to quit (design 5.3 and 10.6). Both kinds delete the tray's own
+/// presence file and stop it; they differ only in the log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitKind {
+    /// The user's session ends: logout, restart or shut down.
+    SessionEnd,
+    /// A quit request that carries no logout reason.
+    QuitRequest,
+}
+
+/// The `kAEQuitReason` values that mean the user's session ends (AppleEvents headers): log out
+/// (`kAELogOut`), really log out (`kAEReallyLogOut`), show the restart dialog (`kAEShowRestartDialog`),
+/// show the shut down dialog (`kAEShowShutdownDialog`), restart (`kAERestart`) and shut down
+/// (`kAEShutDown`). Each is a four-character code read as a big-endian 32-bit number.
+const SESSION_END_REASONS: [u32; 6] = [
+    u32::from_be_bytes(*b"logo"),
+    u32::from_be_bytes(*b"rlgo"),
+    u32::from_be_bytes(*b"rest"),
+    u32::from_be_bytes(*b"shut"),
+    u32::from_be_bytes(*b"rrst"),
+    u32::from_be_bytes(*b"rsdn"),
+];
+
+/// The kind of a quit request, from the four-character code of its quit reason. `None` is a request
+/// with no current event or no reason, and any other code is not a session end: both are a plain
+/// quit request.
+pub fn quit_kind(reason: Option<u32>) -> QuitKind {
+    match reason {
+        Some(code) if SESSION_END_REASONS.contains(&code) => QuitKind::SessionEnd,
+        _ => QuitKind::QuitRequest,
+    }
+}
+
+/// The driver's message for a quit request: the stop of design 5.3, logged by its kind.
+pub fn quit_reaction(kind: QuitKind) -> Msg {
+    match kind {
+        QuitKind::SessionEnd => Msg::SessionEnd,
+        QuitKind::QuitRequest => Msg::QuitRequest,
+    }
+}
+
 /// The exit code of the tray's clean stop (design 5.3).
 pub const EXIT_CLEAN: i32 = 0;
 /// The exit code of a panic outside a guarded step (design 3.2): the process ends and launchd starts
@@ -398,6 +439,54 @@ mod tests {
             crate::parts::notice::notify::answer_macos(true, map_authorization(3)),
             Answer::Refused
         );
+    }
+
+    #[test]
+    fn each_session_end_reason_code_is_a_session_end() {
+        for (word, code) in [
+            ("logo", u32::from_be_bytes(*b"logo")),
+            ("rlgo", u32::from_be_bytes(*b"rlgo")),
+            ("rest", u32::from_be_bytes(*b"rest")),
+            ("shut", u32::from_be_bytes(*b"shut")),
+            ("rrst", u32::from_be_bytes(*b"rrst")),
+            ("rsdn", u32::from_be_bytes(*b"rsdn")),
+        ] {
+            assert_eq!(quit_kind(Some(code)), QuitKind::SessionEnd, "{word}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_reason_code_and_no_reason_are_a_quit_request() {
+        assert_eq!(
+            quit_kind(Some(u32::from_be_bytes(*b"quit"))),
+            QuitKind::QuitRequest,
+            "a code that is not a session end"
+        );
+        assert_eq!(
+            quit_kind(Some(u32::from_be_bytes(*b"why?"))),
+            QuitKind::QuitRequest,
+            "the attribute's own keyword is not a reason"
+        );
+        assert_eq!(
+            quit_kind(Some(0)),
+            QuitKind::QuitRequest,
+            "an enumerated code of zero"
+        );
+        assert_eq!(
+            quit_kind(None),
+            QuitKind::QuitRequest,
+            "no current event, or no reason"
+        );
+    }
+
+    #[test]
+    fn a_quit_kind_reaches_the_driver_as_its_own_message() {
+        assert_eq!(
+            quit_reaction(QuitKind::SessionEnd),
+            Msg::SessionEnd,
+            "a session end is the stop of design 5.3"
+        );
+        assert_eq!(quit_reaction(QuitKind::QuitRequest), Msg::QuitRequest);
     }
 
     #[test]

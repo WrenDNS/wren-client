@@ -32,8 +32,12 @@ pub enum Event {
         /// The system word: `windows`, `macos` or `linux`.
         system: &'static str,
     },
-    /// The program stopped cleanly (a stop signal, an end of session).
+    /// The program stopped cleanly (a stop signal).
     Stop,
+    /// The program stopped cleanly because the user's session ended (logout, restart or shut down).
+    SessionEnd,
+    /// The program stopped cleanly because of a quit request that carries no logout reason.
+    QuitRequest,
     /// The notice part turned on for this session.
     NoticeOn,
     /// The notice part turned off (the status file said not found).
@@ -91,6 +95,8 @@ impl Event {
         match self {
             Self::Start { version, system } => format!("start version={version} system={system}"),
             Self::Stop => "stop".to_owned(),
+            Self::SessionEnd => "session end".to_owned(),
+            Self::QuitRequest => "quit request".to_owned(),
             Self::NoticeOn => "notice on".to_owned(),
             Self::NoticeOff => "notice off".to_owned(),
             Self::Untrusted(code) => format!("status untrusted reason={code}"),
@@ -167,6 +173,19 @@ mod tests {
     }
 
     #[test]
+    fn a_session_end_and_a_quit_request_are_logged_with_their_own_words() {
+        let time = UtcTime::new(1_800_000_000, 0).unwrap_or(UtcTime::EPOCH);
+        assert_eq!(
+            line(time, Event::SessionEnd).as_deref(),
+            Some("2027-01-15T08:00:00Z session end\n")
+        );
+        assert_eq!(
+            line(time, Event::QuitRequest).as_deref(),
+            Some("2027-01-15T08:00:00Z quit request\n")
+        );
+    }
+
+    #[test]
     fn every_event_has_one_line_within_the_line_cap() {
         let time = UtcTime::EPOCH;
         let events = [
@@ -175,6 +194,8 @@ mod tests {
                 system: "windows",
             },
             Event::Stop,
+            Event::SessionEnd,
+            Event::QuitRequest,
             Event::NoticeOn,
             Event::NoticeOff,
             Event::Untrusted("status.owner"),
