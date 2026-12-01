@@ -91,9 +91,10 @@ function Invoke-Limited([string]$FilePath, [string[]]$Arguments, [int]$Seconds, 
         -RedirectStandardOutput $out -RedirectStandardError $err
     if (-not $p.WaitForExit($Seconds * 1000)) {
         try { $p.Kill() } catch { }
-        return [pscustomobject]@{ Code = -1; TimedOut = $true }
+        return [pscustomobject]@{ Code = -1; TimedOut = $true; Text = '' }
     }
-    return [pscustomobject]@{ Code = $p.ExitCode; TimedOut = $false }
+    $text = if (Test-Path -LiteralPath $out) { Get-Content -LiteralPath $out -Raw } else { '' }
+    return [pscustomobject]@{ Code = $p.ExitCode; TimedOut = $false; Text = $text }
 }
 
 function Invoke-Msi([string[]]$Arguments, [string]$LogName) {
@@ -161,9 +162,8 @@ function Get-WriteViolations([string]$Path, [string]$Kind) {
     return , $bad
 }
 
-# The same check for a security descriptor in SDDL form (the Task Scheduler's descriptor).
-function Get-SddlViolations([string]$Sddl) {
-    $sd = New-Object System.Security.AccessControl.RawSecurityDescriptor -ArgumentList $Sddl
+# The same check for the discretionary list of a raw security descriptor (a task's or a folder's).
+function Get-DaclViolations($Sd) {
     $bad = @()
     foreach ($ace in $sd.DiscretionaryAcl) {
         if ($ace -isnot [System.Security.AccessControl.KnownAce]) { $bad += 'an ACE of an unknown kind'; continue }
@@ -225,14 +225,29 @@ function Test-ProtectedItems([string]$When) {
     }
 }
 
+# The task as schtasks.exe gives it (XML), or $null when the task is not there. The Task Scheduler's
+# COM interface is not used: it held the step on the runner.
+function Get-TaskXml {
+    $r = Invoke-Limited 'schtasks.exe' @('/Query', '/TN', "\$TaskFolder\$TaskName", '/XML') $ToolLimit 'schtasks-xml'
+    if ($r.TimedOut -or $r.Code -ne 0) { return $null }
+    $text = [string]$r.Text
+    return $text.Substring($text.IndexOf('<'))
+}
+
+# The security descriptor the Task Scheduler keeps for a task or a folder, read from its registry
+# cache (TaskCache\Tree, value SD, binary, self-relative).
+function Get-TaskCacheDescriptor([string]$Node) {
+    $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\' + $Node
+    $bytes = [byte[]](Get-ItemProperty -LiteralPath $key -Name SD -ErrorAction Stop).SD
+    return New-Object System.Security.AccessControl.RawSecurityDescriptor -ArgumentList @($bytes, 0)
+}
+
 function Test-TaskProtected([string]$When) {
     Write-Output "== Scheduled task after $When"
+    $xmlText = Get-TaskXml
+    if ($null -eq $xmlText) { Add-Result "task present ($When)" $false "schtasks reports no task \$TaskFolder\$TaskName"; return }
     try {
-        $svc = New-Object -ComObject 'Schedule.Service'
-        $svc.Connect()
-        $folder = $svc.GetFolder('\' + $TaskFolder)
-        $task = $folder.GetTask($TaskName)
-        $xml = [xml]$task.Xml
+        $xml = [xml]$xmlText
         $principal = $xml.Task.Principals.Principal
         $group = [string]$principal.GroupId
         $runLevel = [string]$principal.RunLevel
@@ -245,26 +260,18 @@ function Test-TaskProtected([string]$When) {
         $execs = @($xml.Task.Actions.Exec)
         $command = if ($execs.Count -eq 1) { [string]$execs[0].Command } else { '' }
         Add-Result "task action is the installed program ($When)" (($execs.Count -eq 1) -and ($command -eq $Program)) "action $command (exec count $($execs.Count))"
-        $sddlFolder = $folder.GetSecurityDescriptor(4)
-        $sddlTask = $task.GetSecurityDescriptor(4)
-        $badFolder = @(Get-SddlViolations $sddlFolder)
-        $badTask = @(Get-SddlViolations $sddlTask)
+        $badFolder = @(Get-DaclViolations (Get-TaskCacheDescriptor $TaskFolder))
+        $badTask = @(Get-DaclViolations (Get-TaskCacheDescriptor "$TaskFolder\$TaskName"))
         Add-Result "task folder \Wren: no write right for non-administrators ($When)" ($badFolder.Count -eq 0) ($(if ($badFolder.Count) { $badFolder -join '; ' } else { 'none' }))
         Add-Result "task \Wren\Tray: no write right for non-administrators ($When)" ($badTask.Count -eq 0) ($(if ($badTask.Count) { $badTask -join '; ' } else { 'none' }))
     } catch {
-        Add-Result "task read through the Task Scheduler ($When)" $false $_.Exception.Message
+        Add-Result "task read ($When)" $false $_.Exception.Message
     }
 }
 
 function Test-TaskPresent {
-    try {
-        $svc = New-Object -ComObject 'Schedule.Service'
-        $svc.Connect()
-        $null = $svc.GetFolder('\' + $TaskFolder).GetTask($TaskName)
-        return $true
-    } catch {
-        return $false
-    }
+    $r = Invoke-Limited 'schtasks.exe' @('/Query', '/TN', "\$TaskFolder\$TaskName") $ToolLimit 'schtasks-query'
+    return ((-not $r.TimedOut) -and ($r.Code -eq 0))
 }
 
 # --------------------------------------------------------------------------------------------
