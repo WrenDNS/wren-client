@@ -9,7 +9,6 @@
 //! watcher when the watcher is on the bus, and again when the watcher comes back. Without a watcher
 //! the icon is `hidden` and the sign-in notification carries the notice (design 2.4).
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -34,6 +33,7 @@ use crate::item::{Item, Served};
 use crate::log::LinuxLog;
 use crate::notification::{OPEN_ACTION, notify};
 use crate::open::open;
+use crate::panic::guarded;
 use crate::procs::LinuxProcessInfo;
 use crate::system::{LinuxLocalTime, SystemClock, effective_uid};
 use crate::watcher::{
@@ -351,8 +351,8 @@ fn run_driver(mut ctx: DriverContext, inbox: Receiver<Msg>, clock: SystemClock) 
             local: &local,
             version: VERSION,
         };
-        let cmds = catch_unwind(AssertUnwindSafe(|| driver.handle(msg, &env)))
-            .unwrap_or_else(|_| driver.after_panic(VERSION));
+        let cmds =
+            guarded(|| driver.handle(msg, &env)).unwrap_or_else(|| driver.after_panic(VERSION));
         for cmd in cmds {
             match cmd {
                 Cmd::StartRead => {

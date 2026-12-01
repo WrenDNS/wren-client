@@ -16,6 +16,7 @@ pub mod log;
 mod notice_files;
 mod notification;
 mod open;
+pub mod panic;
 mod procs;
 pub mod stop;
 pub mod supervise;
