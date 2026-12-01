@@ -433,15 +433,40 @@ impl Bus {
     /// Makes one read from the bus, waiting at most `wait` for bytes. `true` when bytes came.
     /// Bytes of a frame that is passed over are counted and dropped; the read never takes more of
     /// them than that frame has left, so the next frame is read from its first byte.
+    ///
+    /// A wait of zero does not wait at all: the read is made without blocking. A socket deadline
+    /// cannot be zero and is rounded up to the system's clock tick, and the tray's loop looks at
+    /// its second bus with a wait of zero at every step; with a deadline there, each step would
+    /// take some milliseconds and the first bus would be read that much more slowly.
     fn read_once(&mut self, wait: Duration) -> bool {
         if self.lost {
             return false;
         }
-        let wait = wait.max(Duration::from_millis(1));
-        if self.stream.set_read_timeout(Some(wait)).is_err() {
+        let blocking = !wait.is_zero();
+        let ready = if blocking {
+            self.stream.set_read_timeout(Some(wait))
+        } else {
+            self.stream.set_nonblocking(true)
+        };
+        if ready.is_err() {
             self.lost = true;
             return false;
         }
+        let came = self.read_ready();
+        if !blocking && self.stream.set_nonblocking(false).is_err() {
+            self.lost = true;
+        }
+        // The messages are handled after the socket waits again: an error reply to a call is
+        // written here, and a write must have its deadline.
+        if came {
+            self.parse();
+        }
+        came
+    }
+
+    /// The read of [`Bus::read_once`], after the socket is set to wait or not to wait. The
+    /// bytes are kept (or counted, for a frame that is passed over); nothing is handled yet.
+    fn read_ready(&mut self) -> bool {
         let mut chunk = [0u8; SKIP_CHUNK];
         let room = if self.skip > 0 {
             self.skip.min(SKIP_CHUNK)
@@ -463,7 +488,6 @@ impl Bus {
                 } else if let Some(bytes) = chunk.get(..count) {
                     self.inbuf.extend_from_slice(bytes);
                 }
-                self.parse();
                 true
             }
             Err(error)
@@ -943,6 +967,29 @@ mod tests {
             !reader.is_lost(),
             "nothing to read is not a lost connection"
         );
+    }
+
+    #[test]
+    fn a_wait_of_zero_does_not_wait() {
+        let Some(daemon) = Daemon::start() else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let mut bus = Bus::connect(Some(&daemon.socket)).expect("connects to the private bus");
+        // The tray's loop makes this call at every step. A thousand of them on a quiet bus take
+        // no time; with a deadline of a millisecond each they took a second or more.
+        let started = Instant::now();
+        for _ in 0..1000 {
+            bus.pump(Duration::ZERO);
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "a thousand looks at a quiet bus took {:?}",
+            started.elapsed()
+        );
+        assert!(!bus.is_lost(), "a quiet bus is not a lost one");
+        // The socket waits again afterwards: a call still gets its reply.
+        assert_eq!(bus.request_name("test.wren.Zero"), Ok(true));
     }
 
     #[test]
