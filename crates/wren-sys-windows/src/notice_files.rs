@@ -961,4 +961,92 @@ mod tests {
         let answer = check(handed, now());
         assert!(matches!(answer, Outcome::Good(_)), "{answer:?}");
     }
+
+    /// Replaces the access list of `path` with these entries only, with nothing inherited. The owner of an
+    /// object may always set its list, so a standard user can do this to a fixture of its own.
+    fn only_these_entries(path: &Path, entries: &[&str]) -> bool {
+        Command::new("icacls")
+            .arg(path)
+            .args(["/inheritance:r", "/grant:r"])
+            .args(entries)
+            .output()
+            .is_ok_and(|done| done.status.success())
+    }
+
+    /// The rights that the list of an open handle gives to the Users group on the object itself.
+    fn rights_of_users(file: &std::fs::File) -> u32 {
+        let users = crate::acl::sid_of(&[32, 545]);
+        let security = security_of(file).expect("the list is read");
+        parse(security.dacl.as_deref().expect("a list"))
+            .expect("the list parses")
+            .iter()
+            .filter(|entry| entry.sid == users && !entry.inherit_only)
+            .fold(0, |rights, entry| rights | entry.mask)
+    }
+
+    #[test]
+    fn the_chain_reads_under_access_lists_equal_to_the_agents_with_no_list_right_on_the_parent() {
+        // The agent's lists, set on a fixture of this user: SYSTEM and Administrators full, Users 0x1200a0 on
+        // the parent (no list right), Users read and list on `public`, Users read on the file. The owner is
+        // this user, so the owner test here is the real rule for the list with the owner taken as trusted.
+        const SYSTEM: &str = "*S-1-5-18";
+        const ADMINISTRATORS: &str = "*S-1-5-32-544";
+        const USERS: &str = "*S-1-5-32-545";
+        let scratch = Scratch::new("chain-agent-lists");
+        let public = chain_at(&scratch);
+        let parent = scratch.join("HomeXDR");
+        let file = public.join(STATUS_NAME);
+        let _restore = RestoreAccess(vec![parent.clone(), public.clone(), file.clone()]);
+        assert!(only_these_entries(
+            &file,
+            &[
+                &format!("{SYSTEM}:F"),
+                &format!("{ADMINISTRATORS}:F"),
+                &format!("{USERS}:(R)"),
+            ],
+        ));
+        assert!(only_these_entries(
+            &public,
+            &[
+                &format!("{SYSTEM}:(OI)(CI)F"),
+                &format!("{ADMINISTRATORS}:(OI)(CI)F"),
+                &format!("{USERS}:(RX)"),
+                &format!("{USERS}:(OI)(IO)(R)"),
+            ],
+        ));
+        assert!(only_these_entries(
+            &parent,
+            &[
+                &format!("{SYSTEM}:(OI)(CI)F"),
+                &format!("{ADMINISTRATORS}:(OI)(CI)F"),
+                &format!("{USERS}:(X,RA,RC,S)"),
+            ],
+        ));
+        // The parent opens with the rights the reader asks for, which are the rights the list gives Users.
+        let opened = open_parent_path(&parent).expect("the parent opens with the reader's rights");
+        assert_eq!(rights_of_users(&opened), 0x0012_00a0);
+        assert_eq!(crate::fsx::PARENT_ACCESS, 0x0012_00a0);
+        assert_eq!(
+            PUBLIC_ACCESS & !0x0012_00a9,
+            0,
+            "inside the rights on public"
+        );
+        drop(opened);
+        // An elevated run holds the rights of Administrators, so nothing is refused to it.
+        if !is_elevated() {
+            assert!(fs::read_dir(&parent).is_err(), "the list right is refused");
+            assert!(
+                crate::fsx::open_folder_path(&parent).is_err(),
+                "an open that asks for the list right is refused"
+            );
+        }
+        let lists_pass = |file: &std::fs::File| {
+            security_of(file).is_some_and(|security| {
+                holder_passes(&crate::acl::system_sid(), security.dacl.as_deref())
+            })
+        };
+        let handed = files_at(public).read_status_with(&lists_pass);
+        let answer = check(handed, now());
+        assert!(matches!(answer, Outcome::Good(_)), "{answer:?}");
+    }
 }
