@@ -483,6 +483,9 @@ mod on_macos {
     /// How long a quit child may take to end by itself. The tray's own wait is 3 s (`QUIT_WAIT`),
     /// so the margin is about 2 s.
     const QUIT_LIMIT: Duration = Duration::from_secs(5);
+    /// How long the child whose stand-in acknowledges may take. It is well under the tray's own wait,
+    /// so an end that came from the deadline and not from the acknowledgement fails the check.
+    const ACK_LIMIT: Duration = Duration::from_secs(2);
     /// How often the parent looks at a child that has not ended.
     const POLL: Duration = Duration::from_millis(50);
     /// How long a stuck stand-in holds its acknowledgement: longer than `QUIT_LIMIT`.
@@ -609,6 +612,12 @@ mod on_macos {
         let mut marks = vec![MARK_QUIT_REQUEST, MARK_MAIN_ALIVE];
         if matches!(stand, Stand::Acknowledges) {
             marks.push(MARK_PRESENCE_GONE);
+            if elapsed > ACK_LIMIT {
+                problems.push(format!(
+                    "the process took {:.2} s, longer than {ACK_LIMIT:?}: the acknowledgement did not end it",
+                    elapsed.as_secs_f64()
+                ));
+            }
             if presence_path(&dir).exists() {
                 problems.push("the presence file is still there".to_owned());
             }
@@ -623,6 +632,8 @@ mod on_macos {
                 "appkit: ok: {name}: the process ended by itself with 0 after {:.2} s (limit {QUIT_LIMIT:?}), with every mark",
                 elapsed.as_secs_f64()
             );
+            // A failed run keeps its folder, for a look at the child's output and marks.
+            let _ = fs::remove_dir_all(&dir);
             true
         } else {
             for problem in problems {
