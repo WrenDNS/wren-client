@@ -89,8 +89,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "build of $version failed" }
           }
 
-      # The install tests (design 7.1 and 11.3 check 7) run in the foreground of this step, as the
-      # administrator the runner is. Every msiexec call has a time limit and its own log.
+      # The install tests (design 7.1 and 11.3 check 7) run as the administrator the runner is. Every
+      # msiexec call has a time limit and its own log. The tests run in a child PowerShell whose output
+      # goes to files: a process a test leaves behind cannot hold this step open, and the step ends
+      # within 15 minutes whatever the tests do, with the output of the run printed.
       - name: Run the install tests
         shell: pwsh
         timeout-minutes: 20
@@ -99,12 +101,21 @@ jobs:
           $program = (Resolve-Path 'target/release/wren.exe').Path
           $hash = (Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash
           $script = (Resolve-Path 'packaging/windows/test/run-tests.ps1').Path
-          & $script `
-            -MsiA (Join-Path $out_msi "wren-$env:WREN_MSI_VERSION_A.msi") `
-            -MsiB (Join-Path $out_msi "wren-$env:WREN_MSI_VERSION_B.msi") `
-            -ProgramSha256 $hash -Manufacturer $env:WREN_MSI_TEST_PUBLISHER `
-            -VersionA $env:WREN_MSI_VERSION_A -VersionB $env:WREN_MSI_VERSION_B
-          if ($LASTEXITCODE -ne 0) { throw 'install tests failed' }
+          $msiA = Join-Path $out_msi "wren-$env:WREN_MSI_VERSION_A.msi"
+          $msiB = Join-Path $out_msi "wren-$env:WREN_MSI_VERSION_B.msi"
+          $transcript = Join-Path $env:RUNNER_TEMP 'install-tests-output.txt'
+          $errors = Join-Path $env:RUNNER_TEMP 'install-tests-errors.txt'
+          $arguments = '-NoProfile -File "{0}" -MsiA "{1}" -MsiB "{2}" -ProgramSha256 {3} -Manufacturer "{4}" -VersionA {5} -VersionB {6}' -f $script, $msiA, $msiB, $hash, $env:WREN_MSI_TEST_PUBLISHER, $env:WREN_MSI_VERSION_A, $env:WREN_MSI_VERSION_B
+          $child = Start-Process -FilePath 'pwsh' -ArgumentList $arguments -PassThru -WindowStyle Hidden -RedirectStandardOutput $transcript -RedirectStandardError $errors
+          $ended = $child.WaitForExit(900000)
+          if (-not $ended) {
+            Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue
+            Write-Output 'The install tests did not end within 15 minutes and were ended.'
+          }
+          if (Test-Path -LiteralPath $transcript) { Get-Content -LiteralPath $transcript }
+          if (Test-Path -LiteralPath $errors) { Write-Output '-- errors --'; Get-Content -LiteralPath $errors }
+          if (-not $ended) { throw 'install tests timed out' }
+          if ($child.ExitCode -ne 0) { throw 'install tests failed' }
 
       # Ends whatever the tests left running (a tray, a watcher), so that no process of the test
       # holds the job open. The installer's own uninstall is the test's job, not this step's.
