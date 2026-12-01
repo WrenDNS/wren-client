@@ -27,7 +27,13 @@
 
     <!-- A newer release installed is a downgrade, which the package refuses by default (design
          7.1, V40). The installer's own message is used; the design gives no other text. -->
-    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <!-- Per machine for every user: ALLUSERS 1 makes the Start menu the all-users one (ICE38, ICE57). -->
+    <Property Id="ALLUSERS" Value="1" />
+
+    <!-- The old program is removed after InstallInitialize, so that the stop of the trays (before
+         it) falls between the two actions the installer's rules name (ICE77). -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
 
     <Media Id="1" Cabinet="wren.cab" EmbedCab="yes" />
 
@@ -61,7 +67,7 @@
       <Shortcut Id="WrenStartMenuEntry"
                 Name="Wren"
                 Description="Wren"
-                Target="[#WrenExe]"
+                Target="[INSTALLFOLDER]wren.exe"
                 WorkingDirectory="INSTALLFOLDER">
         <ShortcutProperty Key="System.AppUserModel.ID" Value="Wren.Client" />
       </Shortcut>
