@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Platform tests of the presence file on Windows, as a standard user (design sections 4.2, 4.3 and
 //! 11.2; contract section 5). Each test gives a folder of its own as the local application data folder,
-//! so no test writes the real presence path of the user. The one case that needs an elevated run skips
+//! so no test writes the real presence path of the user. Each case that needs an elevated run skips
 //! itself, with a line on the error stream, when the run is not elevated.
 
 #![cfg(target_os = "windows")]
@@ -11,7 +11,10 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::{NOW_TEXT, Scratch, elevated_run, make_junction, make_user_folder};
+use common::{
+    ADMINISTRATORS, NOW_TEXT, Scratch, make_junction, make_user_folder, owner_of_path,
+    runs_elevated,
+};
 use wren_core::ifaces::{NoticeFiles, PresenceRead, ProcessId};
 use wren_sys_windows::{WindowsNoticeFiles, WindowsProcessInfo};
 
@@ -219,18 +222,94 @@ fn can_write_presence_is_ok_before_the_folder_exists_and_for_the_users_own_folde
 
 #[test]
 fn an_elevated_write_gives_a_file_the_user_owns_and_is_skipped_for_a_standard_run() {
-    if !elevated_run() {
-        eprintln!(
-            "skipped: an_elevated_write_gives_a_file_the_user_owns_and_is_skipped_for_a_standard_run needs an elevated run"
-        );
+    if !runs_elevated(
+        "an_elevated_write_gives_a_file_the_user_owns_and_is_skipped_for_a_standard_run",
+    ) {
         return;
     }
     let scratch = Scratch::new("presence-elevated");
+    let me = wren_sys_windows::current_user_sid().expect("the user's SID");
+    // What the test stands on: left alone, the system gives what this run makes to the Administrators
+    // group, so the user as the owner below is the product's own doing (design 4.2, V45).
+    let probe = scratch.join("probe");
+    fs::write(&probe, b"x").expect("the probe is made");
+    assert_eq!(owner_of_path(&probe), ADMINISTRATORS);
+    assert_ne!(me, ADMINISTRATORS);
+
     let files = files_in(scratch.path());
     let bytes = presence_json(10, 11, NOW_TEXT);
     files
         .write_presence(&bytes)
         .expect("the write succeeds when elevated");
+    // The owners are read by the system's call, not by the product's reader.
+    let wren = wren_of(scratch.path());
+    assert_eq!(owner_of_path(&wren), me, "the folder is the user's");
+    assert_eq!(
+        owner_of_path(&wren.join(PRESENCE_NAME)),
+        me,
+        "the file is the user's"
+    );
+    assert_eq!(files.read_presence(), PresenceRead::Bytes(bytes));
+    // A second write replaces the file, and the new one is the user's too.
+    let second = presence_json(12, 13, NOW_TEXT);
+    files.write_presence(&second).expect("the second write");
+    assert_eq!(owner_of_path(&wren.join(PRESENCE_NAME)), me);
+    assert_eq!(files.read_presence(), PresenceRead::Bytes(second));
+    assert_eq!(names_in(&wren), [PRESENCE_NAME]);
+}
+
+#[test]
+fn an_elevated_run_refuses_a_wren_folder_that_the_administrators_group_owns() {
+    if !runs_elevated("an_elevated_run_refuses_a_wren_folder_that_the_administrators_group_owns") {
+        return;
+    }
+    // A folder some other elevated program made under the name is not the user's own: the tray writes
+    // nothing into it and reads nothing from it, elevated or not (design 4.2).
+    let scratch = Scratch::new("presence-elevated-admin-folder");
+    let wren = wren_of(scratch.path());
+    fs::create_dir(&wren).expect("the folder is made");
+    assert_eq!(owner_of_path(&wren), ADMINISTRATORS);
+    let files = files_in(scratch.path());
+    assert_eq!(files.can_write_presence(), Err("presence-folder-owner"));
+    assert_eq!(
+        files.write_presence(&presence_json(1, 2, NOW_TEXT)),
+        Err("presence-folder-owner")
+    );
+    assert_eq!(
+        files.read_presence(),
+        PresenceRead::Unusable("presence-folder-owner")
+    );
+    assert!(names_in(&wren).is_empty(), "nothing was made in the folder");
+    assert_eq!(
+        owner_of_path(&wren),
+        ADMINISTRATORS,
+        "the owner is not changed"
+    );
+}
+
+#[test]
+fn an_elevated_run_does_not_read_a_presence_file_of_administrators_and_a_write_replaces_it() {
+    if !runs_elevated(
+        "an_elevated_run_does_not_read_a_presence_file_of_administrators_and_a_write_replaces_it",
+    ) {
+        return;
+    }
+    let scratch = Scratch::new("presence-elevated-admin-file");
+    let wren = wren_of(scratch.path());
+    make_user_folder(&wren);
+    let file = wren.join(PRESENCE_NAME);
+    fs::write(&file, presence_json(1, 2, NOW_TEXT)).expect("the file is made");
+    assert_eq!(owner_of_path(&file), ADMINISTRATORS);
+    let files = files_in(scratch.path());
+    assert_eq!(
+        files.read_presence(),
+        PresenceRead::Unusable("presence-file"),
+        "a file the user does not own is not read"
+    );
+    let bytes = presence_json(3, 4, NOW_TEXT);
+    files.write_presence(&bytes).expect("the write replaces it");
+    let me = wren_sys_windows::current_user_sid().expect("the user's SID");
+    assert_eq!(owner_of_path(&file), me);
     assert_eq!(files.read_presence(), PresenceRead::Bytes(bytes));
 }
 

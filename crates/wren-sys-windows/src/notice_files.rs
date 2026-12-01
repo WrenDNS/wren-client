@@ -625,12 +625,14 @@ mod tests {
         // holder (at least its owner), so a list that trusts nobody fails and one that trusts all passes.
         assert!(list_passes(&entries, &|_| true));
         assert!(!list_passes(&entries, &|_| false));
-        if !is_elevated() {
-            assert!(
-                !holder_passes(&security.owner, security.dacl.as_deref()),
-                "a standard user's file is never a good holder"
-            );
-        }
+        // The real rule refuses it on either kind of run. A standard run owns the file, and the user is no
+        // trusted owner. An elevated run's file is the Administrators group's, a trusted owner, but it is
+        // made in the user's own temporary folder, whose list gives the user account itself every right,
+        // and an account is no trusted holder of a write right.
+        assert!(
+            !holder_passes(&security.owner, security.dacl.as_deref()),
+            "a file made in the user's own folder is never a good holder"
+        );
     }
 
     #[test]
@@ -1102,7 +1104,7 @@ mod tests {
                 holder_passes(&crate::acl::system_sid(), security.dacl.as_deref())
             })
         };
-        let handed = files_at(public).read_status_with(&lists_pass);
+        let handed = files_at(public.clone()).read_status_with(&lists_pass);
         let answer = check(handed, now());
         assert!(
             matches!(answer, Outcome::Good(_)),
@@ -1111,6 +1113,24 @@ mod tests {
             describe(&scratch.join("HomeXDR").join("public")),
             describe(&file)
         );
+        // The product's own read of the same chain, with the real owner rule. The lists are the agent's on
+        // both kinds of run, so the owner alone decides: a standard run owns the chain and is refused for
+        // it, and an elevated run's chain is the Administrators group's and reads as good.
+        let real = check(files_at(public).read_status(), now());
+        if is_elevated() {
+            assert_eq!(
+                owner_of(&open_parent_path(&parent).expect("the parent opens")),
+                Some(crate::acl::administrators_sid()),
+                "an elevated run's folder is the Administrators group's"
+            );
+            assert!(matches!(real, Outcome::Good(_)), "{real:?}");
+        } else {
+            assert_eq!(
+                real,
+                Outcome::Untrusted(Reason::Owner),
+                "the agent's lists on a chain the user owns"
+            );
+        }
     }
 
     fn describe(path: &Path) -> String {

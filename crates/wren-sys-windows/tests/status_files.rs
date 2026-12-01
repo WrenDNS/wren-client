@@ -8,12 +8,12 @@
 mod common;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{
-    NOW_TEXT, STATUS_NAME, Scratch, elevated_run, finishes_within, make_junction, outcome,
-    status_bytes,
+    ADMINISTRATORS, NOW_TEXT, STATUS_NAME, Scratch, finishes_within, give_to_user, make_junction,
+    outcome, owner_of_path, runs_elevated, status_bytes,
 };
 
 use wren_core::parts::notice::part::READ_DEADLINE;
@@ -165,10 +165,9 @@ fn a_status_read_over_a_junction_returns_within_its_deadline() {
 
 #[test]
 fn an_elevated_run_reads_a_status_file_of_administrators_with_the_agents_access_list_as_good() {
-    if !elevated_run() {
-        eprintln!(
-            "skipped: an_elevated_run_reads_a_status_file_of_administrators_with_the_agents_access_list_as_good needs an elevated run"
-        );
+    if !runs_elevated(
+        "an_elevated_run_reads_a_status_file_of_administrators_with_the_agents_access_list_as_good",
+    ) {
         return;
     }
     let scratch = Scratch::new("status-good");
@@ -182,6 +181,189 @@ fn an_elevated_run_reads_a_status_file_of_administrators_with_the_agents_access_
         .expect("the file is made");
     let answer = outcome(&files_at(folder));
     assert!(matches!(answer, Outcome::Good(_)), "{answer:?}");
+}
+
+// ---- The real ownership rule on a tree the Administrators group owns (design 4.1, 11.2) ----
+//
+// An elevated run makes what the agent's installer makes: folders and a file owned by the Administrators
+// group, with the agent's own access lists. Each test below changes one thing in that tree, so the one
+// thing is what the reader refuses. None of them can be made by a standard run, which owns what it makes.
+
+/// The agent's access list of the parent `HomeXDR`: no list right for Users (plan line 47).
+const PARENT_LIST: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a0;;;BU)";
+/// The agent's access list of the status folder `public`; the file inherits its own from it.
+const PUBLIC_LIST: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)(A;OIIO;FR;;;BU)";
+
+/// The agent's parent folder `HomeXDR` under `root`, with the agent's list. Returns its path.
+fn agents_parent(root: &Path) -> PathBuf {
+    let parent = root.join("HomeXDR");
+    fs::create_dir_all(&parent).expect("the parent is made");
+    common::set_folder_access(&parent, PARENT_LIST);
+    parent
+}
+
+/// The agent's whole tree under `root`: `HomeXDR`, `public` and a good status file, each with the agent's
+/// list. Returns the path of `public`, the status folder.
+fn agents_tree(root: &Path) -> PathBuf {
+    let public = agents_parent(root).join("public");
+    fs::create_dir(&public).expect("the status folder is made");
+    common::set_folder_access(&public, PUBLIC_LIST);
+    fs::write(public.join(STATUS_NAME), status_bytes(NOW_TEXT, "running"))
+        .expect("the file is made");
+    public
+}
+
+/// Adds an allow entry with `rights` for the Users group to the list of `path`.
+fn users_get(path: &Path, rights: &str) {
+    let done = std::process::Command::new("icacls")
+        .arg(path)
+        .arg("/grant")
+        .arg(format!("*S-1-5-32-545:{rights}"))
+        .output()
+        .expect("icacls runs");
+    assert!(done.status.success(), "the entry for Users is added");
+}
+
+#[test]
+fn an_elevated_run_reads_the_agents_tree_of_administrators_as_good_with_no_list_right_on_the_parent()
+ {
+    if !runs_elevated(
+        "an_elevated_run_reads_the_agents_tree_of_administrators_as_good_with_no_list_right_on_the_parent",
+    ) {
+        return;
+    }
+    let scratch = Scratch::new("status-agents-tree");
+    let public = agents_tree(scratch.path());
+    // What the test stands on: the system gave all three to the Administrators group.
+    for made in [
+        scratch.join("HomeXDR"),
+        public.clone(),
+        public.join(STATUS_NAME),
+    ] {
+        assert_eq!(owner_of_path(&made), ADMINISTRATORS, "{}", made.display());
+    }
+    let files = files_at(public);
+    assert!(!files.parent_is_link());
+    let answer = outcome(&files);
+    assert!(matches!(answer, Outcome::Good(_)), "{answer:?}");
+}
+
+#[test]
+fn an_elevated_run_reads_the_agents_tree_as_untrusted_when_the_user_owns_one_object_of_it() {
+    if !runs_elevated(
+        "an_elevated_run_reads_the_agents_tree_as_untrusted_when_the_user_owns_one_object_of_it",
+    ) {
+        return;
+    }
+    // The access lists stay the agent's; only the owner of one object changes to the user of this run,
+    // an administrator account. An account is not the Administrators group, so the owner rule refuses it.
+    let scratch = Scratch::new("status-user-owned");
+    let me = wren_sys_windows::current_user_sid().expect("the user's SID");
+    assert_ne!(me, ADMINISTRATORS);
+    for (case, changed) in [
+        ("file", "HomeXDR\\public\\notice.json"),
+        ("public", "HomeXDR\\public"),
+        ("parent", "HomeXDR"),
+    ] {
+        let root = scratch.join(case);
+        let public = agents_tree(&root);
+        let files = files_at(public);
+        let before = outcome(&files);
+        assert!(matches!(before, Outcome::Good(_)), "{case}: {before:?}");
+        let target = root.join(changed);
+        give_to_user(&target);
+        assert_eq!(owner_of_path(&target), me, "{case}: the user owns it now");
+        assert_eq!(outcome(&files), Outcome::Untrusted(Reason::Owner), "{case}");
+    }
+}
+
+#[test]
+fn an_elevated_run_reads_the_agents_tree_as_untrusted_when_users_hold_a_write_right_on_one_object()
+{
+    if !runs_elevated(
+        "an_elevated_run_reads_the_agents_tree_as_untrusted_when_users_hold_a_write_right_on_one_object",
+    ) {
+        return;
+    }
+    // The owner stays the Administrators group; one entry for Users is added to one list. The parent's
+    // case is the folder a standard user may add folders to, as the program data folder itself allows.
+    let scratch = Scratch::new("status-users-write");
+    for (case, changed, rights) in [
+        ("file-write-data", "HomeXDR\\public\\notice.json", "(WD)"),
+        ("file-write-list", "HomeXDR\\public\\notice.json", "(WDAC)"),
+        ("public-add-file", "HomeXDR\\public", "(WD)"),
+        ("public-delete-child", "HomeXDR\\public", "(DC)"),
+        ("parent-add-folder", "HomeXDR", "(AD)"),
+        ("parent-write-owner", "HomeXDR", "(WO)"),
+    ] {
+        let root = scratch.join(case);
+        let public = agents_tree(&root);
+        let files = files_at(public);
+        let before = outcome(&files);
+        assert!(matches!(before, Outcome::Good(_)), "{case}: {before:?}");
+        let target = root.join(changed);
+        users_get(&target, rights);
+        assert_eq!(owner_of_path(&target), ADMINISTRATORS, "{case}");
+        assert_eq!(outcome(&files), Outcome::Untrusted(Reason::Owner), "{case}");
+    }
+}
+
+#[test]
+fn an_elevated_run_refuses_a_junction_to_a_good_tree_of_administrators_as_the_parent_or_the_status_folder()
+ {
+    if !runs_elevated(
+        "an_elevated_run_refuses_a_junction_to_a_good_tree_of_administrators_as_the_parent_or_the_status_folder",
+    ) {
+        return;
+    }
+    // The case the parent step was added for (design 4.1): a tree that passes every owner and list test,
+    // reached through a link. Only the link check can refuse it, and the real owner test runs here.
+    let scratch = Scratch::new("status-junction-to-good");
+    let real = scratch.join("real");
+    let real_public = agents_tree(&real);
+    let direct = outcome(&files_at(real_public.clone()));
+    assert!(matches!(direct, Outcome::Good(_)), "{direct:?}");
+
+    // `HomeXDR` is a junction to the good parent.
+    let linked_root = scratch.join("linked-parent");
+    fs::create_dir(&linked_root).expect("the folder is made");
+    make_junction(&linked_root.join("HomeXDR"), &real.join("HomeXDR"));
+    let through_parent = files_at(linked_root.join("HomeXDR").join("public"));
+    assert!(through_parent.parent_is_link());
+    assert_eq!(
+        outcome(&through_parent),
+        Outcome::Untrusted(Reason::Folder),
+        "a junction as the parent"
+    );
+
+    // `HomeXDR` is a good folder of its own, and `public` in it is a junction to the good status folder.
+    let linked_public = agents_parent(&scratch.join("linked-public")).join("public");
+    make_junction(&linked_public, &real_public);
+    let through_public = files_at(linked_public);
+    assert!(!through_public.parent_is_link());
+    assert_eq!(
+        outcome(&through_public),
+        Outcome::Untrusted(Reason::Folder),
+        "a junction as the status folder"
+    );
+}
+
+#[test]
+fn an_elevated_run_reads_a_missing_status_folder_or_file_under_the_agents_parent_as_not_found() {
+    if !runs_elevated(
+        "an_elevated_run_reads_a_missing_status_folder_or_file_under_the_agents_parent_as_not_found",
+    ) {
+        return;
+    }
+    // Not found is the one answer that turns the notice off, and only a parent that passes its test may
+    // give it (design 4.1). The standard run proves the other half: a parent of the user's never does.
+    let scratch = Scratch::new("status-good-parent-missing");
+    let no_public = agents_parent(&scratch.join("no-public")).join("public");
+    assert_eq!(outcome(&files_at(no_public)), Outcome::NotFound);
+
+    let public = agents_tree(&scratch.join("no-file"));
+    fs::remove_file(public.join(STATUS_NAME)).expect("the file is removed");
+    assert_eq!(outcome(&files_at(public)), Outcome::NotFound);
 }
 
 #[test]

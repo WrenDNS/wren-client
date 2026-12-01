@@ -239,19 +239,25 @@ pub fn make_event(name: &str, sddl: Option<&str>) -> std::os::windows::io::Owned
 pub fn make_user_folder(path: &Path) {
     fs::create_dir_all(path).expect("the folder is made");
     if is_elevated() {
-        let me = current_user_sid().expect("the user's SID");
-        let done = Command::new("icacls")
-            .arg(path)
-            .arg("/setowner")
-            .arg(format!("*{}", sid_text(&me)))
-            .output()
-            .expect("icacls runs");
-        assert!(done.status.success(), "the owner of the folder is set");
+        give_to_user(path);
     }
 }
 
+/// Sets the owner of `path` to the user of this run and leaves its access list as it is. Only an elevated
+/// run needs this, and only an elevated run may do it to an object the Administrators group owns.
+pub fn give_to_user(path: &Path) {
+    let me = current_user_sid().expect("the user's SID");
+    let done = Command::new("icacls")
+        .arg(path)
+        .arg("/setowner")
+        .arg(format!("*{}", sid_text(&me)))
+        .output()
+        .expect("icacls runs");
+    assert!(done.status.success(), "the owner is set to the user");
+}
+
 /// The text form of a binary SID, `S-1-5-...`.
-fn sid_text(sid: &[u8]) -> String {
+pub fn sid_text(sid: &[u8]) -> String {
     let authority = sid[2..8]
         .iter()
         .fold(0_u64, |all, byte| (all << 8) | u64::from(*byte));
@@ -263,4 +269,70 @@ fn sid_text(sid: &[u8]) -> String {
         at += 4;
     }
     text
+}
+
+/// The SID of the Administrators group, `S-1-5-32-544`, in binary form: the owner the system gives to
+/// what an elevated process makes.
+pub const ADMINISTRATORS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+
+/// The owner of the object at `path`, in binary form, read by the system's own call and not by the
+/// product's reader, so a test can state an owner without the code it tests.
+pub fn owner_of_path(path: &Path) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        GetLengthSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    };
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut owner: PSID = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `wide` is NUL-terminated and lives for the call. `owner` and `descriptor` are written by
+    // the call; the owner points into the descriptor, which is freed below after the copy.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    assert!(status == 0 && !owner.is_null(), "the owner is read");
+    // SAFETY: `owner` is a SID inside `descriptor`, which is alive until it is freed below. Its length
+    // is read from its own header, and the bytes of that length are copied.
+    let bytes = unsafe {
+        let length = GetLengthSid(owner) as usize;
+        std::slice::from_raw_parts(owner.cast::<u8>(), length).to_vec()
+    };
+    // SAFETY: `descriptor` was allocated by the system in the call above and is freed once, here.
+    unsafe {
+        LocalFree(descriptor as HLOCAL);
+    }
+    bytes
+}
+
+/// Writes one line to the error stream past the test harness. The harness keeps what a passing test
+/// prints with the print macros, so a skip said that way never reaches the log of a run that passes. A
+/// line written here does, on a line of its own, and it names no user, computer or path.
+pub fn note(line: &str) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(format!("\nwren-test: {line}\n").as_bytes());
+}
+
+/// Whether the test named `test`, which needs an elevated run, runs. The answer goes to the log of the
+/// run either way, so a run that passes shows which of these tests proved their case and which skipped.
+pub fn runs_elevated(test: &str) -> bool {
+    if elevated_run() {
+        note(&format!("ran elevated: {test}"));
+        true
+    } else {
+        note(&format!("skipped, this run is not elevated: {test}"));
+        false
+    }
 }

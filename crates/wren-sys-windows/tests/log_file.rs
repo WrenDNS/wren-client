@@ -61,10 +61,8 @@ fn a_folder_that_is_a_link_is_refused_and_nothing_is_written_through_it() {
 
 #[test]
 fn an_elevated_or_root_run_gets_no_log_at_the_system_place() {
-    if wren_sys_windows::is_elevated() {
+    if common::runs_elevated("an_elevated_or_root_run_gets_no_log_at_the_system_place") {
         assert!(WindowsLog::system().is_none());
-    } else {
-        eprintln!("skipped: this run is not elevated; the elevated case is checked by hand");
     }
 }
 
