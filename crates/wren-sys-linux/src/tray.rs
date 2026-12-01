@@ -236,6 +236,10 @@ struct Ui {
     /// and when it was asked. A sleep signal counts from that connection only.
     login: Option<String>,
     login_asked: Option<Instant>,
+    /// The item state the driver was told last. The driver is told a state once, not once for
+    /// each signal that makes the tray look: any program of the session can send those signals,
+    /// and each message to the driver stays in memory until the driver has taken it.
+    told: Option<IconState>,
 }
 
 impl Ui {
@@ -249,6 +253,16 @@ impl Ui {
             system: None,
             login: None,
             login_asked: None,
+            told: None,
+        }
+    }
+
+    /// Tells the driver the item's state, when it is not the state the driver was told last.
+    fn tell(&mut self, state: IconState) {
+        self.shown = state == IconState::Shown;
+        if self.told != Some(state) {
+            self.told = Some(state);
+            let _ = self.to_driver.send(Msg::ItemState(state));
         }
     }
 
@@ -299,9 +313,7 @@ impl Ui {
             }
             host = host_registered(bus);
         }
-        let state = icon_state_for_host(owner, host);
-        self.shown = state == IconState::Shown;
-        let _ = self.to_driver.send(Msg::ItemState(state));
+        self.tell(icon_state_for_host(owner, host));
     }
 
     /// Carries out one command of the driver.
@@ -337,8 +349,7 @@ impl Ui {
                     && name == crate::watcher::WATCHER_NAME
                 {
                     if new_owner.is_empty() {
-                        self.shown = false;
-                        let _ = self.to_driver.send(Msg::ItemState(IconState::Hidden));
+                        self.tell(IconState::Hidden);
                     } else {
                         self.refresh(bus, true);
                     }
@@ -442,6 +453,39 @@ mod tests {
         assert_eq!(EXIT_OK, 0);
         assert_eq!(EXIT_FAILED, 1);
         assert!(!VERSION.is_empty());
+    }
+
+    #[test]
+    fn the_driver_is_told_an_item_state_once_and_again_only_when_it_changes() {
+        let (to_driver, inbox) = channel::<Msg>();
+        let mut ui = Ui::new(to_driver);
+        // What a flood of "a host has registered" signals does: the tray looks each time, and
+        // the answer is the same each time.
+        for _ in 0..10_000 {
+            ui.tell(IconState::Hidden);
+        }
+        assert!(!ui.shown);
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(Msg::ItemState(IconState::Hidden))
+        ));
+        assert!(
+            inbox.try_recv().is_err(),
+            "the same state is not sent again"
+        );
+        ui.tell(IconState::Shown);
+        ui.tell(IconState::Shown);
+        assert!(ui.shown);
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(Msg::ItemState(IconState::Shown))
+        ));
+        ui.tell(IconState::Hidden);
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(Msg::ItemState(IconState::Hidden))
+        ));
+        assert!(inbox.try_recv().is_err());
     }
 
     #[test]
