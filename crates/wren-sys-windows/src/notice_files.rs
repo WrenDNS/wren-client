@@ -1079,6 +1079,46 @@ mod tests {
         };
         let handed = files_at(public).read_status_with(&lists_pass);
         let answer = check(handed, now());
-        assert!(matches!(answer, Outcome::Good(_)), "{answer:?}");
+        assert!(
+            matches!(answer, Outcome::Good(_)),
+            "{answer:?} {:?} {:?} {:?}",
+            describe(&parent),
+            describe(&scratch.join("HomeXDR").join("public")),
+            describe(&file)
+        );
+    }
+
+    fn describe(path: &Path) -> String {
+        let Ok(file) = crate::fsx::open_for_attributes(path) else {
+            return "no open".to_string();
+        };
+        let Some(security) = security_of(&file) else {
+            return "no security".to_string();
+        };
+        let tag = |sid: &[u8]| {
+            if sid == crate::acl::system_sid() {
+                "system"
+            } else if sid == crate::acl::administrators_sid() {
+                "admins"
+            } else if sid == crate::acl::sid_of(&[32, 545]) {
+                "users"
+            } else {
+                "other"
+            }
+        };
+        let entries = security.dacl.as_deref().and_then(parse).map(|list| {
+            list.iter()
+                .map(|e| {
+                    format!(
+                        "{:?}/{}/{:x}/{}",
+                        e.kind,
+                        e.inherit_only,
+                        e.mask,
+                        tag(&e.sid)
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        format!("owner={} dacl={entries:?}", tag(&security.owner))
     }
 }
