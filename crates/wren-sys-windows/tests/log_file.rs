@@ -69,3 +69,111 @@ fn an_elevated_or_root_run_gets_no_log_at_the_system_place() {
         eprintln!("skipped: this run is not elevated; the elevated case is checked by hand");
     }
 }
+
+use common::make_junction;
+
+/// The length of the line `Event::Stop` makes at the test's time.
+const STOP_LINE: u64 = 26;
+
+fn me() -> Vec<u8> {
+    current_user_sid().expect("the user's SID")
+}
+
+#[test]
+fn a_log_with_a_second_link_is_refused_and_the_other_name_is_untouched() {
+    let scratch = Scratch::new("winlog-hardlink");
+    let local = scratch.path().to_path_buf();
+    let folder = local.join("Wren");
+    fs::create_dir(&folder).expect("the folder");
+    let other = scratch.join("other.txt");
+    fs::write(&other, b"x\n").expect("the file");
+    fs::hard_link(&other, folder.join("wren.log")).expect("the hard link");
+    assert!(open_log_at(&local, &me()).is_err());
+    assert_eq!(fs::read(&other).expect("the file"), b"x\n".to_vec());
+}
+
+#[test]
+fn a_junction_in_place_of_the_folder_is_refused_and_nothing_is_written_through_it() {
+    let scratch = Scratch::new("winlog-junction");
+    let local = scratch.path().to_path_buf();
+    let elsewhere = scratch.join("elsewhere");
+    fs::create_dir(&elsewhere).expect("the target folder");
+    make_junction(&local.join("Wren"), &elsewhere);
+    assert!(open_log_at(&local, &me()).is_err());
+    assert!(!elsewhere.join("wren.log").exists());
+}
+
+#[test]
+fn a_write_that_ends_exactly_at_the_cap_does_not_rotate_and_one_byte_more_does() {
+    let scratch = Scratch::new("winlog-edge");
+    let local = scratch.path().to_path_buf();
+    let folder = local.join("Wren");
+    fs::create_dir(&folder).expect("the folder");
+    fs::write(
+        folder.join("wren.log"),
+        vec![b'x'; (LOG_MAX_BYTES - STOP_LINE) as usize],
+    )
+    .expect("the old log");
+    let mut log = open_log_at(&local, &me()).expect("the log opens");
+    log.write(now(), Event::Stop).expect("written");
+    assert_eq!(
+        fs::metadata(folder.join("wren.log")).expect("log").len(),
+        LOG_MAX_BYTES
+    );
+    assert!(!folder.join("wren.log.1").exists(), "no rotation yet");
+    log.write(now(), Event::Stop).expect("written");
+    assert_eq!(
+        fs::metadata(folder.join("wren.log.1"))
+            .expect("older")
+            .len(),
+        LOG_MAX_BYTES
+    );
+    assert_eq!(
+        fs::metadata(folder.join("wren.log")).expect("log").len(),
+        STOP_LINE
+    );
+}
+
+#[test]
+fn a_rotation_replaces_an_older_copy_that_exists() {
+    let scratch = Scratch::new("winlog-target");
+    let local = scratch.path().to_path_buf();
+    let folder = local.join("Wren");
+    fs::create_dir(&folder).expect("the folder");
+    fs::write(folder.join("wren.log.1"), b"old copy\n").expect("the older copy");
+    fs::write(folder.join("wren.log"), vec![b'y'; LOG_MAX_BYTES as usize]).expect("full log");
+    let mut log = open_log_at(&local, &me()).expect("the log opens");
+    log.write(now(), Event::Stop).expect("written");
+    assert_eq!(
+        fs::metadata(folder.join("wren.log.1"))
+            .expect("older")
+            .len(),
+        LOG_MAX_BYTES
+    );
+}
+
+#[test]
+fn a_folder_in_place_of_the_older_copy_stops_the_rotation_and_the_log_does_not_grow() {
+    let scratch = Scratch::new("winlog-target-dir");
+    let local = scratch.path().to_path_buf();
+    let folder = local.join("Wren");
+    fs::create_dir(&folder).expect("the folder");
+    fs::create_dir(folder.join("wren.log.1")).expect("the blocking folder");
+    fs::write(folder.join("wren.log"), vec![b'z'; LOG_MAX_BYTES as usize]).expect("full log");
+    let mut log = open_log_at(&local, &me()).expect("the log opens");
+    assert!(log.write(now(), Event::Stop).is_err());
+    assert_eq!(
+        fs::metadata(folder.join("wren.log")).expect("log").len(),
+        LOG_MAX_BYTES
+    );
+    assert!(folder.join("wren.log.1").is_dir());
+}
+
+#[test]
+fn a_log_owned_by_another_user_is_refused() {
+    let scratch = Scratch::new("winlog-owner");
+    let local = scratch.path().to_path_buf();
+    // A SID that is not this user's: the owner check must refuse the folder it just made.
+    let other = vec![1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    assert!(open_log_at(&local, &other).is_err());
+}

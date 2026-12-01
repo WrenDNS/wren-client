@@ -12,14 +12,16 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0,
+    ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HLOCAL, LocalFree, SetLastError, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_KERNEL_OBJECT,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+    SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, SYNCHRONIZE};
 use windows_sys::Win32::System::Threading::{
@@ -134,14 +136,38 @@ pub fn create(name: &str) -> Result<StopEvent, &'static str> {
         bInheritHandle: 0,
     };
     let text = wide(name);
-    // SAFETY: `attributes` and `text` live for the call; the descriptor is alive until it is freed
-    // below. A manual-reset event that starts unsignalled.
-    let handle = unsafe { CreateEventW(&attributes, 1, 0, text.as_ptr()) };
+    let mut answer = Err("stop-create");
+    // The event can vanish between the failed create and the open of the existing one, when its last
+    // holder ends at that moment (two starts, one stopping). The create is then tried again.
+    for _ in 0..CREATE_TRIES {
+        answer = create_once(&attributes, &text, name);
+        if !matches!(answer, Err("stop-create")) {
+            break;
+        }
+    }
+    // SAFETY: the descriptor came from the conversion above and is freed once, here.
+    unsafe { LocalFree(descriptor as HLOCAL) };
+    answer
+}
+
+/// How many times [`create`] tries when the event vanishes between its two steps.
+const CREATE_TRIES: u32 = 5;
+
+/// One try of [`create`]: make the event, or use the existing one when this user owns it.
+fn create_once(
+    attributes: &SECURITY_ATTRIBUTES,
+    text: &[u16],
+    name: &str,
+) -> Result<StopEvent, &'static str> {
+    // SAFETY: the error value of this thread is set to 0 first, so a value left by an earlier call
+    // cannot be read as "already exists" below.
+    unsafe { SetLastError(0) };
+    // SAFETY: `attributes` and `text` live for the call; the descriptor in `attributes` is alive for
+    // it. A manual-reset event that starts unsignalled.
+    let handle = unsafe { CreateEventW(attributes, 1, 0, text.as_ptr()) };
     // The last error is read at once: the calls below may change it.
     // SAFETY: reads the last-error value of this thread, which the call above just set.
     let last_error = unsafe { GetLastError() };
-    // SAFETY: the descriptor came from the conversion above and is freed once, here.
-    unsafe { LocalFree(descriptor as HLOCAL) };
     if !handle.is_null() {
         // SAFETY: `handle` is a new handle from `CreateEventW`, owned by nothing else.
         let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
@@ -179,6 +205,56 @@ fn owned_by_this_user(event: OwnedHandle) -> Option<StopEvent> {
 }
 
 impl StopEvent {
+    /// The event's access list as security descriptor text, read from the live object. For tests and
+    /// for a check by hand: the list the system holds, not the one this program asked for.
+    pub fn access_list_text(&self) -> Option<String> {
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: the handle is live for the call. The descriptor is written by the call with memory
+        // the system allocates, freed once below.
+        let status = unsafe {
+            GetSecurityInfo(
+                self.handle.as_raw_handle() as HANDLE,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 || descriptor.is_null() {
+            return None;
+        }
+        let mut text: *mut u16 = null_mut();
+        // SAFETY: the descriptor is valid until freed below; `text` is written by the call with memory
+        // freed once below.
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                null_mut(),
+            )
+        };
+        // SAFETY: the descriptor came from `GetSecurityInfo` and is freed once, here.
+        unsafe { LocalFree(descriptor as HLOCAL) };
+        if ok == 0 || text.is_null() {
+            return None;
+        }
+        let mut len = 0_usize;
+        // SAFETY: `text` is a NUL-terminated string from the call, read only up to its terminator.
+        while unsafe { *text.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: the first `len` units are inside the string read above.
+        let out = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+        // SAFETY: `text` came from the conversion and is freed once, here.
+        unsafe { LocalFree(text.cast::<c_void>() as HLOCAL) };
+        Some(out)
+    }
+
     /// Whether the event is signalled now. Waits no time.
     pub fn is_set(&self) -> bool {
         // SAFETY: the handle is live for the call (owned by `self`), and the timeout is zero.

@@ -8,7 +8,7 @@ use std::iter::once;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::ptr::null;
 
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, SetLastError};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use wren_core::instance::{Holder, LockResult};
 
@@ -26,6 +26,9 @@ pub struct WindowsInstance {
 /// it is `NoLock`, and the tray runs (design 5.2).
 pub fn take_named(name: &str) -> (LockResult, Option<WindowsInstance>) {
     let text: Vec<u16> = name.encode_utf16().chain(once(0)).collect();
+    // SAFETY: sets the error value of this thread to 0, so a value left by an earlier call cannot be
+    // read as "already exists" below.
+    unsafe { SetLastError(0) };
     // SAFETY: `text` is NUL-terminated and lives for the call. No security attributes are given, so
     // the default access applies, and the mutex is not owned at once.
     let handle = unsafe { CreateMutexW(null(), 0, text.as_ptr()) };
