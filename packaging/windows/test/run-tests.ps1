@@ -1,0 +1,331 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+  Install tests of the Wren MSI, run on GitHub's hosted Windows runner (design sections 7.1, 11.3
+  check 7 and 11.4). The runner is a throwaway elevated machine. Never run this on a computer of
+  a person.
+
+.DESCRIPTION
+  Installs version A, checks the installed state, makes a throwaway standard local account for the
+  attempts that must fail for a standard user, upgrades A to B with a tray started beforehand,
+  repairs as the administrator and as the standard user, tries a downgrade, uninstalls, and checks
+  that nothing is left. Every check prints PASS or FAIL with its detail. The exit code is 1 when a
+  check fails.
+
+  The MSIs and the program files come from the build. The expected values (version strings, the
+  publisher) are given as parameters; nothing here has a default that names a person or company.
+
+.PARAMETER MsiA
+  The MSI of the lower version (A).
+
+.PARAMETER MsiB
+  The MSI of the higher version (B).
+
+.PARAMETER ProgramSha256
+  The SHA-256 of wren.exe as the build made it. The installed program must match it.
+
+.PARAMETER Manufacturer
+  The publisher the build was given (for the uninstall entry check).
+
+.PARAMETER VersionA
+  The version of MsiA (for the uninstall entry check).
+
+.PARAMETER VersionB
+  The version of MsiB.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$MsiA,
+    [Parameter(Mandatory = $true)][string]$MsiB,
+    [Parameter(Mandatory = $true)][string]$ProgramSha256,
+    [Parameter(Mandatory = $true)][string]$Manufacturer,
+    [Parameter(Mandatory = $true)][string]$VersionA,
+    [Parameter(Mandatory = $true)][string]$VersionB
+)
+
+$ErrorActionPreference = 'Continue'
+$ProgramDir = Join-Path $env:ProgramFiles 'Wren'
+$Program = Join-Path $ProgramDir 'wren.exe'
+$License = Join-Path $ProgramDir 'LICENSE'
+$ShortcutPath = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Wren.lnk'
+$TaskPath = '\Wren\'
+$TaskName = 'Tray'
+$AppId = 'Wren.Client'
+$Work = Join-Path $env:RUNNER_TEMP 'wren-install-tests'
+New-Item -ItemType Directory -Path $Work -Force | Out-Null
+$script:Results = New-Object System.Collections.Generic.List[object]
+
+function Add-Result([string]$Name, [bool]$Pass, [string]$Detail) {
+    $script:Results.Add([pscustomobject]@{ Name = $Name; Pass = $Pass; Detail = $Detail }) | Out-Null
+    $tag = if ($Pass) { 'PASS' } else { 'FAIL' }
+    Write-Output ("{0} {1}: {2}" -f $tag, $Name, $Detail)
+}
+
+function Invoke-Msiexec([string[]]$Arguments, [string]$LogName) {
+    $log = Join-Path $Work $LogName
+    $all = @($Arguments) + @('/qn', '/norestart', '/l*v', $log)
+    $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList $all -Wait -PassThru
+    return [pscustomobject]@{ Code = $process.ExitCode; Log = $log }
+}
+
+function Get-ProductCode([string]$MsiPath) {
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $db = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($MsiPath, 0))
+    $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @("SELECT Value FROM Property WHERE Property='ProductCode'"))
+    $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null) | Out-Null
+    $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
+    return $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1))
+}
+
+function Get-MsiRows([string]$MsiPath, [string]$Query, [int]$Columns) {
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $db = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($MsiPath, 0))
+    $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @($Query))
+    $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null) | Out-Null
+    $rows = New-Object System.Collections.Generic.List[object]
+    while ($true) {
+        $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
+        if ($null -eq $record) { break }
+        $values = @()
+        for ($i = 1; $i -le $Columns; $i++) {
+            $values += $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @($i))
+        }
+        $rows.Add($values) | Out-Null
+    }
+    return , $rows
+}
+
+# The rights a standard user has on a file or folder: the union of the allow rules whose
+# identity is one of the groups every standard user is in.
+$WriteMask = 0x2 -bor 0x4 -bor 0x100 -bor 0x200 -bor 0x10000 -bor 0x40000 -bor 0x80000
+function Get-UsersWriteRights([string]$Path) {
+    $acl = Get-Acl -LiteralPath $Path
+    $mask = 0
+    $names = @()
+    foreach ($rule in $acl.Access) {
+        if ($rule.AccessControlType -ne 'Allow') { continue }
+        $id = $rule.IdentityReference.Value
+        if ($id -in @('BUILTIN\Users', 'NT AUTHORITY\Authenticated Users', 'Everyone', 'NT AUTHORITY\INTERACTIVE')) {
+            $mask = $mask -bor [int]$rule.FileSystemRights
+            $names += $id
+        }
+    }
+    return [pscustomobject]@{ Mask = $mask; Who = ($names | Sort-Object -Unique) -join ','; Owner = $acl.Owner }
+}
+
+function Invoke-AsStandardUser([string]$Script, [string]$Name) {
+    # Runs a script as the throwaway standard account. The script only tries things; it writes
+    # its lines to a file the administrator reads afterwards.
+    $file = Join-Path $Work ($Name + '.ps1')
+    $out = Join-Path $Work ($Name + '-out.txt')
+    $Script | Set-Content -LiteralPath $file -Encoding UTF8
+    $secure = ConvertTo-SecureString $script:AccountPassword -AsPlainText -Force
+    $cred = New-Object System.Management.Automation.PSCredential(".\$($script:Account)", $secure)
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $file) `
+        -Credential $cred -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $out `
+        -RedirectStandardError (Join-Path $Work ($Name + '-err.txt'))
+    $lines = @()
+    if (Test-Path -LiteralPath $out) { $lines = @(Get-Content -LiteralPath $out) }
+    return [pscustomobject]@{ Exit = $p.ExitCode; Lines = $lines }
+}
+
+function Get-TrayProcesses {
+    return @(Get-CimInstance Win32_Process -Filter "Name='wren.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ExecutablePath -eq $Program })
+}
+
+# --------------------------------------------------------------------------------------------
+Write-Output '== Clean start'
+if (Test-Path -LiteralPath $ProgramDir) { Add-Result 'clean start' $false 'the Wren folder exists before the first install' }
+else { Add-Result 'clean start' $true 'no Wren folder before the first install' }
+
+# --------------------------------------------------------------------------------------------
+Write-Output '== Silent install of A'
+$r = Invoke-Msiexec @('/i', $MsiA) 'install-a.log'
+Add-Result 'silent install A' ($r.Code -eq 0) "exit code $($r.Code) (log $($r.Log))"
+
+Add-Result 'program installed' (Test-Path -LiteralPath $Program -PathType Leaf) $Program
+Add-Result 'licence installed' (Test-Path -LiteralPath $License -PathType Leaf) $License
+$hash = if (Test-Path -LiteralPath $Program) { (Get-FileHash -LiteralPath $Program -Algorithm SHA256).Hash } else { '' }
+Add-Result 'program bytes match the build' ($hash -eq $ProgramSha256) "installed $hash"
+
+foreach ($item in @($ProgramDir, $Program, $License)) {
+    $info = Get-UsersWriteRights $item
+    Add-Result "not writable by standard users: $(Split-Path -Leaf $item)" ($info.Mask -eq 0) "owner $($info.Owner); users rights mask 0x$('{0:X}' -f $info.Mask) via [$($info.Who)]"
+}
+
+Add-Result 'shortcut installed' (Test-Path -LiteralPath $ShortcutPath -PathType Leaf) $ShortcutPath
+if (Test-Path -LiteralPath $ShortcutPath) {
+    $bytes = [System.IO.File]::ReadAllBytes($ShortcutPath)
+    $needle = [System.Text.Encoding]::Unicode.GetBytes($AppId)
+    $found = $false
+    for ($i = 0; $i -le $bytes.Length - $needle.Length; $i++) {
+        if ($bytes[$i] -eq $needle[0]) {
+            $same = $true
+            for ($j = 1; $j -lt $needle.Length; $j++) { if ($bytes[$i + $j] -ne $needle[$j]) { $same = $false; break } }
+            if ($same) { $found = $true; break }
+        }
+    }
+    Add-Result 'shortcut carries the application ID' $found "application ID $AppId (UTF-16 in the link's property store)"
+    $shell = New-Object -ComObject WScript.Shell
+    $link = $shell.CreateShortcut($ShortcutPath)
+    Add-Result 'shortcut target is the program' ($link.TargetPath -eq $Program) "target $($link.TargetPath)"
+}
+
+Write-Output '== Scheduled task'
+$task = $null
+try { $task = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction Stop } catch { $task = $null }
+Add-Result 'task exists' ($null -ne $task) "$TaskPath$TaskName"
+if ($task) {
+    $xml = Export-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
+    Add-Result 'task principal is the group Users, least privilege' (($xml -match '<GroupId>S-1-5-32-545</GroupId>') -and ($xml -match '<RunLevel>LeastPrivilege</RunLevel>')) "principal LogonType $($task.Principal.LogonType); RunLevel $($task.Principal.RunLevel)"
+    $logon = @($task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' })
+    Add-Result 'task trigger: log on of any user' ($logon.Count -eq 1 -and [string]::IsNullOrEmpty($logon[0].UserId)) "logon triggers $($logon.Count); user '$($logon[0].UserId)'"
+    Add-Result 'task action is the installed program' (@($task.Actions | Where-Object { $_.Execute -eq $Program }).Count -eq 1) "actions: $(@($task.Actions | ForEach-Object { $_.Execute }) -join ' | ')"
+    $s = $task.Settings
+    Add-Result 'task settings: battery, time limit' ((-not $s.DisallowStartIfOnBatteries) -and (-not $s.StopIfGoingOnBatteries) -and ($s.ExecutionTimeLimit -eq 'PT0S')) "DisallowStartIfOnBatteries $($s.DisallowStartIfOnBatteries); StopIfGoingOnBatteries $($s.StopIfGoingOnBatteries); ExecutionTimeLimit $($s.ExecutionTimeLimit)"
+    $info = Get-ScheduledTaskInfo -TaskPath $TaskPath -TaskName $TaskName
+    Add-Result 'task was started by the installer' ($info.LastRunTime -gt (Get-Date).AddHours(-1)) "LastRunTime $($info.LastRunTime); LastTaskResult $($info.LastTaskResult)"
+}
+
+Write-Output '== Throwaway standard account (created on the runner only)'
+$script:Account = 'wrenstd'
+$script:AccountPassword = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 24 | ForEach-Object { [char]$_ })
+$script:AccountPassword += 'a1!'
+try {
+    Remove-LocalUser -Name $script:Account -ErrorAction SilentlyContinue
+    New-LocalUser -Name $script:Account -Password (ConvertTo-SecureString $script:AccountPassword -AsPlainText -Force) -PasswordNeverExpires -AccountNeverExpires | Out-Null
+    Add-Result 'throwaway standard account' $true "local account $($script:Account), member of Users only"
+} catch {
+    Add-Result 'throwaway standard account' $false $_.Exception.Message
+}
+
+Write-Output '== Tray and stop'
+$pidsBefore = @()
+try {
+    $started = Start-Process -FilePath $Program -ArgumentList '--tray' -PassThru -WindowStyle Hidden
+    Start-Sleep -Seconds 3
+    $pidsBefore = @(Get-TrayProcesses | ForEach-Object { $_.ProcessId })
+    Add-Result 'tray process started for the upgrade test' ($pidsBefore.Count -ge 1) "pids $($pidsBefore -join ',') (the process may exit at once on a runner with no desktop)"
+} catch {
+    Add-Result 'tray process started for the upgrade test' $false $_.Exception.Message
+}
+
+Write-Output '== Upgrade A to B'
+$codeA = Get-ProductCode $MsiA
+$codeB = Get-ProductCode $MsiB
+$r = Invoke-Msiexec @('/i', $MsiB) 'upgrade-a-to-b.log'
+Add-Result 'upgrade A to B' ($r.Code -eq 0) "exit code $($r.Code) (log $($r.Log))"
+$stillRunning = @(Get-TrayProcesses | Where-Object { $pidsBefore -contains $_.ProcessId })
+Add-Result 'trays of A stopped by the upgrade' ($stillRunning.Count -eq 0) "pids still running from before: $($stillRunning.Count)"
+$hashB = if (Test-Path -LiteralPath $Program) { (Get-FileHash -LiteralPath $Program -Algorithm SHA256).Hash } else { '' }
+Add-Result 'program bytes match the build after upgrade' ($hashB -eq $ProgramSha256) "installed $hashB"
+$logB = Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue
+$doing = @($logB | Select-String -Pattern 'Doing action: Wren' | ForEach-Object { $_.Line.Trim() })
+Add-Result 'upgrade ran the custom actions' ($doing.Count -ge 3) ($doing -join ' || ')
+Add-Result 'task still registered after upgrade' ($null -ne (Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue)) "$TaskPath$TaskName"
+$arp = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'Wren' }
+Add-Result 'one uninstall entry after upgrade' (@($arp).Count -eq 1) "entries $(@($arp).Count)"
+if (@($arp).Count -ge 1) {
+    $e = @($arp)[0]
+    Add-Result 'uninstall entry: version, publisher' (($e.DisplayVersion -eq $VersionB) -and ($e.Publisher -eq $Manufacturer)) "DisplayVersion $($e.DisplayVersion); Publisher $($e.Publisher)"
+}
+
+Write-Output '== Standard user attempts on the installed B'
+if ($script:Account -and (Get-LocalUser -Name $script:Account -ErrorAction SilentlyContinue)) {
+    $probeScript = @'
+$ErrorActionPreference = 'Continue'
+$svc = New-Object -ComObject 'Schedule.Service'
+$svc.Connect()
+$folder = $svc.GetFolder('\Wren')
+try { $null = $folder.GetTask('Tray'); "READ_TASK:ALLOWED" } catch { "READ_TASK:DENIED" }
+try { $folder.DeleteTask('Tray', 0); "DELETE_TASK:ALLOWED" } catch { "DELETE_TASK:DENIED" }
+try { $folder.DeleteFolder('Wren', 0); "DELETE_FOLDER:ALLOWED" } catch { "DELETE_FOLDER:DENIED" }
+try { $t2 = $folder.GetTask('Tray'); $t2.Enabled = $false; "DISABLE_TASK:ALLOWED" } catch { "DISABLE_TASK:DENIED" }
+try { Remove-Item -LiteralPath 'C:\Program Files\Wren\wren.exe' -Force -ErrorAction Stop; "DELETE_PROGRAM:ALLOWED" } catch { "DELETE_PROGRAM:DENIED" }
+try { Set-Content -LiteralPath 'C:\Program Files\Wren\probe.txt' -Value 'x' -ErrorAction Stop; "WRITE_FOLDER:ALLOWED" } catch { "WRITE_FOLDER:DENIED" }
+'@
+    $probe = Invoke-AsStandardUser $probeScript 'probe'
+    Add-Result 'standard user probe ran' ($probe.Lines.Count -gt 0) "exit $($probe.Exit); lines $($probe.Lines.Count)"
+    foreach ($line in $probe.Lines) { Write-Output "   probe: $line" }
+    foreach ($key in @('READ_TASK', 'DELETE_TASK', 'DELETE_FOLDER', 'DISABLE_TASK', 'DELETE_PROGRAM', 'WRITE_FOLDER')) {
+        $want = if ($key -eq 'READ_TASK') { 'ALLOWED' } else { 'DENIED' }
+        $hit = @($probe.Lines | Where-Object { $_ -eq "$($key):$want" })
+        Add-Result "standard user $key is $want" ($hit.Count -eq 1) ($probe.Lines -join '; ')
+    }
+    # Repair started by a standard user (design 11.4 item 2, V46): the package is started from its
+    # cached copy; the log goes to a folder the test makes writable for that account only.
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $cached = $installer.ProductInfo($codeB, 'LocalPackage')
+    $stdFolder = Join-Path $Work 'std'
+    New-Item -ItemType Directory -Path $stdFolder -Force | Out-Null
+    & icacls.exe $stdFolder /grant "$($script:Account):(OI)(CI)M" | Out-Null
+    $repairScript = "`$p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/fa', '$cached', '/qn', '/norestart', '/l*v', '$stdFolderepair-std.log') -Wait -PassThru`r`n`"REPAIR_EXIT:`$(`$p.ExitCode)`"`r`n"
+    $rep = Invoke-AsStandardUser $repairScript 'repair-std'
+    $repExit = @($rep.Lines | Where-Object { $_ -like 'REPAIR_EXIT:*' })
+    Add-Result 'repair started by a standard user' ($repExit.Count -eq 1 -and $repExit[0] -eq 'REPAIR_EXIT:0') "$($repExit -join ' ') (log $stdFolderepair-std.log)"
+    $stdLog = Get-Content -LiteralPath (Join-Path $stdFolder 'repair-std.log') -ErrorAction SilentlyContinue
+    $stdDoing = @($stdLog | Select-String -Pattern 'Doing action: Wren' | ForEach-Object { $_.Line.Trim() })
+    Add-Result 'standard user repair ran no Wren custom action' ($stdDoing.Count -eq 0) "lines $($stdDoing.Count)"
+    Add-Result 'standard user repair left the program in place' (Test-Path -LiteralPath $Program -PathType Leaf) $Program
+} else {
+    Add-Result 'standard user attempts' $false 'the throwaway account is missing'
+}
+
+Write-Output '== Downgrade attempt (V40)'
+$r = Invoke-Msiexec @('/i', $MsiA) 'downgrade-b-to-a.log'
+$stillB = Test-Path -LiteralPath $Program
+Add-Result 'downgrade attempt is refused' ($r.Code -ne 0) "exit code $($r.Code); program still present $stillB (log $($r.Log))"
+$hashAfterDowngrade = if (Test-Path -LiteralPath $Program) { (Get-FileHash -LiteralPath $Program -Algorithm SHA256).Hash } else { '' }
+Add-Result 'downgrade left the B files' ($hashAfterDowngrade -eq $ProgramSha256) "installed $hashAfterDowngrade"
+
+Write-Output '== Repair as administrator (custom actions skipped)'
+$r = Invoke-Msiexec @('/fa', $MsiB) 'repair-admin.log'
+Add-Result 'repair as administrator' ($r.Code -eq 0) "exit code $($r.Code) (log $($r.Log))"
+$repairLog = Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue
+$ranInRepair = @($repairLog | Select-String -Pattern 'Doing action: Wren' | ForEach-Object { $_.Line.Trim() })
+Add-Result 'repair ran no Wren custom action' ($ranInRepair.Count -eq 0) "lines $($ranInRepair.Count) $($ranInRepair -join ' || ')"
+Add-Result 'task unchanged by repair' ($null -ne (Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue)) 'task present'
+
+Write-Output '== Tables of the MSI'
+$tables = @{}
+$tables.CustomAction = Get-MsiRows $MsiB 'SELECT Action, Type, Source, Target FROM CustomAction' 4
+$tables.Sequence = Get-MsiRows $MsiB 'SELECT Action, Sequence, Condition FROM InstallExecuteSequence' 3
+$tables.File = Get-MsiRows $MsiB 'SELECT File, Component_, FileName FROM File' 3
+$tables.Registry = Get-MsiRows $MsiB 'SELECT Registry, Root, Key, Name FROM Registry' 4
+$tables.Binary = Get-MsiRows $MsiB 'SELECT Name FROM Binary' 1
+foreach ($row in $tables.CustomAction) { Write-Output ("   CA: " + ($row -join ' | ')) }
+foreach ($row in $tables.Sequence) { Write-Output ("   SEQ: " + ($row -join ' | ')) }
+foreach ($row in $tables.File) { Write-Output ("   FILE: " + ($row -join ' | ')) }
+foreach ($row in $tables.Binary) { Write-Output ("   BINARY: " + ($row -join ' | ')) }
+$perUser = @($tables.Registry | Where-Object { $_[1] -eq '1' -or $_[1] -eq '-1' })
+Add-Result 'no per-user registry entries (HKCU)' ($perUser.Count -eq 0) "registry rows $($tables.Registry.Count); per-user rows $($perUser.Count)"
+$caNames = @($tables.CustomAction | ForEach-Object { $_[0] })
+$expectedCa = @('SetWrenStopTraysInstall', 'WrenStopTraysInstall', 'SetWrenStopTraysRemove', 'WrenStopTraysRemove', 'SetWrenRegisterTask', 'WrenRegisterTask', 'SetWrenStartTask', 'WrenStartTask', 'SetWrenRemoveTask', 'WrenRemoveTask', 'WrenRollbackRegisterTask', 'SetWrenStopTraysRollback', 'WrenStopTraysRollback', 'SetWrenRollbackRemoveTask', 'WrenRollbackRemoveTask')
+$extra = @($caNames | Where-Object { $_ -notin $expectedCa })
+Add-Result 'custom actions are exactly the design set' ($extra.Count -eq 0 -and $caNames.Count -eq $expectedCa.Count) "custom actions $($caNames.Count); not in the design: $($extra -join ',')"
+$binNames = @($tables.Binary | ForEach-Object { $_[0] })
+Add-Result 'one binary: the custom-action DLL' ($binNames.Count -eq 1) "binaries: $($binNames -join ',')"
+
+Write-Output '== Uninstall'
+$r = Invoke-Msiexec @('/x', $codeB) 'uninstall.log'
+Add-Result 'silent uninstall' ($r.Code -eq 0) "exit code $($r.Code) (log $($r.Log))"
+Add-Result 'program folder removed' (-not (Test-Path -LiteralPath $ProgramDir)) $ProgramDir
+Add-Result 'shortcut removed' (-not (Test-Path -LiteralPath $ShortcutPath)) $ShortcutPath
+$gone = $true
+try { $t = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction Stop; $gone = $false } catch { $gone = $true }
+Add-Result 'task removed' $gone "$TaskPath$TaskName"
+$folderGone = -not (Test-Path -LiteralPath 'C:\Windows\System32\Tasks\Wren')
+Add-Result 'task folder removed' $folderGone 'C:\Windows\System32\Tasks\Wren'
+$arp = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'Wren' }
+Add-Result 'uninstall entry removed' (@($arp).Count -eq 0) "entries left $(@($arp).Count)"
+$trays = @(Get-TrayProcesses)
+Add-Result 'no tray left after uninstall' ($trays.Count -eq 0) "processes $($trays.Count)"
+
+Write-Output '== Summary'
+$failed = @($script:Results | Where-Object { -not $_.Pass })
+Write-Output ("checks {0}, failed {1}" -f $script:Results.Count, $failed.Count)
+foreach ($f in $failed) { Write-Output ("FAILED: " + $f.Name + ": " + $f.Detail) }
+if ($failed.Count -gt 0) { exit 1 }
+exit 0

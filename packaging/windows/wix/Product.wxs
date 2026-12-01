@@ -1,0 +1,166 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!--
+  The per-machine MSI of the Wren program (design sections 6, 7.1 and 12 step 9). Built with the
+  WiX Toolset 3.14 (Microsoft Reciprocal License, no fee, no installed service; see
+  packaging/windows/README.md). Unsigned: signing is step 11 and belongs to the owner.
+
+  The values the build passes (no defaults; see build.ps1): Version, Manufacturer, ProgramPath,
+  CustomActionPath, LicensePath. The identifiers fixed by design section 6 are written here.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="Wren"
+           Language="1033"
+           Version="$(var.Version)"
+           Manufacturer="$(var.Manufacturer)"
+           UpgradeCode="76f2e93a-9198-4ef6-8d6d-3fef78d0d4db">
+
+    <!-- Per machine, installed by an administrator (design 7.1). The default of the Windows
+         Installer for a per-machine package is elevated. -->
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             InstallPrivileges="elevated"
+             Description="Shows the WrenXDR monitoring notice on this computer."
+             Keywords="Installer" />
+
+    <!-- A newer release installed is a downgrade, which the package refuses by default (design
+         7.1, V40). The installer's own message is used; the design gives no other text. -->
+    <MajorUpgrade />
+
+    <Media Id="1" Cabinet="wren.cab" EmbedCab="yes" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <!-- C:\Program Files\Wren (design 6). -->
+        <Directory Id="INSTALLFOLDER" Name="Wren" />
+      </Directory>
+      <!-- The all-users Start menu (design 7.1). -->
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <Feature Id="Complete" Title="Wren" Level="1" Description="The Wren program">
+      <ComponentRef Id="WrenProgram" />
+      <ComponentRef Id="WrenLicense" />
+      <ComponentRef Id="WrenStartMenuShortcut" />
+    </Feature>
+
+    <!-- The program and the licence (design 7.1, "Writes"). -->
+    <Component Id="WrenProgram" Guid="c472127e-532a-4d45-87fe-3550cf5415cf" Directory="INSTALLFOLDER">
+      <File Id="WrenExe" Name="wren.exe" Source="$(var.ProgramPath)" KeyPath="yes" />
+    </Component>
+
+    <Component Id="WrenLicense" Guid="8f2bb6ce-25d3-4c2d-9e74-306c66fcfa96" Directory="INSTALLFOLDER">
+      <File Id="LicenseTxt" Name="LICENSE" Source="$(var.LicensePath)" KeyPath="yes" />
+    </Component>
+
+    <!-- The all-users shortcut "Wren", carrying the application ID Wren.Client (design 6, V4). The
+         shortcut is the component's key path, so no registry value is written for it. -->
+    <Component Id="WrenStartMenuShortcut" Guid="202632c0-953c-4726-9ed8-877cd859bf59" Directory="ProgramMenuFolder">
+      <Shortcut Id="WrenStartMenuEntry"
+                Name="Wren"
+                Description="Wren"
+                Target="[#WrenExe]"
+                WorkingDirectory="INSTALLFOLDER"
+                KeyPath="yes">
+        <ShortcutProperty Key="System.AppUserModel.ID" Value="Wren.Client" />
+      </Shortcut>
+    </Component>
+
+    <!--
+      Custom actions (design 7.1). They are compiled into wren_msi_ca.dll inside the package; each
+      is deferred (it runs as SYSTEM, with the program path given through a property of the same
+      name) or a rollback. Each deferred action is set by an immediate action of the same name
+      before it, as the Windows Installer requires. None runs on a repair (REINSTALL).
+
+      Order on install and upgrade: stop the trays before the old program is removed (MajorUpgrade
+      runs RemoveExistingProducts), register the task after the files, then start it. Order on
+      uninstall: stop the trays before the files are removed, then remove the task.
+    -->
+    <Binary Id="WrenMsiCa" SourceFile="$(var.CustomActionPath)" />
+
+    <CustomAction Id="SetWrenStopTraysInstall" Property="WrenStopTraysInstall"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenStopTraysInstall" BinaryKey="WrenMsiCa" DllEntry="WrenStopTrays"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
+    <CustomAction Id="SetWrenStopTraysRemove" Property="WrenStopTraysRemove"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenStopTraysRemove" BinaryKey="WrenMsiCa" DllEntry="WrenStopTrays"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
+    <CustomAction Id="SetWrenRegisterTask" Property="WrenRegisterTask"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenRegisterTask" BinaryKey="WrenMsiCa" DllEntry="WrenRegisterTask"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
+    <CustomAction Id="SetWrenStartTask" Property="WrenStartTask"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenStartTask" BinaryKey="WrenMsiCa" DllEntry="WrenStartTask"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
+    <CustomAction Id="SetWrenRemoveTask" Property="WrenRemoveTask"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenRemoveTask" BinaryKey="WrenMsiCa" DllEntry="WrenRemoveTask"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
+    <!-- Rollbacks. A fresh install that fails removes the task it made. A failed start is undone by
+         stopping the trays it started. A failed uninstall registers the task again. -->
+    <CustomAction Id="WrenRollbackRegisterTask" BinaryKey="WrenMsiCa"
+                  DllEntry="WrenRollbackRegisterTask" Execute="rollback" Impersonate="no" Return="ignore" />
+
+    <CustomAction Id="SetWrenStopTraysRollback" Property="WrenStopTraysRollback"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenStopTraysRollback" BinaryKey="WrenMsiCa" DllEntry="WrenStopTrays"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+
+    <CustomAction Id="SetWrenRollbackRemoveTask" Property="WrenRollbackRemoveTask"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenRollbackRemoveTask" BinaryKey="WrenMsiCa" DllEntry="WrenRollbackRemoveTask"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+
+    <InstallExecuteSequence>
+      <!-- Install and upgrade: stop the trays before the old program goes (MajorUpgrade). -->
+      <Custom Action="SetWrenStopTraysInstall" Before="WrenStopTraysInstall"
+              Condition="NOT REMOVE AND NOT REINSTALL" />
+      <Custom Action="WrenStopTraysInstall" Before="RemoveExistingProducts"
+              Condition="NOT REMOVE AND NOT REINSTALL" />
+
+      <!-- Install and upgrade: the task after the files, then one start of it. -->
+      <Custom Action="SetWrenRegisterTask" Before="WrenRegisterTask"
+              Condition="NOT REMOVE AND NOT REINSTALL" />
+      <Custom Action="WrenRegisterTask" After="InstallFiles"
+              Condition="NOT REMOVE AND NOT REINSTALL" />
+
+      <Custom Action="SetWrenStopTraysRollback" Before="WrenStopTraysRollback"
+              Condition="NOT REMOVE AND NOT REINSTALL" />
+      <Custom Action="WrenStartTask" After="WrenRegisterTask"
+              Condition="NOT REMOVE AND NOT REINSTALL" />
+      <Custom Action="SetWrenStartTask" Before="WrenStartTask"
+              Condition="NOT REMOVE AND NOT REINSTALL" />
+      <Custom Action="WrenStopTraysRollback" After="WrenStartTask"
+              Condition="NOT REMOVE AND NOT REINSTALL" />
+
+      <Custom Action="WrenRollbackRegisterTask" After="WrenRegisterTask"
+              Condition="NOT REMOVE AND NOT REINSTALL AND NOT Installed" />
+
+      <!-- Uninstall: stop the trays before the files go, then remove the task. -->
+      <Custom Action="SetWrenStopTraysRemove" Before="WrenStopTraysRemove"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT REINSTALL" />
+      <Custom Action="WrenStopTraysRemove" Before="RemoveFiles"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT REINSTALL" />
+
+      <Custom Action="SetWrenRemoveTask" Before="WrenRemoveTask"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT REINSTALL" />
+      <Custom Action="WrenRemoveTask" After="RemoveFiles"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT REINSTALL" />
+
+      <Custom Action="SetWrenRollbackRemoveTask" Before="WrenRemoveTask"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT REINSTALL" />
+      <Custom Action="WrenRollbackRemoveTask" After="WrenRemoveTask"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT REINSTALL" />
+    </InstallExecuteSequence>
+
+  </Product>
+</Wix>

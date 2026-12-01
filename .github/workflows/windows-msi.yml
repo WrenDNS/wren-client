@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The Windows MSI of the Wren program (design sections 7.1 and 12 step 9): an unsigned per-machine
+# package, built and install-tested on GitHub's hosted Windows runner only. The runner is a
+# throwaway elevated machine. Nothing here signs, publishes a release or uploads a file.
+name: Windows MSI
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - p0-windows-msi
+
+permissions:
+  contents: read
+
+jobs:
+  msi:
+    name: Build the MSI and run the install tests
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      # The test values of the build. The owner's publisher name and version policy are not
+      # decided yet, so these are test values only, and the build takes them as parameters.
+      WREN_MSI_TEST_PUBLISHER: Wren test publisher
+      WREN_MSI_VERSION_A: 0.1.0
+      WREN_MSI_VERSION_B: 0.2.0
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      # WiX Toolset 3.14 (Microsoft Reciprocal License, no fee, no installed service). The archive is
+      # checked against its SHA-256 before it is used.
+      - name: Get the WiX Toolset 3.14 binaries
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip'
+          $expected = '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31'
+          $zip = Join-Path $env:RUNNER_TEMP 'wix314-binaries.zip'
+          $wix = Join-Path $env:RUNNER_TEMP 'wix314'
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          if ($actual -ne $expected) { throw "WiX archive hash is $actual, expected $expected" }
+          Expand-Archive -LiteralPath $zip -DestinationPath $wix
+          Write-Output "WiX binaries in $wix"
+
+      # The release program and the custom-action DLL, built with the MSVC target. The toolchain is the
+      # one rust-toolchain.toml pins; the lock file is used as it is.
+      - name: Build the program and the custom-action DLL
+        shell: pwsh
+        run: |
+          cargo build -p wren --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'program build failed' }
+          cargo build -p wren-msi-ca --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'custom-action build failed' }
+          $program = Resolve-Path 'target\release\wren.exe'
+          $ca = Resolve-Path 'target\release\wren_msi_ca.dll'
+          Write-Output "program $program"
+          Write-Output "custom action $ca"
+          Write-Output "program SHA-256 $((Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash)"
+
+      # Two MSIs of the same program and two versions (design 7.1: a major upgrade from A to B).
+      - name: Build the MSI of version A and of version B
+        shell: pwsh
+        run: |
+          $program = (Resolve-Path 'target\release\wren.exe').Path
+          $ca = (Resolve-Path 'target\release\wren_msi_ca.dll').Path
+          $wix = Join-Path $env:RUNNER_TEMP 'wix314'
+          $out = Join-Path $env:RUNNER_TEMP 'msi'
+          foreach ($version in @($env:WREN_MSI_VERSION_A, $env:WREN_MSI_VERSION_B)) {
+            & (Join-Path $PWD 'packaging\windows\build.ps1') `
+              -Version $version `
+              -Manufacturer $env:WREN_MSI_TEST_PUBLISHER `
+              -ProgramPath $program `
+              -CustomActionPath $ca `
+              -LicensePath (Join-Path $PWD 'LICENSE') `
+              -WixBin $wix `
+              -OutFile (Join-Path $out "wren-$version.msi")
+            if ($LASTEXITCODE -ne 0) { throw "build of $version failed" }
+          }
+
+      # The install tests (design 7.1 and 11.4). Output goes to the job log.
+      - name: Install tests on the runner
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'msi'
+          $program = (Resolve-Path 'target\release\wren.exe').Path
+          $hash = (Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash
+          & (Join-Path $PWD 'packaging\windows\test\run-tests.ps1') `
+            -MsiA (Join-Path $out "wren-$env:WREN_MSI_VERSION_A.msi") `
+            -MsiB (Join-Path $out "wren-$env:WREN_MSI_VERSION_B.msi") `
+            -ProgramSha256 $hash `
+            -Manufacturer $env:WREN_MSI_TEST_PUBLISHER `
+            -VersionA $env:WREN_MSI_VERSION_A `
+            -VersionB $env:WREN_MSI_VERSION_B
+          if ($LASTEXITCODE -ne 0) { throw 'install tests failed' }
