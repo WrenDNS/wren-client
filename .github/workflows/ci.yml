@@ -35,6 +35,17 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
+      # Many tests of the native layers need a status file that root owns (design 4.1) and skip
+      # without it. This step runs them as root so that they do not pass by skipping. The tray
+      # tests on Linux start a private bus, so the bus program is installed first.
+      - name: The bus program for the tray tests
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq dbus
+
+      - name: Tests of the native layer as root
+        if: runner.os != 'Windows'
+        run: sudo -E env "PATH=$PATH" cargo test -p wren-sys-linux -p wren-sys-macos -p wren --locked -- --nocapture
+
   checks:
     name: Licence line, privacy scan and dependency checks
     runs-on: ubuntu-24.04
