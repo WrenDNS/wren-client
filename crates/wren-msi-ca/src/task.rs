@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The scheduled task `\Wren\Tray` (design sections 5.1, 6 and 7.1), through the Task Scheduler
+//! COM service. The calls are made through the vtables of the interfaces, whose method order is
+//! the order in the Windows SDK header `taskschd.h`:
+//!
+//! - ITaskService: GetFolder 7, Connect 10;
+//! - ITaskFolder: CreateFolder 11, DeleteFolder 12, GetTask 13, DeleteTask 15, RegisterTask 16;
+//! - IRegisteredTask: Run 12;
+//! - every object: Release 2.
+//!
+//! The first seven slots of each vtable are IUnknown and IDispatch.
+
+use std::ffi::c_void;
+
+use windows_sys::Win32::Foundation::{SysAllocStringLen, SysFreeString};
+use windows_sys::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize,
+};
+use windows_sys::core::{GUID, HRESULT};
+
+/// The program's file name, as the task's action must name it (design 6).
+const PROGRAM_TAIL: &str = "\\Wren\\wren.exe";
+/// The task's folder and name (design 6): `\Wren\Tray`.
+const FOLDER: &str = "Wren";
+const TASK: &str = "Tray";
+/// The security descriptor of the task and its folder (design 7.1): administrators and SYSTEM
+/// have full control; authenticated users may read and run, and nothing else. A standard user
+/// cannot change or delete the task.
+const SDDL: &str = "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;AU)";
+/// The group `Users`, as a SID (the least-privileged principal of design 5.1).
+const USERS_SID: &str = "S-1-5-32-545";
+
+/// `TASK_CREATE_OR_UPDATE`.
+const TASK_CREATE_OR_UPDATE: i32 = 6;
+/// `TASK_LOGON_GROUP`: the principal is a group.
+const TASK_LOGON_GROUP: i32 = 4;
+/// `VT_EMPTY` and `VT_BSTR`.
+const VT_EMPTY: u16 = 0;
+const VT_BSTR: u16 = 8;
+/// `S_OK`, `S_FALSE` and `RPC_E_CHANGED_MODE`, which `CoInitializeEx` may return.
+const S_OK: HRESULT = 0;
+const S_FALSE: HRESULT = 1;
+const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106_u32 as i32;
+/// `ERROR_FILE_NOT_FOUND` as the Task Scheduler reports a task or folder that is not there.
+const HRESULT_FILE_NOT_FOUND: HRESULT = 0x8007_0002_u32 as i32;
+/// `ERROR_PATH_NOT_FOUND` as the Task Scheduler reports a folder that is not there.
+const HRESULT_PATH_NOT_FOUND: HRESULT = 0x8007_0003_u32 as i32;
+
+type Bstr = *const u16;
+
+/// A `VARIANT` on x64, 24 bytes. Only `VT_EMPTY` and `VT_BSTR` are used.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Variant {
+    vt: u16,
+    reserved: [u16; 3],
+    value: [usize; 2],
+}
+
+const EMPTY: Variant = Variant {
+    vt: VT_EMPTY,
+    reserved: [0; 3],
+    value: [0; 2],
+};
+
+fn bstr_variant(text: Bstr) -> Variant {
+    Variant {
+        vt: VT_BSTR,
+        reserved: [0; 3],
+        value: [text as usize, 0],
+    }
+}
+
+/// The CLSID and IID of the Task Scheduler service (taskschd.h).
+const CLSID_TASK_SCHEDULER: GUID = GUID {
+    data1: 0x0f87_369f,
+    data2: 0xa4e5,
+    data3: 0x4cfc,
+    data4: [0xbd, 0x3e, 0x73, 0xe6, 0x15, 0x45, 0x72, 0xdd],
+};
+const IID_ITASK_SERVICE: GUID = GUID {
+    data1: 0x2fab_a4c7,
+    data2: 0x4da9,
+    data3: 0x4013,
+    data4: [0x96, 0x97, 0x20, 0xcc, 0x3f, 0xd4, 0x0f, 0x85],
+};
+
+type GetFolderFn = unsafe extern "system" fn(*mut c_void, Bstr, *mut *mut c_void) -> HRESULT;
+type ConnectFn = unsafe extern "system" fn(
+    *mut c_void,
+    *const Variant,
+    *const Variant,
+    *const Variant,
+    *const Variant,
+) -> HRESULT;
+type CreateFolderFn =
+    unsafe extern "system" fn(*mut c_void, Bstr, *const Variant, *mut *mut c_void) -> HRESULT;
+type DeleteFn = unsafe extern "system" fn(*mut c_void, Bstr, i32) -> HRESULT;
+type GetTaskFn = unsafe extern "system" fn(*mut c_void, Bstr, *mut *mut c_void) -> HRESULT;
+type RegisterTaskFn = unsafe extern "system" fn(
+    *mut c_void,
+    Bstr,
+    Bstr,
+    i32,
+    *const Variant,
+    *const Variant,
+    i32,
+    *const Variant,
+    *mut *mut c_void,
+) -> HRESULT;
+type RunFn = unsafe extern "system" fn(*mut c_void, *const Variant, *mut *mut c_void) -> HRESULT;
+type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+
+/// The function in `index` of the object's vtable.
+///
+/// # Safety
+/// `object` must point to a live COM object whose vtable has a function at `index`, and the
+/// caller must cast the result to the signature that slot has.
+unsafe fn slot(object: *mut c_void, index: usize) -> usize {
+    // SAFETY: a COM object starts with its vtable pointer; the caller guarantees the slot exists.
+    unsafe {
+        let vtable = *(object as *const *const usize);
+        *vtable.add(index)
+    }
+}
+
+/// A COM object, released when it goes out of scope.
+struct Object(*mut c_void);
+
+impl Object {
+    /// The object's own pointer, for passing it on as `this`.
+    fn this(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl Drop for Object {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: the pointer came from a successful call that returned one reference, and
+            // the slot 2 of every COM object is Release.
+            unsafe {
+                let release: ReleaseFn = std::mem::transmute::<usize, ReleaseFn>(slot(self.0, 2));
+                release(self.0);
+            }
+        }
+    }
+}
+
+/// A BSTR made here, freed when it goes out of scope.
+struct OwnedBstr(Bstr);
+
+impl OwnedBstr {
+    fn new(text: &str) -> Result<Self, ()> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: the pointer and length describe the wide characters just made.
+        let bstr = unsafe { SysAllocStringLen(wide.as_ptr(), wide.len() as u32) };
+        if bstr.is_null() {
+            Err(())
+        } else {
+            Ok(Self(bstr))
+        }
+    }
+}
+
+impl Drop for OwnedBstr {
+    fn drop(&mut self) {
+        // SAFETY: the BSTR came from SysAllocStringLen and is freed once.
+        unsafe { SysFreeString(self.0) };
+    }
+}
+
+/// Initialises COM for this thread and uninitialises it again, only when it did initialise.
+struct ComApartment(bool);
+
+impl ComApartment {
+    fn enter() -> Result<Self, ()> {
+        // SAFETY: no arguments but the mode; a null reserved pointer is required.
+        let status = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        match status {
+            S_OK | S_FALSE => Ok(Self(true)),
+            RPC_E_CHANGED_MODE => Ok(Self(false)),
+            _ => Err(()),
+        }
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: this thread initialised COM in `enter`.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// The Task Scheduler service, connected to this computer.
+fn service() -> Result<Object, ()> {
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the CLSID and IID are valid for the call; the out pointer is written on success.
+    let status = unsafe {
+        CoCreateInstance(
+            &CLSID_TASK_SCHEDULER,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ITASK_SERVICE,
+            &mut raw,
+        )
+    };
+    if status != S_OK || raw.is_null() {
+        return Err(());
+    }
+    let service = Object(raw);
+    // SAFETY: slot 10 of ITaskService is Connect, which takes four VARIANTs by pointer.
+    let connect: ConnectFn =
+        unsafe { std::mem::transmute::<usize, ConnectFn>(slot(service.this(), 10)) };
+    // SAFETY: the object is live and the arguments are empty variants: the local computer.
+    let status = unsafe { connect(service.this(), &EMPTY, &EMPTY, &EMPTY, &EMPTY) };
+    if status != S_OK {
+        return Err(());
+    }
+    Ok(service)
+}
+
+/// The folder of a path inside the service. `None` when the folder does not exist.
+fn get_folder(service: &Object, path: &str) -> Result<Option<Object>, ()> {
+    let path = OwnedBstr::new(path)?;
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    // SAFETY: slot 7 of ITaskService is GetFolder; the BSTR and out pointer are valid.
+    let get: GetFolderFn =
+        unsafe { std::mem::transmute::<usize, GetFolderFn>(slot(service.this(), 7)) };
+    let status = unsafe { get(service.this(), path.0, &mut raw) };
+    match status {
+        S_OK if !raw.is_null() => Ok(Some(Object(raw))),
+        HRESULT_FILE_NOT_FOUND | HRESULT_PATH_NOT_FOUND => Ok(None),
+        _ => Err(()),
+    }
+}
+
+/// The folder `\Wren`, made under the root when it is not there yet.
+fn wren_folder(service: &Object) -> Result<Object, ()> {
+    if let Some(folder) = get_folder(service, &format!("\\{FOLDER}"))? {
+        return Ok(folder);
+    }
+    let root = get_folder(service, "\\")?.ok_or(())?;
+    let name = OwnedBstr::new(FOLDER)?;
+    let sddl = OwnedBstr::new(SDDL)?;
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    // SAFETY: slot 11 of ITaskFolder is CreateFolder; the arguments are valid for the call.
+    let create: CreateFolderFn =
+        unsafe { std::mem::transmute::<usize, CreateFolderFn>(slot(root.this(), 11)) };
+    let status = unsafe { create(root.this(), name.0, &bstr_variant(sddl.0), &mut raw) };
+    if status != S_OK || raw.is_null() {
+        return Err(());
+    }
+    Ok(Object(raw))
+}
+
+/// The task's program path, checked before it goes into a task: an absolute path to `wren.exe`
+/// in a `Wren` folder (design 6). The installer passes it; nothing else reaches the task.
+fn checked_program(path: &str) -> Result<&str, ()> {
+    let ok = path.len() > PROGRAM_TAIL.len()
+        && path.ends_with(PROGRAM_TAIL)
+        && path.as_bytes()[1] == b':'
+        && !path.contains(['"', '<', '>', '&', '\n', '\r']);
+    if ok { Ok(path) } else { Err(()) }
+}
+
+/// The task definition (design 5.1): at log on of any user, the group Users with the least
+/// privilege, run only when the user is signed in, no time limit, also on battery.
+fn task_xml(program: &str) -> String {
+    format!(
+        concat!(
+            r#"<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">"#,
+            r#"<RegistrationInfo><Description>Starts the Wren tray in each signed-in session.</Description></RegistrationInfo>"#,
+            r#"<Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>"#,
+            r#"<Principals><Principal id="Users"><GroupId>{sid}</GroupId>"#,
+            r#"<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>"#,
+            r#"<Settings>"#,
+            r#"<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"#,
+            r#"<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"#,
+            r#"<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"#,
+            r#"<StartWhenAvailable>false</StartWhenAvailable>"#,
+            r#"<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>"#,
+            r#"<AllowStartOnDemand>true</AllowStartOnDemand>"#,
+            r#"<Enabled>true</Enabled><Hidden>false</Hidden>"#,
+            r#"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"#,
+            r#"</Settings>"#,
+            r#"<Actions Context="Users"><Exec><Command>{program}</Command></Exec></Actions>"#,
+            r#"</Task>"#,
+        ),
+        sid = USERS_SID,
+        program = program,
+    )
+}
+
+/// Makes or replaces `\Wren\Tray` for the program at `data` (design 5.1 and 7.1).
+pub fn register(data: &str) -> Result<(), ()> {
+    let program = checked_program(data)?;
+    let xml = OwnedBstr::new(&task_xml(program))?;
+    let path = OwnedBstr::new(TASK)?;
+    let sddl = OwnedBstr::new(SDDL)?;
+    let _com = ComApartment::enter()?;
+    let service = service()?;
+    let folder = wren_folder(&service)?;
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    // SAFETY: slot 16 of ITaskFolder is RegisterTask; every BSTR and VARIANT lives across the call.
+    let register: RegisterTaskFn =
+        unsafe { std::mem::transmute::<usize, RegisterTaskFn>(slot(folder.this(), 16)) };
+    let status = unsafe {
+        register(
+            folder.this(),
+            path.0,
+            xml.0,
+            TASK_CREATE_OR_UPDATE,
+            &EMPTY,
+            &EMPTY,
+            TASK_LOGON_GROUP,
+            &bstr_variant(sddl.0),
+            &mut raw,
+        )
+    };
+    if status != S_OK {
+        return Err(());
+    }
+    drop(Object(raw));
+    Ok(())
+}
+
+/// Runs `\Wren\Tray` once, so a tray starts in each signed-in session (design 7.1, V27).
+pub fn start(data: &str) -> Result<(), ()> {
+    checked_program(data)?;
+    let path = OwnedBstr::new(TASK)?;
+    let _com = ComApartment::enter()?;
+    let service = service()?;
+    let folder = get_folder(&service, &format!("\\{FOLDER}"))?.ok_or(())?;
+    let mut task: *mut c_void = std::ptr::null_mut();
+    // SAFETY: slot 13 of ITaskFolder is GetTask; the BSTR and out pointer are valid.
+    let get_task: GetTaskFn =
+        unsafe { std::mem::transmute::<usize, GetTaskFn>(slot(folder.this(), 13)) };
+    if unsafe { get_task(folder.this(), path.0, &mut task) } != S_OK || task.is_null() {
+        return Err(());
+    }
+    let task = Object(task);
+    let mut running: *mut c_void = std::ptr::null_mut();
+    // SAFETY: slot 12 of IRegisteredTask is Run; an empty VARIANT means no parameters.
+    let run: RunFn = unsafe { std::mem::transmute::<usize, RunFn>(slot(task.this(), 12)) };
+    if unsafe { run(task.this(), &EMPTY, &mut running) } != S_OK {
+        return Err(());
+    }
+    drop(Object(running));
+    Ok(())
+}
+
+/// Removes `\Wren\Tray` and then its folder when it is empty (design 7.1). A task that is not
+/// there is not an error: the state the action wants already holds.
+///
+/// The argument is ignored: the removal needs only the fixed name. It takes the same argument as
+/// the other actions so that the installer passes them alike.
+pub fn remove_ignoring_path(_data: &str) -> Result<(), ()> {
+    let _com = ComApartment::enter()?;
+    let service = service()?;
+    let Some(folder) = get_folder(&service, &format!("\\{FOLDER}"))? else {
+        return Ok(());
+    };
+    let name = OwnedBstr::new(TASK)?;
+    // SAFETY: slot 15 of ITaskFolder is DeleteTask; the BSTR is valid for the call.
+    let delete_task: DeleteFn =
+        unsafe { std::mem::transmute::<usize, DeleteFn>(slot(folder.this(), 15)) };
+    let status = unsafe { delete_task(folder.this(), name.0, 0) };
+    if status != S_OK && status != HRESULT_FILE_NOT_FOUND {
+        return Err(());
+    }
+    // SAFETY: slot 12 of ITaskFolder is DeleteFolder, called on the root for `\Wren`. A folder
+    // that still holds a task fails, which is the safe result, so the status is not checked.
+    if let Some(root) = get_folder(&service, "\\")? {
+        let folder_name = OwnedBstr::new(FOLDER)?;
+        let delete_folder: DeleteFn =
+            unsafe { std::mem::transmute::<usize, DeleteFn>(slot(root.this(), 12)) };
+        let _ = unsafe { delete_folder(root.this(), folder_name.0, 0) };
+    }
+    Ok(())
+}

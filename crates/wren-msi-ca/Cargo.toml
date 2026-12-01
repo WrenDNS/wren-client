@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The custom actions of the Windows installer (design section 7.1): the scheduled task `\Wren\Tray`
+# and the stop of the trays. They are compiled into a DLL inside the MSI, and the installer's tables
+# call them. The DLL starts no child program, opens no console and shows no window. Its one direct
+# dependency is windows-sys (MIT OR Apache-2.0), the crate the Windows layer already uses.
+[package]
+name = "wren-msi-ca"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "wren_msi_ca"
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", default-features = false, features = [
+    "Wdk_Foundation",
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+] }
