@@ -1089,7 +1089,12 @@ mod tests {
     }
 
     fn describe(path: &Path) -> String {
-        let Ok(file) = crate::fsx::open_for_attributes(path) else {
+        let opened = if path.is_dir() {
+            crate::fsx::open_folder_path(path).or_else(|_| open_parent_path(path))
+        } else {
+            fs::File::open(path).map_err(|_| 0)
+        };
+        let Ok(file) = opened else {
             return "no open".to_string();
         };
         let Some(security) = security_of(&file) else {
