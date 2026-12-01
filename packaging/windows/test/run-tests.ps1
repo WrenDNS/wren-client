@@ -167,7 +167,7 @@ function Invoke-AsStandardUser([string]$Script, [string]$Name) {
     # runs as a task of the account made with schtasks.exe: a batch logon with a window station of
     # its own. The script only tries things; its output goes to a file the administrator reads.
     New-Item -ItemType Directory -Path $StdRoot -Force | Out-Null
-    Write-Output "   std: folder and grant ($Name)"
+    Write-Host "   std: folder and grant ($Name)"
     $ic = Start-Outside 'icacls.exe' @($StdRoot, '/grant', "$($script:Account):(OI)(CI)M") ('icacls-' + $Name)
     if (-not $ic.WaitForExit(60000)) { try { $ic.Kill() } catch { } }
     $file = Join-Path $StdRoot ($Name + '.ps1')
@@ -175,21 +175,28 @@ function Invoke-AsStandardUser([string]$Script, [string]$Name) {
     $out = Join-Path $StdRoot ($Name + '-out.txt')
     $result = Join-Path $StdRoot ($Name + '-result.txt')
     Remove-Item -LiteralPath $out, $result -ErrorAction SilentlyContinue
+    Write-Host "   std: writing the script ($Name)"
     $Script | Set-Content -LiteralPath $file -Encoding UTF8
     @("& '$file' *> '$out'", "Set-Content -LiteralPath '$result' -Value 'done'") | Set-Content -LiteralPath $run -Encoding UTF8
     $taskName = "WrenTest\$Name"
     $command = '"powershell.exe -NoProfile -ExecutionPolicy Bypass -File ' + $run + '"'
-    Write-Output "   std: creating the task ($Name)"
+    Write-Host "   std: creating the task ($Name)"
     $created = Invoke-Schtasks @('/Create', '/TN', $taskName, '/TR', $command, '/SC', 'ONCE', '/ST', '23:59', '/RU', $script:Account, '/RP', $script:AccountPassword, '/F') ($Name + '-create')
-    Write-Output "   std: create exit $created; running ($Name)"
+    Write-Host "   std: create exit $created; running ($Name)"
     $started = -1
     if ($created -eq 0) { $started = Invoke-Schtasks @('/Run', '/TN', $taskName) ($Name + '-run') }
-    Write-Output "   std: run exit $started; waiting for the result ($Name)"
+    Write-Host "   std: run exit $started; waiting for the result ($Name)"
     $deadline = (Get-Date).AddSeconds(240)
-    while ($started -eq 0 -and -not (Test-Path -LiteralPath $result) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+    $beat = Get-Date
+    while ($started -eq 0 -and -not (Test-Path -LiteralPath $result) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 2
+        if (((Get-Date) - $beat).TotalSeconds -ge 30) { $beat = Get-Date; Write-Host "   std: still waiting ($Name)" }
+    }
+    Write-Host "   std: wait over ($Name); result file: $(Test-Path -LiteralPath $result)"
     $exit = if (Test-Path -LiteralPath $result) { 'done' } else { "no result (create $created, run $started)" }
     if (-not (Test-Path -LiteralPath $result) -and $started -eq 0) { Invoke-Schtasks @('/End', '/TN', $taskName) ($Name + '-end') | Out-Null }
     Invoke-Schtasks @('/Delete', '/TN', $taskName, '/F') ($Name + '-delete') | Out-Null
+    Write-Host "   std: task deleted ($Name)"
     $lines = @()
     if (Test-Path -LiteralPath $out) { $lines = @(Get-Content -LiteralPath $out) }
     return [pscustomobject]@{ Exit = $exit; Lines = $lines }
