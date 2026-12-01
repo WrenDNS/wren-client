@@ -154,9 +154,9 @@ impl Bus {
     /// Connects to the session bus as the environment gives it (design 10.1, owner decision of
     /// 2026-12-01). `address` is the value of `DBUS_SESSION_BUS_ADDRESS` and `runtime_dir` the value
     /// of `XDG_RUNTIME_DIR`, `None` for unset. A set address is the only one tried, so a set value
-    /// that is unusable gives no bus. When the address is unset or empty, the socket `bus` in the
-    /// runtime folder is used, if the folder and the socket pass the checks of
-    /// `wren_core::linux_tray::runtime_bus_allowed`; any failed check gives no bus.
+    /// that is unusable gives no bus, and an empty set value is one too. When the address is unset,
+    /// the socket `bus` in the runtime folder is used, if the folder and the socket pass the
+    /// checks of `wren_core::linux_tray::runtime_bus_allowed`; any failed check gives no bus.
     pub fn connect_session(
         address: Option<&OsStr>,
         runtime_dir: Option<&OsStr>,
@@ -842,6 +842,9 @@ mod tests {
             let n = COUNT.fetch_add(1, Ordering::SeqCst);
             let dir = std::env::temp_dir().join(format!("wren-bus-{}-{n}", std::process::id()));
             std::fs::create_dir_all(&dir).ok()?;
+            // The umask of the user may leave the folder group or other writable, which the
+            // runtime checks refuse. The mode is set, so the test does not depend on the umask.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
             let socket = dir.join("bus");
             let child = Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--nopidfile"])
@@ -982,6 +985,8 @@ mod tests {
             std::env::temp_dir().join(format!("wren-runtime-{}-{n}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a folder for the test");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("the mode is set");
         dir
     }
 
@@ -1014,17 +1019,37 @@ mod tests {
     }
 
     #[test]
-    fn the_runtime_bus_is_the_fallback_when_the_address_is_unset_or_empty() {
+    fn the_runtime_bus_is_the_fallback_only_when_the_address_is_unset() {
         let Some(daemon) = Daemon::start() else {
             eprintln!("skipped: dbus-daemon is not installed");
             return;
         };
         let runtime = daemon_folder(&daemon);
-        for address in [None, Some(OsStr::new(""))] {
-            let bus = Bus::connect_session(address, Some(runtime.as_os_str()))
-                .expect("the runtime folder's bus is used");
-            assert!(!bus.is_lost());
-        }
+        let bus = Bus::connect_session(None, Some(runtime.as_os_str()))
+            .expect("the runtime folder's bus is used");
+        assert!(!bus.is_lost());
+        assert_eq!(
+            Bus::connect_session(Some(OsStr::new("")), Some(runtime.as_os_str())).err(),
+            Some(BusError("bus-address")),
+            "an empty value is set, so no fallback, as before the decision"
+        );
+    }
+
+    #[test]
+    fn the_test_folder_of_a_bus_is_private_whatever_the_umask() {
+        let Some(daemon) = Daemon::start() else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let mode = std::fs::metadata(daemon_folder(&daemon))
+            .expect("the folder can be read")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "a umask of 002 would make it 0775 and refuse it"
+        );
     }
 
     #[test]

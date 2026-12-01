@@ -66,20 +66,20 @@ pub enum BusAddress {
 /// `unix:` entry with a `path` or an `abstract` key is the answer, and every other entry is passed
 /// over. Nothing is looked up, opened or started here.
 ///
-/// Owner decision of 2026-12-01: when `DBUS_SESSION_BUS_ADDRESS` is not set at all, or is empty,
-/// the tray does not give up. It looks for the socket `bus` in the folder `XDG_RUNTIME_DIR` names,
-/// and uses it only when the checks of [`runtime_bus_allowed`] hold (the rule is
-/// [`runtime_fallback_applies`]). A value that is set is the only one used, so an unusable set
-/// value still gives no bus, as it always has.
+/// Owner decision of 2026-12-01: when `DBUS_SESSION_BUS_ADDRESS` is not set at all, the tray does
+/// not give up. It looks for the socket `bus` in the folder `XDG_RUNTIME_DIR` names, and uses it
+/// only when the checks of [`runtime_bus_allowed`] hold (the rule is [`runtime_fallback_applies`]).
+/// A value that is set, even an empty one, is the only one used, so an unusable set value still
+/// gives no bus, as it always has.
 pub fn session_bus_address(value: &str) -> Option<BusAddress> {
     value.split(';').find_map(unix_entry)
 }
 
 /// Whether the tray looks for the session bus in the runtime folder (owner decision of 2026-12-01):
-/// the variable `DBUS_SESSION_BUS_ADDRESS` is unset (`None`) or empty. Any other value, usable or
-/// not, is the one address the tray tries.
+/// the variable `DBUS_SESSION_BUS_ADDRESS` is unset (`None`). Any set value, empty or not, usable
+/// or not, is the one address the tray tries.
 pub fn runtime_fallback_applies(address: Option<&[u8]>) -> bool {
-    address.is_none_or(<[u8]>::is_empty)
+    address.is_none()
 }
 
 /// Whether `XDG_RUNTIME_DIR` is an absolute path, which is the only form the fallback takes.
@@ -480,9 +480,12 @@ mod tests {
     }
 
     #[test]
-    fn the_fallback_applies_only_when_the_variable_is_unset_or_empty() {
+    fn the_fallback_applies_only_when_the_variable_is_unset() {
         assert!(runtime_fallback_applies(None), "unset");
-        assert!(runtime_fallback_applies(Some(b"")), "empty");
+        assert!(
+            !runtime_fallback_applies(Some(b"")),
+            "empty is set, so no fallback"
+        );
         assert!(!runtime_fallback_applies(Some(
             b"unix:path=/run/user/1000/bus"
         )));
