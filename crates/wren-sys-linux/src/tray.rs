@@ -57,6 +57,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const STOP_WAIT: Duration = Duration::from_secs(2);
 /// How long each step of the bus thread waits for the bus before it looks at its other inputs.
 const BUS_STEP: Duration = Duration::from_millis(20);
+/// How long after one opening of the explain link the next one may start. A person chooses the
+/// link once; any program of the session can send the same choice thousands of times a second,
+/// and each opening starts a program (or asks the portal) and keeps a thread until it ends.
+pub const OPEN_EVERY: Duration = Duration::from_secs(2);
 /// How often, at most, the tray asks the system bus again who the login service is, when a sleep
 /// signal comes from a connection it does not know as that service.
 const LOGIN_ASK_EVERY: Duration = Duration::from_secs(5);
@@ -190,7 +194,7 @@ fn serve_session(mut bus: Bus, me: ProcessId, options: &Options) -> u8 {
         bus.pump(BUS_STEP);
         while let Some(call) = bus.next_call() {
             if let Served::Open(url) = ui.item.serve(&mut bus, call) {
-                let _ = open(&mut bus, &url);
+                ui.open_link(&mut bus, &url);
             }
         }
         while let Some(signal) = bus.next_signal() {
@@ -236,6 +240,8 @@ struct Ui {
     /// and when it was asked. A sleep signal counts from that connection only.
     login: Option<String>,
     login_asked: Option<Instant>,
+    /// When the last opening of the explain link ended. The next one waits [`OPEN_EVERY`].
+    opened: Option<Instant>,
     /// The item state the driver was told last. The driver is told a state once, not once for
     /// each signal that makes the tray look: any program of the session can send those signals,
     /// and each message to the driver stays in memory until the driver has taken it.
@@ -253,8 +259,25 @@ impl Ui {
             system: None,
             login: None,
             login_asked: None,
+            opened: None,
             told: None,
         }
+    }
+
+    /// Hands the explain link to the system, unless the last opening ended less than
+    /// [`OPEN_EVERY`] ago: then the choice is dropped.
+    fn open_link(&mut self, bus: &mut Bus, url: &str) {
+        if !self.may_open(Instant::now()) {
+            return;
+        }
+        let _ = open(bus, url);
+        self.opened = Some(Instant::now());
+    }
+
+    /// Whether an opening of the explain link may start at `now`.
+    fn may_open(&self, now: Instant) -> bool {
+        self.opened
+            .is_none_or(|ended| now.saturating_duration_since(ended) >= OPEN_EVERY)
     }
 
     /// Tells the driver the item's state, when it is not the state the driver was told last.
@@ -368,7 +391,7 @@ impl Ui {
                         signal.sender.as_deref(),
                     )
                 {
-                    let _ = open(bus, &url);
+                    self.open_link(bus, &url);
                 }
             }
             _ => {}
@@ -486,6 +509,21 @@ mod tests {
             Ok(Msg::ItemState(IconState::Hidden))
         ));
         assert!(inbox.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_link_opens_again_only_after_the_wait() {
+        let (to_driver, _inbox) = channel::<Msg>();
+        let mut ui = Ui::new(to_driver);
+        let now = Instant::now();
+        assert!(ui.may_open(now), "the first choice opens");
+        ui.opened = Some(now);
+        assert!(!ui.may_open(now), "a second choice at once does not");
+        assert!(!ui.may_open(now + OPEN_EVERY - Duration::from_millis(1)));
+        assert!(
+            ui.may_open(now + OPEN_EVERY),
+            "after the wait it opens again"
+        );
     }
 
     #[test]

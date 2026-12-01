@@ -27,7 +27,7 @@ use std::os::unix::net::UnixStream;
 use wren_core::dbus::sasl::{self, ServerLine};
 use wren_core::dbus::{Kind, Message, Value, frame_len};
 use wren_sys_linux::effective_uid;
-use wren_sys_linux::tray::{Options, run};
+use wren_sys_linux::tray::{OPEN_EVERY, Options, run};
 
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
@@ -2004,6 +2004,78 @@ fn the_sleep_signal_of_the_login_service_makes_the_tray_read_at_once_and_a_forge
     assert!(
         wait_for(Duration::from_secs(8), || menu_has(&mut client, changed)),
         "the login service's own signal makes the tray read at once (design 4.4)"
+    );
+    assert_eq!(end(stop, tray), 0);
+}
+
+#[test]
+fn a_burst_of_choices_of_the_link_row_opens_the_link_once() {
+    let _guard = serial();
+    if !is_root() {
+        eprintln!("skipped: the status file must be owned by root (design 4.1)");
+        return;
+    }
+    let scratch = Scratch::new("tray-open-burst");
+    let bus = Bus::start(scratch.path());
+    let _watch = watcher(bus.socket.clone(), true, Arc::default());
+    let opened: Log = Arc::default();
+    let _portal = portal(bus.socket.clone(), opened.clone());
+    let (options, stop) = options(status_dir(&scratch, "icon_only"), bus.socket.clone());
+    let tray = thread::spawn(move || run(options));
+    let mut client = connect(&bus.socket);
+    assert!(
+        wait_for(Duration::from_secs(10), || menu_labels(&mut client)
+            .iter()
+            .any(|(_, label)| label == LINK_LABEL)),
+        "the link row is in the menu"
+    );
+    let link_id = menu_labels(&mut client)
+        .iter()
+        .find(|(_, label)| label == LINK_LABEL)
+        .map(|(id, _)| *id)
+        .expect("the link row has an id");
+    let choose = |client: &mut Conn| {
+        call(
+            client,
+            &item_name(),
+            "/MenuBar",
+            "com.canonical.dbusmenu",
+            "Event",
+            &[i(link_id), s("clicked"), variant(s("")), u(0)],
+        )
+        .is_ok()
+    };
+    let opens = |log: &Log| {
+        seen(log)
+            .iter()
+            .filter(|seen| matches!(seen, Seen::Opened(_)))
+            .count()
+    };
+    // What any program of the session can send: the same choice, many times in a moment. Every
+    // one is answered; the link opens once.
+    let started = Instant::now();
+    for _ in 0..40 {
+        assert!(choose(&mut client), "each choice is answered");
+    }
+    assert!(
+        started.elapsed() < OPEN_EVERY,
+        "the burst is over before the wait is: {:?}",
+        started.elapsed()
+    );
+    assert!(wait_for(Duration::from_secs(5), || opens(&opened) >= 1));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        opens(&opened),
+        1,
+        "forty choices in a moment open the link once"
+    );
+    // A choice after the wait opens it again: the limit holds nobody back for long.
+    thread::sleep(OPEN_EVERY);
+    assert!(choose(&mut client));
+    assert!(
+        wait_for(Duration::from_secs(5), || opens(&opened) == 2),
+        "a later choice opens the link again: {}",
+        opens(&opened)
     );
     assert_eq!(end(stop, tray), 0);
 }
