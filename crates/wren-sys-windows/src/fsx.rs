@@ -20,11 +20,14 @@ use std::ptr::{null, null_mut};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_COMPLETE_IF_OPLOCKED, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE,
-    FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation,
-    NtCreateFile, NtSetInformationFile,
+    FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
+    FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, FileRenameInformationEx, NtCreateFile,
+    NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    HANDLE, NTSTATUS, STATUS_FILE_IS_A_DIRECTORY, STATUS_NO_SUCH_FILE, STATUS_NOT_A_DIRECTORY,
+    HANDLE, NTSTATUS, STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_DEVICE_REQUEST,
+    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_SUCH_FILE,
+    STATUS_NOT_A_DIRECTORY, STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED,
     STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
     STATUS_OBJECT_PATH_NOT_FOUND, STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_SHARING_VIOLATION,
     STATUS_UNSUCCESSFUL, UNICODE_STRING,
@@ -341,29 +344,25 @@ pub fn delete_on_close(file: &File) -> io::Result<()> {
 }
 
 /// Renames an open file to `name` inside `folder`, replacing a file of that name (design 4.2 step 3).
-/// The rename is made by `NtSetInformationFile` with `FileRenameInformation`: the Win32 call
-/// `SetFileInformationByHandle` refuses a root folder handle (ERROR_INVALID_PARAMETER, found by test), and
-/// the name must be relative to the folder that was checked, not to a path.
+/// The rename is made by `NtSetInformationFile`: the Win32 call `SetFileInformationByHandle` refuses a
+/// root folder handle (ERROR_INVALID_PARAMETER, found by test), and the name must be relative to the
+/// folder that was checked, not to a path.
+///
+/// The first try is the rename class with flags (`FileRenameInformationEx`), with the replace flag and
+/// the flag that replaces a file other handles hold open with delete sharing: a reader of the old file
+/// (the agent, another tray, a scanner) keeps its handle and the bytes it opened, and the name gets the
+/// new file. The rename class without flags refuses to replace a file while any other handle is open on
+/// it, so each read of the presence file at the moment of a write would lose that write. A system or a
+/// file system that does not know the class with flags gets the class without them.
 pub fn rename_into(file: &File, folder: &File, name: &str) -> io::Result<()> {
-    let bytes = rename_record(folder.as_raw_handle() as usize, &wide(name))
-        .ok_or_else(|| io::Error::other("name too long"))?;
-    // The record holds a handle, so it starts on a boundary the width of a pointer.
-    let record = aligned_words(&bytes);
-    let Ok(len) = u32::try_from(bytes.len()) else {
-        return Err(io::Error::other("record too long"));
-    };
-    // SAFETY: `IO_STATUS_BLOCK` is a plain C struct, and the zero value is valid for it.
-    let mut block: IO_STATUS_BLOCK = unsafe { zeroed() };
-    // SAFETY: the handle is live for the call, `block` lives for the call and is written by it, and
-    // `record` holds at least `len` bytes (`bytes.len()` rounded up to whole words), aligned, for the call. The class is the rename class of the system.
-    let status = unsafe {
-        NtSetInformationFile(
-            file.as_raw_handle(),
-            &mut block,
-            record.as_ptr().cast::<c_void>(),
-            len,
-            FileRenameInformation,
-        )
+    let root = folder.as_raw_handle() as usize;
+    let name = wide(name);
+    let with_flags = FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS;
+    let status = match set_rename(file, FileRenameInformationEx, with_flags, root, &name)? {
+        status if flags_not_known(status) => {
+            set_rename(file, FileRenameInformation, REPLACE_IF_EXISTS, root, &name)?
+        }
+        status => status,
     };
     if status == 0 {
         Ok(())
@@ -372,6 +371,54 @@ pub fn rename_into(file: &File, folder: &File, name: &str) -> io::Result<()> {
             "the rename failed with status {status:#x}"
         )))
     }
+}
+
+/// The first field of the rename record without flags: the boolean `ReplaceIfExists`, true.
+const REPLACE_IF_EXISTS: u32 = 1;
+
+/// Whether a status says that the system, or the file system of the folder, does not know the rename
+/// class with flags or one of its flags. Any other status is the answer of the rename itself.
+fn flags_not_known(status: NTSTATUS) -> bool {
+    matches!(
+        status,
+        STATUS_INVALID_INFO_CLASS
+            | STATUS_INVALID_PARAMETER
+            | STATUS_NOT_SUPPORTED
+            | STATUS_NOT_IMPLEMENTED
+            | STATUS_INVALID_DEVICE_REQUEST
+    )
+}
+
+/// One rename call of the class given, with `first` as the first field of its record (the flags, or the
+/// replace boolean). Gives the status of the call.
+fn set_rename(
+    file: &File,
+    class: i32,
+    first: u32,
+    root: usize,
+    name: &[u16],
+) -> io::Result<NTSTATUS> {
+    let bytes =
+        rename_record(first, root, name).ok_or_else(|| io::Error::other("name too long"))?;
+    // The record holds a handle, so it starts on a boundary the width of a pointer.
+    let record = aligned_words(&bytes);
+    let Ok(len) = u32::try_from(bytes.len()) else {
+        return Err(io::Error::other("record too long"));
+    };
+    // SAFETY: `IO_STATUS_BLOCK` is a plain C struct, and the zero value is valid for it.
+    let mut block: IO_STATUS_BLOCK = unsafe { zeroed() };
+    // SAFETY: the handle is live for the call, `block` lives for the call and is written by it, and
+    // `record` holds at least `len` bytes (`bytes.len()` rounded up to whole words), aligned, for the
+    // call. The class is one of the two rename classes of the system, which share one record layout.
+    Ok(unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut block,
+            record.as_ptr().cast::<c_void>(),
+            len,
+            class,
+        )
+    })
 }
 
 /// The bytes as 64-bit words in memory order, so that the buffer starts on an 8-byte boundary and the
@@ -395,13 +442,14 @@ fn name_length(units: usize) -> Option<u32> {
 }
 
 /// The record of a rename to `name` in the folder whose handle is `root` (design 4.2 step 3): the
-/// replace-if-exists flag, the root handle at the pointer offset, the name length in bytes, and the
-/// name. `None` when the name is too long for the record's length field.
-pub fn rename_record(root: usize, name: &[u16]) -> Option<Vec<u8>> {
+/// first field (the flags of the class with flags, or the replace boolean of the class without), the
+/// root handle at the pointer offset, the name length in bytes, and the name. `None` when the name is
+/// too long for the record's length field.
+pub fn rename_record(first: u32, root: usize, name: &[u16]) -> Option<Vec<u8>> {
     let bytes = name_length(name.len())?;
     let mut record = Vec::with_capacity(RENAME_NAME_AT + name.len() * 2);
-    // ReplaceIfExists, as the first (union) field of the record.
-    record.extend_from_slice(&1_u32.to_le_bytes());
+    // The first (union) field of the record.
+    record.extend_from_slice(&first.to_le_bytes());
     record.resize(RENAME_ROOT_AT, 0);
     record.extend_from_slice(&root.to_le_bytes());
     record.extend_from_slice(&bytes.to_le_bytes());
@@ -512,9 +560,16 @@ mod tests {
     #[test]
     fn the_rename_record_has_the_flag_the_root_the_length_and_the_name_at_their_offsets() {
         let name = wide("xdr-presence.json");
-        let record = rename_record(0x1234_5678_9abc, &name).expect("a short name fits");
+        let record = rename_record(1, 0x1234_5678_9abc, &name).expect("a short name fits");
         assert_eq!(record.len(), RENAME_NAME_AT + name.len() * 2);
         assert_eq!(&record[0..4], &1_u32.to_le_bytes(), "replace if exists");
+        let flagged = rename_record(3, 0x1234_5678_9abc, &name).expect("a short name fits");
+        assert_eq!(&flagged[0..4], &3_u32.to_le_bytes(), "the flags");
+        assert_eq!(
+            &flagged[4..],
+            &record[4..],
+            "the rest of the record is the same"
+        );
         assert_eq!(
             &record[4..RENAME_ROOT_AT],
             &[0_u8; 4][..RENAME_ROOT_AT - 4],
@@ -544,7 +599,7 @@ mod tests {
 
     #[test]
     fn the_rename_record_is_copied_into_an_aligned_buffer_with_every_byte_in_order() {
-        let record = rename_record(0x1234_5678_9abc, &wide("xdr-presence.json")).expect("fits");
+        let record = rename_record(1, 0x1234_5678_9abc, &wide("xdr-presence.json")).expect("fits");
         let words = aligned_words(&record);
         assert_eq!(words.as_ptr() as usize % 8, 0, "aligned on 8 bytes");
         assert_eq!(words.len(), record.len().div_ceil(8));
@@ -552,6 +607,37 @@ mod tests {
         let seen = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), record.len()) };
         assert_eq!(seen, &record[..], "the bytes are the record's, in order");
         assert!(aligned_words(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_rename_with_flags_replaces_an_open_file_and_falls_back_only_when_it_is_not_known() {
+        assert_eq!(
+            FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
+            3,
+            "replace, and replace a file that other handles hold open"
+        );
+        assert_eq!(FileRenameInformationEx, 65);
+        assert_eq!(FileRenameInformation, 10);
+        for status in [
+            STATUS_INVALID_INFO_CLASS,
+            STATUS_INVALID_PARAMETER,
+            STATUS_NOT_SUPPORTED,
+            STATUS_NOT_IMPLEMENTED,
+            STATUS_INVALID_DEVICE_REQUEST,
+        ] {
+            assert!(flags_not_known(status), "{status:#x}");
+        }
+        // A refusal of the rename itself is final: access denied, a sharing violation, a folder in the
+        // way. So is success.
+        for status in [
+            0xC000_0022_u32 as i32,
+            STATUS_SHARING_VIOLATION,
+            STATUS_OBJECT_NAME_COLLISION,
+            STATUS_FILE_IS_A_DIRECTORY,
+            0,
+        ] {
+            assert!(!flags_not_known(status), "{status:#x}");
+        }
     }
 
     #[test]

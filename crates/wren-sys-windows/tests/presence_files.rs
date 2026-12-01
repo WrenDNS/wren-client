@@ -340,3 +340,125 @@ fn a_junction_as_the_stale_temporary_name_stops_the_write_and_its_target_is_neve
         "nothing was made in the target"
     );
 }
+
+/// The entries of the `Wren` folder, sorted.
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .expect("the folder is listed")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_write_replaces_a_presence_file_that_a_reader_holds_open_with_delete_sharing() {
+    // The agent, a second tray and any scanner read the presence file with read, write and delete
+    // sharing. A write at that moment must still replace the file (design 11.2, "the rename over a file
+    // another process holds open with delete sharing"): the reader keeps the old bytes on its handle.
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    let scratch = Scratch::new("presence-held-shared");
+    let files = files_in(scratch.path());
+    let first = presence_json(7, 9, NOW_TEXT);
+    files.write_presence(&first).expect("the first write");
+    let mut reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(7)
+        .open(wren_of(scratch.path()).join(PRESENCE_NAME))
+        .expect("the reader opens the file");
+
+    let second = presence_json(8, 10, NOW_TEXT);
+    assert_eq!(
+        files.write_presence(&second),
+        Ok(()),
+        "an open reader that shares the delete does not stop the replace"
+    );
+    assert_eq!(files.read_presence(), PresenceRead::Bytes(second.clone()));
+    let mut held = Vec::new();
+    reader
+        .read_to_end(&mut held)
+        .expect("the reader's handle still reads");
+    assert_eq!(held, first, "the reader's handle keeps the file it opened");
+    drop(reader);
+    assert_eq!(files.read_presence(), PresenceRead::Bytes(second));
+    assert_eq!(names_in(&wren_of(scratch.path())), [PRESENCE_NAME]);
+}
+
+#[test]
+fn a_presence_file_held_open_without_delete_sharing_keeps_its_bytes_and_the_write_leaves_nothing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let scratch = Scratch::new("presence-held-no-delete");
+    let files = files_in(scratch.path());
+    let first = presence_json(7, 9, NOW_TEXT);
+    files.write_presence(&first).expect("the first write");
+    let holder = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(wren_of(scratch.path()).join(PRESENCE_NAME))
+        .expect("the holder opens the file");
+
+    assert_eq!(
+        files.write_presence(&presence_json(8, 10, NOW_TEXT)),
+        Err("presence-rename")
+    );
+    assert_eq!(files.read_presence(), PresenceRead::Bytes(first));
+    assert_eq!(
+        names_in(&wren_of(scratch.path())),
+        [PRESENCE_NAME],
+        "the temporary file of the failed write is gone"
+    );
+    drop(holder);
+    assert_eq!(
+        files.write_presence(&presence_json(8, 10, NOW_TEXT)),
+        Ok(())
+    );
+}
+
+#[test]
+fn a_junction_in_place_of_the_presence_file_is_never_written_through() {
+    // The name of the presence file is a junction to another folder. The read refuses it. The write may
+    // replace the link itself, by its name, or fail; it never makes, changes or removes anything in the
+    // folder the junction points to.
+    let scratch = Scratch::new("presence-junction-as-file");
+    let files = files_in(scratch.path());
+    files.write_presence(b"{}").expect("the folder is made");
+    let wren = wren_of(scratch.path());
+    fs::remove_file(wren.join(PRESENCE_NAME)).expect("the first file is removed");
+    let target = scratch.join("elsewhere");
+    fs::create_dir(&target).expect("the target is made");
+    fs::write(target.join("keep.txt"), b"keep").expect("the target's file is made");
+    make_junction(&wren.join(PRESENCE_NAME), &target);
+
+    assert_eq!(
+        files.read_presence(),
+        PresenceRead::Unusable("presence-open")
+    );
+    let me = WindowsProcessInfo.own_id().expect("this process has facts");
+    assert_eq!(files.delete_own_presence(me), Ok(()));
+    let bytes = presence_json(7, 9, NOW_TEXT);
+    match files.write_presence(&bytes) {
+        Ok(()) => assert_eq!(
+            files.read_presence(),
+            PresenceRead::Bytes(bytes),
+            "the link itself was replaced by the file"
+        ),
+        Err(why) => assert_eq!(why, "presence-rename"),
+    }
+    assert_eq!(names_in(&target), ["keep.txt"], "the target is untouched");
+    assert_eq!(
+        fs::read(target.join("keep.txt")).expect("the target's file is read"),
+        b"keep"
+    );
+    assert_eq!(
+        names_in(&wren),
+        [PRESENCE_NAME],
+        "no temporary file is left"
+    );
+}
