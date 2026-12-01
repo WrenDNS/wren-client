@@ -1,0 +1,15 @@
+# The files of the Linux packages (design 7.3): mode, owner and group, path. The tests compare
+# every installed file with this list. Directories are not listed (the tests check the one the
+# package creates).
+755 root:root /usr/bin/wren
+644 root:root /usr/share/applications/wren.desktop
+644 root:root /etc/xdg/autostart/wren.desktop
+644 root:root /usr/share/icons/hicolor/16x16/apps/wren.png
+644 root:root /usr/share/icons/hicolor/22x22/apps/wren.png
+644 root:root /usr/share/icons/hicolor/24x24/apps/wren.png
+644 root:root /usr/share/icons/hicolor/32x32/apps/wren.png
+644 root:root /usr/share/icons/hicolor/48x48/apps/wren.png
+644 root:root /usr/share/icons/hicolor/64x64/apps/wren.png
+644 root:root /usr/share/icons/hicolor/128x128/apps/wren.png
+644 root:root /usr/share/icons/hicolor/256x256/apps/wren.png
+644 root:root /usr/share/doc/wren/copyright
