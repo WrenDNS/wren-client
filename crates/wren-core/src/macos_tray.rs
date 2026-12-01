@@ -110,6 +110,45 @@ pub fn icon_state(placement: Option<Placement>) -> IconState {
     }
 }
 
+/// Tells the driver the add result once per change (design 3.4, as the Windows tray does): `Some`
+/// with `IconAdded` when the result differs from the last one told, `None` otherwise. A removal is
+/// `note(false)`, so the driver knows the icon is gone; a failed add is retried by the next icon
+/// command and told again only when it works.
+#[derive(Debug, Default)]
+pub struct IconReport {
+    last: Option<bool>,
+}
+
+impl IconReport {
+    /// A report that has told nothing yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The message to send for `added`, or `None` when the driver already has it.
+    pub fn note(&mut self, added: bool) -> Option<Msg> {
+        if self.last == Some(added) {
+            return None;
+        }
+        self.last = Some(added);
+        Some(Msg::IconAdded(added))
+    }
+}
+
+/// Whether a made status item counts as an added icon: it needs a button to hold the picture and a
+/// picture to show. Without either the person would see nothing, so the icon is reported as not
+/// added (design 4.2: `hidden`), and the sign-in notification then shows.
+pub fn status_item_ready(has_button: bool, has_picture: bool) -> bool {
+    has_button && has_picture
+}
+
+/// Whether the menu must be made again: there is none yet, or its rows are not the wanted ones. The
+/// driver sends the rows at every step, and a menu replaced for nothing would close one the person
+/// has open.
+pub fn menu_changed(shown: Option<&[Row]>, wanted: &[Row]) -> bool {
+    shown != Some(wanted)
+}
+
 /// Where the sign-in notification goes (design 2.4, V5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotifyPath {
@@ -416,5 +455,55 @@ mod tests {
         assert!(!test_root_name_ok("wren-test-a/b"), "no separator");
         assert!(!test_root_name_ok("wren-test-x y"), "no space");
         assert!(!test_root_name_ok(&format!("wren-test-{}", "a".repeat(49))));
+    }
+
+    #[test]
+    fn the_add_result_is_reported_once_per_change_and_a_removal_reports_not_added() {
+        let mut report = IconReport::new();
+        assert_eq!(report.note(true), Some(Msg::IconAdded(true)), "first add");
+        assert_eq!(report.note(true), None, "the same result is not repeated");
+        assert_eq!(
+            report.note(false),
+            Some(Msg::IconAdded(false)),
+            "a removal is told, as the Windows tray tells it"
+        );
+        assert_eq!(report.note(false), None);
+        assert_eq!(report.note(true), Some(Msg::IconAdded(true)), "added again");
+    }
+
+    #[test]
+    fn a_failed_first_add_is_reported_as_not_added_and_retried_by_the_next_command() {
+        let mut report = IconReport::new();
+        assert_eq!(report.note(false), Some(Msg::IconAdded(false)));
+        assert_eq!(report.note(false), None, "no repeat at each poll");
+        assert_eq!(
+            report.note(true),
+            Some(Msg::IconAdded(true)),
+            "the retry worked"
+        );
+    }
+
+    #[test]
+    fn a_status_item_without_a_button_or_without_a_picture_is_not_an_added_icon() {
+        assert!(status_item_ready(true, true));
+        assert!(
+            !status_item_ready(false, true),
+            "no button to show anything in"
+        );
+        assert!(
+            !status_item_ready(true, false),
+            "an empty item would be a blank the person cannot see"
+        );
+        assert!(!status_item_ready(false, false));
+    }
+
+    #[test]
+    fn the_menu_is_rebuilt_only_when_the_rows_changed() {
+        let rows = vec![text("a"), text("b")];
+        assert!(menu_changed(None, &rows), "no menu yet");
+        assert!(!menu_changed(Some(&rows), &rows), "the same rows");
+        assert!(menu_changed(Some(&rows), &[text("a"), text("c")]));
+        assert!(menu_changed(Some(&rows), &[text("a")]));
+        assert!(!menu_changed(Some(&[]), &[]), "an empty panel stays empty");
     }
 }

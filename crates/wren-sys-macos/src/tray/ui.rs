@@ -33,8 +33,8 @@ use objc2_foundation::{
 use wren_core::art::{Style, mark};
 use wren_core::driver::Msg;
 use wren_core::macos_tray::{
-    ICON_SIDE, IconPlan, Mailbox, MenuAction, Placement, WorkspaceNote, icon_plan, icon_state,
-    menu_items, workspace_reaction,
+    ICON_SIDE, IconPlan, IconReport, Mailbox, MenuAction, Placement, WorkspaceNote, icon_plan,
+    icon_state, menu_changed, menu_items, status_item_ready, workspace_reaction,
 };
 use wren_core::panel::Row;
 use wren_core::tray::{Choice, choose};
@@ -194,6 +194,8 @@ struct State {
     stop_sent_at: Option<Instant>,
     /// Whether the driver has been told to stop.
     stop_sent: bool,
+    /// What the driver was last told about the icon being added.
+    report: IconReport,
 }
 
 define_class!(
@@ -271,7 +273,10 @@ impl Target {
     }
 
     /// Shows the status item with its menu and picture, or removes it. The status item is made the
-    /// first time the icon is wanted; the driver is told then that it was added.
+    /// first time the icon is wanted, and the driver is told whether it was added, once per change
+    /// (a removal is told as not added, as the Windows tray tells it). The menu is made again only
+    /// when the rows changed. An item that cannot be made ready (no button, no picture) is taken
+    /// down and reported as not added, and the next command tries again (design 4.2, 4.4).
     fn apply_icon(&self, rows: Option<Vec<Row>>) {
         let mtm = self.mtm();
         let ivars = self.ivars();
@@ -283,33 +288,45 @@ impl Target {
                 }
                 state.rows.clear();
                 state.last_sent = None;
+                if let Some(msg) = state.report.note(false) {
+                    let _ = ivars.to_driver.send(msg);
+                }
             }
             IconPlan::Show {
                 tooltip,
                 accessible,
             } => {
                 let rows = rows.unwrap_or_default();
-                let added_now = state.item.is_none();
-                if added_now {
-                    state.item = Some(
-                        NSStatusBar::systemStatusBar()
-                            .statusItemWithLength(NSVariableStatusItemLength),
-                    );
-                }
-                if let Some(item) = state.item.as_ref() {
-                    if let Some(button) = item.button(mtm) {
-                        if let Some(picture) = picture(ICON_SIDE) {
-                            button.setImage(Some(&picture));
+                let fresh = state.item.is_none();
+                if fresh {
+                    let item = NSStatusBar::systemStatusBar()
+                        .statusItemWithLength(NSVariableStatusItemLength);
+                    let button = item.button(mtm);
+                    let picture = picture(ICON_SIDE);
+                    if !status_item_ready(button.is_some(), picture.is_some()) {
+                        NSStatusBar::systemStatusBar().removeStatusItem(&item);
+                        state.last_sent = None;
+                        if let Some(msg) = state.report.note(false) {
+                            let _ = ivars.to_driver.send(msg);
                         }
+                        return;
+                    }
+                    if let (Some(button), Some(picture)) = (button, picture) {
+                        button.setImage(Some(&picture));
                         button.setToolTip(Some(&NSString::from_str(&tooltip)));
                         button.setAccessibilityLabel(Some(&NSString::from_str(&accessible)));
                     }
-                    let menu = self.build_menu(&rows);
-                    item.setMenu(Some(&menu));
+                    state.item = Some(item);
                 }
-                state.rows = rows;
-                if added_now {
-                    let _ = ivars.to_driver.send(Msg::IconAdded(state.item.is_some()));
+                if fresh || menu_changed(Some(&state.rows), &rows) {
+                    let menu = self.build_menu(&rows);
+                    if let Some(item) = state.item.as_ref() {
+                        item.setMenu(Some(&menu));
+                    }
+                    state.rows = rows;
+                }
+                if let Some(msg) = state.report.note(true) {
+                    let _ = ivars.to_driver.send(msg);
                 }
             }
         }

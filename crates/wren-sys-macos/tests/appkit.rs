@@ -71,12 +71,14 @@ mod on_macos {
                 url: "https://xdr.example.test/monitoring".to_owned(),
             },
         ];
-        ui.send(UiCmd::Icon(Some(rows)));
+        ui.send(UiCmd::Icon(Some(rows.clone())));
         // The first icon adds the status item and tells the driver so.
         match expect(from_ui, "the icon added", &mut placed)? {
             Msg::IconAdded(true) => {}
             other => return Err(format!("the first message was {other:?}")),
         }
+        // The same rows again (the driver sends them at every step) are not told as a second add.
+        ui.send(UiCmd::Icon(Some(rows)));
         // The ping is answered on the main thread, through the hand-over.
         ui.send(UiCmd::Ping);
         match expect(from_ui, "the ping answer", &mut placed)? {
@@ -95,6 +97,11 @@ mod on_macos {
         }
         // Removing the icon; the acknowledgement that ends the run is sent by the caller.
         ui.send(UiCmd::Icon(None));
+        // A removal is told as "not added", as the Windows tray tells it.
+        match expect(from_ui, "the removal told", &mut placed)? {
+            Msg::IconAdded(false) => {}
+            other => return Err(format!("the answer to the removal was {other:?}")),
+        }
         Ok(format!(
             "placement {placed_word}; the status item, the menu, the ping, the no-bundle balloon answer and the stop"
         ))
