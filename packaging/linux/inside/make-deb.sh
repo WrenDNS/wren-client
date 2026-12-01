@@ -11,6 +11,20 @@ set -eu
 
 : "${VERSION:?set VERSION}" "${MAINTAINER:?set MAINTAINER}" "${SOURCE_DATE_EPOCH:?set SOURCE_DATE_EPOCH}"
 
+# The value is written into the package's own description of itself (the deb control file, the rpm
+# spec). A new line there would be a field of its own, and a percent sign starts an rpm macro, which
+# can run a command. So the value is one line of printing characters with no percent sign.
+if [ "$(printf '%s' "$MAINTAINER" | LC_ALL=C tr -d '[:cntrl:]%')" != "$MAINTAINER" ]; then
+  echo "the maintainer value must be one line, with no control character and no percent sign" >&2
+  exit 64
+fi
+case "$VERSION" in
+  *[!0-9.]* | .* | *. | *..*)
+    echo "the version must be digits and dots, for example 1.2.3" >&2
+    exit 64
+    ;;
+esac
+
 ARCH=amd64
 SRC=/src/packaging/linux
 STAGE=/work/stage

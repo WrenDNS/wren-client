@@ -51,6 +51,29 @@ for file in "$OUT/$V_OLD"/*.rpm "$OUT/$V_OLD"/*.deb; do
   fi
 done
 
+note "the build refuses a maintainer value that could add lines or run a macro"
+# The value goes into the deb control file and the rpm spec. A new line would add a field of its
+# own (Pre-Depends, Essential), and a percent sign starts an rpm macro, which can run a command.
+REFUSE=${OUT}-refuse
+refused() {
+  rm -rf "$REFUSE"
+  mkdir -p "$REFUSE"
+  cp -r "$OUT/work" "$REFUSE/"
+  if WREN_PKG_OUT=$REFUSE WREN_PKG_SKIP_BUILD=1 WREN_PKG_MAINTAINER=$2 "$BUILD" "$V_OLD" >/dev/null 2>&1; then
+    echo "FAIL: the build took a maintainer value with $1"
+    failures=$((failures + 1))
+  elif [ -n "$(find "$REFUSE" -name '*.deb' -o -name '*.rpm' -o -name 'made-by-*')" ]; then
+    echo "FAIL: the build left a file for a maintainer value with $1"
+    failures=$((failures + 1))
+  else
+    echo "PASS: the build refuses a maintainer value with $1"
+  fi
+}
+refused "a new line" $'Packaging test <packaging-test@example.invalid>
+Essential: yes'
+refused "a percent sign" 'Packaging test %(touch /out/made-by-macro) <packaging-test@example.invalid>'
+rm -rf "$REFUSE"
+
 note "build $V_NEW (the same program, a higher version)"
 WREN_PKG_SKIP_BUILD=1 "$BUILD" "$V_NEW" >/dev/null || { echo "build of $V_NEW failed"; exit 1; }
 

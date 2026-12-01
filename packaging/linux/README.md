@@ -30,6 +30,9 @@ WREN_PKG_MAINTAINER='<the Maintainer value the owner gives>' packaging/linux/bui
 
 - `<version>` and `WREN_PKG_MAINTAINER` have no default. The version policy and the maintainer
   value are the owner's.
+- The maintainer value is one line with no control character and no percent sign: it goes into the
+  deb control file and the rpm spec, where a new line is a field and a percent sign starts a macro.
+  The build refuses any other value.
 - The output is `dist/linux/<version>/wren_<version>_amd64.unsigned.deb`,
   `dist/linux/<version>/wren-<version>-1.x86_64.unsigned.rpm` and `SHA256SUMS`. `dist/` is not in git.
 - Each step runs in a pinned container: `rust:1.99.0-slim-bookworm` (the program, glibc 2.36, older
@@ -72,7 +75,8 @@ users' processes, which root on a real computer may do and root in a default con
 
 One test starts a process in a mount namespace of its own, where `/usr/bin/wren` is another file,
 and checks that a removal does not signal it. For that the containers also get
-`--cap-add=SYS_ADMIN` and `--security-opt apparmor=unconfined`.
+`--cap-add=SYS_ADMIN` and `--security-opt apparmor=unconfined`. Another test checks that the build
+refuses a maintainer value with a new line or a percent sign.
 
 The rpm marks `/usr/share/doc/wren/copyright` as `%license`, so a system that installs with
 `tsflags=nodocs` (the Fedora container image does) still gets the file at the path of design 7.3.

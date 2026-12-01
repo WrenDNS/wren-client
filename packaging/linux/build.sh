@@ -9,6 +9,7 @@
 # Environment:
 #   WREN_PKG_MAINTAINER   the deb Maintainer and the rpm Packager value. No default: the owner
 #                         gives it. Never a real person's name or address in this repository.
+#                         One line, with no control character and no percent sign.
 #   WREN_PKG_OUT          output folder. Default: <repository>/dist/linux (not in git).
 #   WREN_PKG_SKIP_BUILD   1 to reuse the program and icons in <output>/work (no cargo run).
 #
@@ -28,6 +29,13 @@ if ! [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
   exit 64
 fi
 : "${WREN_PKG_MAINTAINER:?set WREN_PKG_MAINTAINER to the Maintainer value (the owner gives it)}"
+# One line, no control character, no percent sign: the value goes into the deb control file and the
+# rpm spec, where a new line is a field of its own and a percent sign starts a macro. The scripts
+# that write those files check it again (packaging/linux/inside).
+if [ "$(printf '%s' "$WREN_PKG_MAINTAINER" | LC_ALL=C tr -d '[:cntrl:]%')" != "$WREN_PKG_MAINTAINER" ]; then
+  echo "WREN_PKG_MAINTAINER must be one line, with no control character and no percent sign" >&2
+  exit 64
+fi
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=${WREN_PKG_OUT:-$ROOT/dist/linux}
