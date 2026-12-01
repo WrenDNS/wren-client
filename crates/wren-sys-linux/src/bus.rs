@@ -46,6 +46,20 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// for a call, answered with an error at once, so memory does not grow with what a peer sends.
 pub const MAX_QUEUE: usize = 64;
 
+/// The largest message (header included) that is kept for the tray's loop, as a call or a signal.
+/// The calls the tray serves and the signals it asks for are far smaller; a larger one is answered
+/// with an error (a call) or dropped (a signal), so the queues hold at most [`MAX_QUEUE`] times
+/// this much, not [`wren_core::dbus::MAX_MESSAGE`] times.
+pub const MAX_KEPT: usize = 64 * 1024;
+
+/// The flag of a method call whose sender wants no reply (`NO_REPLY_EXPECTED`). No reply or error
+/// reply is sent for such a call.
+const NO_REPLY_EXPECTED: u8 = 0x1;
+
+/// How long a message may stay partial while the bus sends nothing more. A bus that stops in the
+/// middle of a message is as lost as one that closes.
+pub const STALL_LIMIT: Duration = Duration::from_secs(2);
+
 const BUS_NAME: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
 const BUS_IFACE: &str = "org.freedesktop.DBus";
@@ -67,6 +81,9 @@ pub struct Bus {
     calls: VecDeque<Message>,
     /// Signals this connection is subscribed to, not yet taken.
     signals: VecDeque<Message>,
+    /// When bytes last came in from the bus. A message that stays partial for [`STALL_LIMIT`] after
+    /// this loses the connection.
+    progress: Instant,
     /// Set when the connection can carry no more messages: the bus closed it, sent bytes that are
     /// no message, or took only part of a message within the deadline.
     lost: bool,
@@ -129,7 +146,7 @@ impl Bus {
     fn open(addr: SocketAddr, own_user: bool) -> Result<Self, BusError> {
         let (done, wait) = mpsc::channel();
         thread::spawn(move || {
-            let _ = done.send(handshake(&addr, own_user));
+            let _ = done.send(handshake(&addr, own_user, CONNECT_TIMEOUT));
         });
         wait.recv_timeout(CONNECT_TIMEOUT)
             .map_err(|_| BusError("bus-connect"))?
@@ -221,6 +238,9 @@ impl Bus {
     /// Sends the answer with the given values to a method call. A reply that cannot be built or
     /// written is dropped: the caller of the call then times out, and nothing else depends on it.
     pub fn reply(&mut self, call: &Message, values: &[Value]) {
+        if call.flags & NO_REPLY_EXPECTED != 0 {
+            return;
+        }
         let reply = Message::reply_to(call, values.to_vec());
         self.send_best_effort(reply);
     }
@@ -229,6 +249,9 @@ impl Bus {
     /// (for example `org.freedesktop.DBus.Error.UnknownMethod`). The caller of the call gets the
     /// error at once; nothing waits for it.
     pub fn reply_error(&mut self, call: &Message, name: &str) {
+        if call.flags & NO_REPLY_EXPECTED != 0 {
+            return;
+        }
         let reply = Message::error_to(call, name, "the tray does not serve this call");
         self.send_best_effort(reply);
     }
@@ -327,6 +350,7 @@ impl Bus {
                 if let Some(bytes) = chunk.get(..count) {
                     self.inbuf.extend_from_slice(bytes);
                 }
+                self.progress = Instant::now();
                 self.parse();
             }
             Err(error)
@@ -335,7 +359,12 @@ impl Bus {
                     io::ErrorKind::WouldBlock
                         | io::ErrorKind::TimedOut
                         | io::ErrorKind::Interrupted
-                ) => {}
+                ) =>
+            {
+                if !self.inbuf.is_empty() && self.progress.elapsed() > STALL_LIMIT {
+                    self.lost_now();
+                }
+            }
             Err(_) => self.lost = true,
         }
     }
@@ -353,7 +382,7 @@ impl Bus {
             }
             let frame: Vec<u8> = self.inbuf.drain(..total).collect();
             match Message::decode(&frame) {
-                Ok(msg) => self.route(msg),
+                Ok(msg) => self.route(msg, total),
                 Err(_) => self.lost_now(),
             }
         }
@@ -365,8 +394,8 @@ impl Bus {
     }
 
     /// Routes one message. A reply is kept only for the call that waits for it; any other reply is
-    /// dropped. Calls and signals are queued up to [`MAX_QUEUE`].
-    fn route(&mut self, msg: Message) {
+    /// dropped. Calls and signals of at most [`MAX_KEPT`] bytes are queued up to [`MAX_QUEUE`].
+    fn route(&mut self, msg: Message, size: usize) {
         match msg.kind {
             Kind::MethodReturn | Kind::Error => {
                 if self.awaited.is_some()
@@ -377,9 +406,12 @@ impl Bus {
                 }
             }
             Kind::MethodCall => {
-                if self.calls.len() < MAX_QUEUE {
+                if self.calls.len() < MAX_QUEUE && size <= MAX_KEPT {
                     self.calls.push_back(msg);
                 } else {
+                    if msg.flags & NO_REPLY_EXPECTED != 0 {
+                        return;
+                    }
                     let refused = Message::error_to(
                         &msg,
                         "org.freedesktop.DBus.Error.LimitsExceeded",
@@ -389,7 +421,7 @@ impl Bus {
                 }
             }
             Kind::Signal => {
-                if self.signals.len() < MAX_QUEUE {
+                if self.signals.len() < MAX_QUEUE && size <= MAX_KEPT {
                     self.signals.push_back(msg);
                 }
             }
@@ -398,17 +430,16 @@ impl Bus {
 }
 
 /// Connects to `addr`, authenticates with the user's own id (the bus must be this user's when
-/// `own_user`), and sends the hello. Every step has its own deadline of [`CONNECT_TIMEOUT`].
-fn handshake(addr: &SocketAddr, own_user: bool) -> Result<Bus, BusError> {
+/// `own_user`), and sends the hello. The conversation of the authentication has `limit` in all, not
+/// per read, so a peer that sends one byte at a time cannot keep the thread; the hello has the
+/// deadline of a call.
+fn handshake(addr: &SocketAddr, own_user: bool, limit: Duration) -> Result<Bus, BusError> {
+    let deadline = Instant::now() + limit;
     let mut stream = UnixStream::connect_addr(addr).map_err(|_| BusError("bus-connect"))?;
-    stream
-        .set_read_timeout(Some(CONNECT_TIMEOUT))
-        .and_then(|()| stream.set_write_timeout(Some(CONNECT_TIMEOUT)))
-        .map_err(|_| BusError("bus-socket"))?;
     if own_user && !bus_peer_ok(peer_uid(stream.as_raw_fd()), effective_uid()) {
         return Err(BusError("bus-owner"));
     }
-    authenticate(&mut stream, effective_uid())?;
+    authenticate(&mut stream, effective_uid(), deadline)?;
     let mut bus = Bus {
         stream,
         inbuf: Vec::new(),
@@ -417,6 +448,7 @@ fn handshake(addr: &SocketAddr, own_user: bool) -> Result<Bus, BusError> {
         answer: None,
         calls: VecDeque::new(),
         signals: VecDeque::new(),
+        progress: Instant::now(),
         lost: false,
     };
     bus.call(BUS_NAME, BUS_PATH, BUS_IFACE, "Hello", &[])?;
@@ -424,12 +456,14 @@ fn handshake(addr: &SocketAddr, own_user: bool) -> Result<Bus, BusError> {
 }
 
 /// The authentication conversation: the EXTERNAL mechanism with the user id, one line at a time
-/// (every line is bounded), then BEGIN. Nothing after `OK` is read, so no message is consumed.
-fn authenticate(stream: &mut UnixStream, uid: u32) -> Result<(), BusError> {
+/// (every line is bounded), then BEGIN, all within `deadline`. Nothing after `OK` is read, so no
+/// message is consumed.
+fn authenticate(stream: &mut UnixStream, uid: u32, deadline: Instant) -> Result<(), BusError> {
+    set_timeouts(stream, deadline)?;
     stream
         .write_all(&sasl::auth_external_line(uid))
         .map_err(|_| BusError("bus-auth"))?;
-    let line = read_line(stream)?;
+    let line = read_line(stream, deadline)?;
     match sasl::parse_line(&line) {
         Ok(ServerLine::Ok(_)) => {}
         _ => return Err(BusError("bus-auth")),
@@ -439,14 +473,29 @@ fn authenticate(stream: &mut UnixStream, uid: u32) -> Result<(), BusError> {
         .map_err(|_| BusError("bus-auth"))
 }
 
-/// Reads one line, one byte at a time so that nothing past it is taken, up to the line limit.
-fn read_line(stream: &mut UnixStream) -> Result<Vec<u8>, BusError> {
+/// Sets the read and write deadlines of a socket to what is left until `deadline`. Fails when
+/// nothing is left.
+fn set_timeouts(stream: &UnixStream, deadline: Instant) -> Result<(), BusError> {
+    let left = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or(BusError("bus-auth"))?;
+    stream
+        .set_read_timeout(Some(left))
+        .and_then(|()| stream.set_write_timeout(Some(left)))
+        .map_err(|_| BusError("bus-socket"))
+}
+
+/// Reads one line, one byte at a time so that nothing past it is taken, up to the line limit and
+/// up to `deadline` for the whole line.
+fn read_line(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, BusError> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
         if line.len() > sasl::MAX_LINE {
             return Err(BusError("bus-auth"));
         }
+        set_timeouts(stream, deadline)?;
         stream
             .read_exact(&mut byte)
             .map_err(|_| BusError("bus-auth"))?;
@@ -610,9 +659,9 @@ mod tests {
             let Ok((mut conn, _)) = listener.accept() else {
                 return;
             };
-            let _ = read_line(&mut conn);
+            let _ = read_line(&mut conn, Instant::now() + Duration::from_secs(5));
             let _ = conn.write_all(b"OK 0123456789abcdef0123456789abcdef\r\n");
-            let _ = read_line(&mut conn);
+            let _ = read_line(&mut conn, Instant::now() + Duration::from_secs(5));
             let Ok(hello) = read_message(&mut conn) else {
                 return;
             };
@@ -859,6 +908,213 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_that_trickles_the_authentication_is_cut_at_the_deadline() {
+        let dir = std::env::temp_dir().join(format!("wren-trickle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a folder for the test");
+        let socket = dir.join("bus");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("a unix socket");
+        thread::spawn(move || {
+            let Ok((mut conn, _)) = listener.accept() else {
+                return;
+            };
+            // One byte every 100 ms and never a line end: each read alone would not time out.
+            for _ in 0..40 {
+                if conn.write_all(b"x").is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let addr = SocketAddr::from_pathname(&socket).expect("an address");
+        let (done, wait) = mpsc::channel();
+        let started = Instant::now();
+        thread::spawn(move || {
+            let _ = done.send(handshake(&addr, false, Duration::from_millis(800)).err());
+        });
+        let outcome = wait.recv_timeout(Duration::from_secs(10));
+        assert_eq!(
+            outcome,
+            Ok(Some(BusError("bus-auth"))),
+            "the conversation is refused at its deadline"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "the whole conversation has the deadline, not each read: {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_message_that_stays_partial_loses_the_connection() {
+        let (dir, socket) = fake_bus("partial", |mut conn| {
+            // The header of a signal with a 100 byte body, and 10 bytes of the body. Then nothing.
+            let mut part = vec![b'l', 4, 0, 1];
+            part.extend_from_slice(&100u32.to_le_bytes());
+            part.extend_from_slice(&5u32.to_le_bytes());
+            part.extend_from_slice(&0u32.to_le_bytes());
+            part.extend_from_slice(&[0u8; 10]);
+            let _ = conn.write_all(&part);
+            thread::sleep(Duration::from_secs(8));
+        });
+        let mut bus = Bus::connect(Some(&socket)).expect("connects to the fake bus");
+        let started = Instant::now();
+        while !bus.is_lost() && started.elapsed() < Duration::from_secs(6) {
+            bus.pump(Duration::from_millis(20));
+        }
+        assert!(
+            bus.is_lost(),
+            "a bus that stops in the middle of a message is lost"
+        );
+        assert!(
+            started.elapsed() >= STALL_LIMIT,
+            "a slow message is given its time"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_message_that_arrives_in_slow_pieces_is_not_a_stall() {
+        let (dir, socket) = fake_bus("slow", |mut conn| {
+            let mut signal = Message::signal("/a", "org.a.B", "C", vec![Value::Uint32(7)]);
+            signal.serial = 9;
+            let bytes = signal.encode().expect("a signal");
+            // A byte every 40 ms: longer in all than the stall limit, never idle for it.
+            for byte in bytes {
+                if conn.write_all(&[byte]).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            thread::sleep(Duration::from_secs(2));
+        });
+        let mut bus = Bus::connect(Some(&socket)).expect("connects to the fake bus");
+        let started = Instant::now();
+        let mut heard = false;
+        while !heard && started.elapsed() < Duration::from_secs(20) && !bus.is_lost() {
+            bus.pump(Duration::from_millis(20));
+            heard = bus.next_signal().is_some();
+        }
+        assert!(heard, "a message in slow pieces arrives whole");
+        assert!(!bus.is_lost());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_call_that_wants_no_reply_gets_none_and_the_next_call_gets_its_answer() {
+        let (tx, rx) = mpsc::channel();
+        let (dir, socket) = fake_bus("noreply", move |mut conn| {
+            let mut quiet = Message::call("org.a.B", "/x", "org.a.B", "Quiet", Vec::new());
+            quiet.flags = NO_REPLY_EXPECTED;
+            quiet.serial = 7;
+            let mut loud = Message::call("org.a.B", "/x", "org.a.B", "Loud", Vec::new());
+            loud.serial = 8;
+            for call in [&quiet, &loud] {
+                if let Ok(bytes) = call.encode() {
+                    let _ = conn.write_all(&bytes);
+                }
+            }
+            // The first message the client sends after the hello is the answer to serial 8: none
+            // was sent for serial 7.
+            let first = read_message(&mut conn).ok();
+            let _ = tx.send(first.and_then(|message| message.reply_serial));
+            thread::sleep(Duration::from_millis(500));
+        });
+        let mut bus = Bus::connect(Some(&socket)).expect("connects to the fake bus");
+        let started = Instant::now();
+        let mut calls = Vec::new();
+        while calls.len() < 2 && started.elapsed() < Duration::from_secs(5) {
+            bus.pump(Duration::from_millis(20));
+            while let Some(call) = bus.next_call() {
+                calls.push(call);
+            }
+        }
+        assert_eq!(calls.len(), 2, "both calls arrive");
+        for call in &calls {
+            bus.reply(call, &[]);
+            bus.reply_error(call, "org.freedesktop.DBus.Error.UnknownMethod");
+        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(Some(8)),
+            "an answer is sent for the call that wants one only"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn calls_past_the_queue_or_the_size_kept_get_an_error_reply_and_are_not_queued() {
+        let (tx, rx) = mpsc::channel();
+        let (dir, socket) = fake_bus("limits", move |mut conn| {
+            // One call of 100 KiB, then MAX_QUEUE + 5 small ones: the big one and the last five
+            // are refused.
+            let mut big = Message::call(
+                "org.a.B",
+                "/x",
+                "org.a.B",
+                "Big",
+                vec![Value::string(&"x".repeat(100 * 1024))],
+            );
+            big.serial = 100;
+            let mut all = vec![big];
+            for serial in 0..(MAX_QUEUE + 5) {
+                let mut small = Message::call("org.a.B", "/x", "org.a.B", "Small", Vec::new());
+                small.serial = 200 + u32::try_from(serial).unwrap_or(0);
+                all.push(small);
+            }
+            for call in &all {
+                if let Ok(bytes) = call.encode() {
+                    let _ = conn.write_all(&bytes);
+                }
+            }
+            // The refusals are the only messages the client sends: six of them.
+            let mut refused = Vec::new();
+            for _ in 0..6 {
+                match read_message(&mut conn) {
+                    Ok(message) => refused.push((message.reply_serial, message.error_name)),
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(refused);
+            thread::sleep(Duration::from_millis(500));
+        });
+        let mut bus = Bus::connect(Some(&socket)).expect("connects to the fake bus");
+        let started = Instant::now();
+        while bus.calls.len() < MAX_QUEUE && started.elapsed() < Duration::from_secs(5) {
+            bus.pump(Duration::from_millis(20));
+        }
+        // Nothing is taken: the queue is full when the last five arrive.
+        let limit = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < limit {
+            bus.pump(Duration::from_millis(20));
+        }
+        assert_eq!(bus.calls.len(), MAX_QUEUE, "the queue holds what it may");
+        assert!(
+            bus.calls
+                .iter()
+                .all(|call| call.member.as_deref() == Some("Small")),
+            "the call over the size kept is not queued"
+        );
+        let refused = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the refusals");
+        let name = Some("org.freedesktop.DBus.Error.LimitsExceeded".to_owned());
+        let mut serials: Vec<Option<u32>> = refused.iter().map(|(serial, _)| *serial).collect();
+        serials.sort();
+        let expected: Vec<Option<u32>> = std::iter::once(100u32)
+            .chain((MAX_QUEUE as u32 + 200)..(MAX_QUEUE as u32 + 205))
+            .map(Some)
+            .collect();
+        assert_eq!(
+            serials, expected,
+            "the big call and the five past the queue"
+        );
+        assert!(refused.iter().all(|(_, error)| *error == name));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_abstract_address_is_reached_through_the_linux_namespace() {
         use std::os::linux::net::SocketAddrExt;
         let name = format!("wren-abstract-{}", std::process::id());
@@ -868,9 +1124,9 @@ mod tests {
             let Ok((mut conn, _)) = listener.accept() else {
                 return;
             };
-            let _ = read_line(&mut conn);
+            let _ = read_line(&mut conn, Instant::now() + Duration::from_secs(5));
             let _ = conn.write_all(b"OK 0123456789abcdef0123456789abcdef\r\n");
-            let _ = read_line(&mut conn);
+            let _ = read_line(&mut conn, Instant::now() + Duration::from_secs(5));
             if let Ok(hello) = read_message(&mut conn) {
                 let mut answer = Message::reply_to(&hello, Vec::new());
                 answer.serial = 1;
