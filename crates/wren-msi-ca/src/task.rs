@@ -12,6 +12,8 @@
 
 use std::ffi::c_void;
 
+use crate::Failure;
+
 use windows_sys::Win32::Foundation::{SysAllocStringLen, SysFreeString};
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -152,12 +154,12 @@ impl Drop for Object {
 struct OwnedBstr(Bstr);
 
 impl OwnedBstr {
-    fn new(text: &str) -> Result<Self, ()> {
+    fn new(text: &str) -> Result<Self, Failure> {
         let wide: Vec<u16> = text.encode_utf16().collect();
         // SAFETY: the pointer and length describe the wide characters just made.
         let bstr = unsafe { SysAllocStringLen(wide.as_ptr(), wide.len() as u32) };
         if bstr.is_null() {
-            Err(())
+            Err(Failure::at(line!(), 0))
         } else {
             Ok(Self(bstr))
         }
@@ -175,13 +177,13 @@ impl Drop for OwnedBstr {
 struct ComApartment(bool);
 
 impl ComApartment {
-    fn enter() -> Result<Self, ()> {
+    fn enter() -> Result<Self, Failure> {
         // SAFETY: no arguments but the mode; a null reserved pointer is required.
         let status = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
         match status {
             S_OK | S_FALSE => Ok(Self(true)),
             RPC_E_CHANGED_MODE => Ok(Self(false)),
-            _ => Err(()),
+            _ => Err(Failure::at(line!(), 0)),
         }
     }
 }
@@ -196,7 +198,7 @@ impl Drop for ComApartment {
 }
 
 /// The Task Scheduler service, connected to this computer.
-fn service() -> Result<Object, ()> {
+fn service() -> Result<Object, Failure> {
     let mut raw: *mut c_void = std::ptr::null_mut();
     // SAFETY: the CLSID and IID are valid for the call; the out pointer is written on success.
     let status = unsafe {
@@ -209,7 +211,7 @@ fn service() -> Result<Object, ()> {
         )
     };
     if status != S_OK || raw.is_null() {
-        return Err(());
+        return Err(Failure::at(line!(), i64::from(status)));
     }
     let service = Object(raw);
     // SAFETY: slot 10 of ITaskService is Connect, which takes four VARIANTs by pointer.
@@ -218,13 +220,13 @@ fn service() -> Result<Object, ()> {
     // SAFETY: the object is live and the arguments are empty variants: the local computer.
     let status = unsafe { connect(service.this(), &EMPTY, &EMPTY, &EMPTY, &EMPTY) };
     if status != S_OK {
-        return Err(());
+        return Err(Failure::at(line!(), i64::from(status)));
     }
     Ok(service)
 }
 
 /// The folder of a path inside the service. `None` when the folder does not exist.
-fn get_folder(service: &Object, path: &str) -> Result<Option<Object>, ()> {
+fn get_folder(service: &Object, path: &str) -> Result<Option<Object>, Failure> {
     let path = OwnedBstr::new(path)?;
     let mut raw: *mut c_void = std::ptr::null_mut();
     // SAFETY: slot 7 of ITaskService is GetFolder; the BSTR and out pointer are valid.
@@ -234,16 +236,16 @@ fn get_folder(service: &Object, path: &str) -> Result<Option<Object>, ()> {
     match status {
         S_OK if !raw.is_null() => Ok(Some(Object(raw))),
         HRESULT_FILE_NOT_FOUND | HRESULT_PATH_NOT_FOUND => Ok(None),
-        _ => Err(()),
+        _ => Err(Failure::at(line!(), 0)),
     }
 }
 
 /// The folder `\Wren`, made under the root when it is not there yet.
-fn wren_folder(service: &Object) -> Result<Object, ()> {
+fn wren_folder(service: &Object) -> Result<Object, Failure> {
     if let Some(folder) = get_folder(service, &format!("\\{FOLDER}"))? {
         return Ok(folder);
     }
-    let root = get_folder(service, "\\")?.ok_or(())?;
+    let root = get_folder(service, "\\")?.ok_or(Failure::at(line!(), 0))?;
     let name = OwnedBstr::new(FOLDER)?;
     let sddl = OwnedBstr::new(SDDL)?;
     let mut raw: *mut c_void = std::ptr::null_mut();
@@ -252,19 +254,23 @@ fn wren_folder(service: &Object) -> Result<Object, ()> {
         unsafe { std::mem::transmute::<usize, CreateFolderFn>(slot(root.this(), 11)) };
     let status = unsafe { create(root.this(), name.0, &bstr_variant(sddl.0), &mut raw) };
     if status != S_OK || raw.is_null() {
-        return Err(());
+        return Err(Failure::at(line!(), i64::from(status)));
     }
     Ok(Object(raw))
 }
 
 /// The task's program path, checked before it goes into a task: an absolute path to `wren.exe`
 /// in a `Wren` folder (design 6). The installer passes it; nothing else reaches the task.
-fn checked_program(path: &str) -> Result<&str, ()> {
+fn checked_program(path: &str) -> Result<&str, Failure> {
     let ok = path.len() > PROGRAM_TAIL.len()
         && path.ends_with(PROGRAM_TAIL)
         && path.as_bytes()[1] == b':'
         && !path.contains(['"', '<', '>', '&', '\n', '\r']);
-    if ok { Ok(path) } else { Err(()) }
+    if ok {
+        Ok(path)
+    } else {
+        Err(Failure::at(line!(), 0))
+    }
 }
 
 /// The task definition (design 5.1): at log on of any user, the group Users with the least
@@ -296,7 +302,7 @@ fn task_xml(program: &str) -> String {
 }
 
 /// Makes or replaces `\Wren\Tray` for the program at `data` (design 5.1 and 7.1).
-pub fn register(data: &str) -> Result<(), ()> {
+pub fn register(data: &str) -> Result<(), Failure> {
     let program = checked_program(data)?;
     let xml = OwnedBstr::new(&task_xml(program))?;
     let path = OwnedBstr::new(TASK)?;
@@ -322,32 +328,32 @@ pub fn register(data: &str) -> Result<(), ()> {
         )
     };
     if status != S_OK {
-        return Err(());
+        return Err(Failure::at(line!(), i64::from(status)));
     }
     drop(Object(raw));
     Ok(())
 }
 
 /// Runs `\Wren\Tray` once, so a tray starts in each signed-in session (design 7.1, V27).
-pub fn start(data: &str) -> Result<(), ()> {
+pub fn start(data: &str) -> Result<(), Failure> {
     checked_program(data)?;
     let path = OwnedBstr::new(TASK)?;
     let _com = ComApartment::enter()?;
     let service = service()?;
-    let folder = get_folder(&service, &format!("\\{FOLDER}"))?.ok_or(())?;
+    let folder = get_folder(&service, &format!("\\{FOLDER}"))?.ok_or(Failure::at(line!(), 0))?;
     let mut task: *mut c_void = std::ptr::null_mut();
     // SAFETY: slot 13 of ITaskFolder is GetTask; the BSTR and out pointer are valid.
     let get_task: GetTaskFn =
         unsafe { std::mem::transmute::<usize, GetTaskFn>(slot(folder.this(), 13)) };
     if unsafe { get_task(folder.this(), path.0, &mut task) } != S_OK || task.is_null() {
-        return Err(());
+        return Err(Failure::at(line!(), 0));
     }
     let task = Object(task);
     let mut running: *mut c_void = std::ptr::null_mut();
     // SAFETY: slot 12 of IRegisteredTask is Run; an empty VARIANT means no parameters.
     let run: RunFn = unsafe { std::mem::transmute::<usize, RunFn>(slot(task.this(), 12)) };
     if unsafe { run(task.this(), &EMPTY, &mut running) } != S_OK {
-        return Err(());
+        return Err(Failure::at(line!(), 0));
     }
     drop(Object(running));
     Ok(())
@@ -358,7 +364,7 @@ pub fn start(data: &str) -> Result<(), ()> {
 ///
 /// The argument is ignored: the removal needs only the fixed name. It takes the same argument as
 /// the other actions so that the installer passes them alike.
-pub fn remove_ignoring_path(_data: &str) -> Result<(), ()> {
+pub fn remove_ignoring_path(_data: &str) -> Result<(), Failure> {
     let _com = ComApartment::enter()?;
     let service = service()?;
     let Some(folder) = get_folder(&service, &format!("\\{FOLDER}"))? else {
@@ -370,7 +376,7 @@ pub fn remove_ignoring_path(_data: &str) -> Result<(), ()> {
         unsafe { std::mem::transmute::<usize, DeleteFn>(slot(folder.this(), 15)) };
     let status = unsafe { delete_task(folder.this(), name.0, 0) };
     if status != S_OK && status != HRESULT_FILE_NOT_FOUND {
-        return Err(());
+        return Err(Failure::at(line!(), 0));
     }
     // SAFETY: slot 12 of ITaskFolder is DeleteFolder, called on the root for `\Wren`. A folder
     // that still holds a task fails, which is the safe result, so the status is not checked.

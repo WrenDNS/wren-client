@@ -13,6 +13,8 @@
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
+use crate::Failure;
+
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::System::Threading::NtOpenEvent;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree, UNICODE_STRING};
@@ -46,10 +48,10 @@ const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
 
 /// Stops the trays of `program`, the installed `wren.exe` (design 5.3). Fails when a tray is still
 /// running after the fallback.
-pub fn stop_all(program: &str) -> Result<(), ()> {
+pub fn stop_all(program: &str) -> Result<(), Failure> {
     let program = program.to_lowercase();
     if !program.ends_with("\\wren.exe") || !program.as_bytes().get(1).is_some_and(|b| *b == b':') {
-        return Err(());
+        return Err(Failure::at(line!(), 0));
     }
     if trays(&program)?.is_empty() {
         return Ok(());
@@ -76,11 +78,11 @@ pub fn stop_all(program: &str) -> Result<(), ()> {
             return Ok(());
         }
     }
-    Err(())
+    Err(Failure::at(line!(), 0))
 }
 
 /// Waits until no process of the program runs, up to `limit`. `Ok(true)` when none is left.
-fn wait_until_stopped(program: &str, limit: Duration) -> Result<bool, ()> {
+fn wait_until_stopped(program: &str, limit: Duration) -> Result<bool, Failure> {
     let start = Instant::now();
     loop {
         if trays(program)?.is_empty() {
@@ -95,11 +97,11 @@ fn wait_until_stopped(program: &str, limit: Duration) -> Result<bool, ()> {
 }
 
 /// The process ids whose image is `program` (lower case, as the caller passes it).
-fn trays(program: &str) -> Result<Vec<u32>, ()> {
+fn trays(program: &str) -> Result<Vec<u32>, Failure> {
     // SAFETY: a process snapshot with no process id: all processes. Closed below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot.is_null() || snapshot as isize == -1 {
-        return Err(());
+        return Err(Failure::at(line!(), 0));
     }
     let mut found = Vec::new();
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };

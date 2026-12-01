@@ -66,6 +66,12 @@ function Invoke-Msiexec([string[]]$Arguments, [string]$LogName) {
     $log = Join-Path $Work $LogName
     $all = @($Arguments) + @('/qn', '/norestart', '/l*v', $log)
     $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList $all -Wait -PassThru
+    if ($process.ExitCode -ne 0 -and (Test-Path -LiteralPath $log)) {
+        # The lines that say which action failed and why (the Wren actions log their own steps).
+        Write-Output "   msiexec $($Arguments -join ' ') exit $($process.ExitCode); log lines:"
+        Get-Content -LiteralPath $log | Select-String -Pattern 'Wren|Return value|1603|1605|1638|Error|error' |
+            Select-Object -First 60 | ForEach-Object { Write-Output ("   " + $_.Line) }
+    }
     return [pscustomobject]@{ Code = $process.ExitCode; Log = $log }
 }
 
@@ -261,10 +267,12 @@ try { Set-Content -LiteralPath 'C:\Program Files\Wren\probe.txt' -Value 'x' -Err
     $stdFolder = Join-Path $Work 'std'
     New-Item -ItemType Directory -Path $stdFolder -Force | Out-Null
     & icacls.exe $stdFolder /grant "$($script:Account):(OI)(CI)M" | Out-Null
-    $repairScript = "`$p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/fa', '$cached', '/qn', '/norestart', '/l*v', '$stdFolderepair-std.log') -Wait -PassThru`r`n`"REPAIR_EXIT:`$(`$p.ExitCode)`"`r`n"
+    $repairScript = "`$p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/fa', '$cached', '/qn', '/norestart', '/l*v', '$stdFolder
+epair-std.log') -Wait -PassThru`r`n`"REPAIR_EXIT:`$(`$p.ExitCode)`"`r`n"
     $rep = Invoke-AsStandardUser $repairScript 'repair-std'
     $repExit = @($rep.Lines | Where-Object { $_ -like 'REPAIR_EXIT:*' })
-    Add-Result 'repair started by a standard user' ($repExit.Count -eq 1 -and $repExit[0] -eq 'REPAIR_EXIT:0') "$($repExit -join ' ') (log $stdFolderepair-std.log)"
+    Add-Result 'repair started by a standard user' ($repExit.Count -eq 1 -and $repExit[0] -eq 'REPAIR_EXIT:0') "$($repExit -join ' ') (log $stdFolder
+epair-std.log)"
     $stdLog = Get-Content -LiteralPath (Join-Path $stdFolder 'repair-std.log') -ErrorAction SilentlyContinue
     $stdDoing = @($stdLog | Select-String -Pattern 'Doing action: Wren' | ForEach-Object { $_.Line.Trim() })
     Add-Result 'standard user repair ran no Wren custom action' ($stdDoing.Count -eq 0) "lines $($stdDoing.Count)"

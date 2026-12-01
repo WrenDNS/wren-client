@@ -19,21 +19,52 @@ mod trays;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+/// Why an action failed: the source line that gave up and the code it had (an HRESULT, a Win32
+/// code or 0). The installer's verbose log shows both, so a failure on a runner can be read.
+#[derive(Debug, Clone, Copy)]
+pub struct Failure {
+    pub line: u32,
+    pub code: i64,
+}
+
+impl Failure {
+    pub fn at(line: u32, code: i64) -> Self {
+        Self { line, code }
+    }
+}
+
 /// `ERROR_SUCCESS`: the action worked.
 const SUCCESS: u32 = 0;
 /// `ERROR_INSTALL_FAILURE`: the action failed, so the installer rolls back (design 7.1).
 const FAILURE: u32 = 1603;
 
 /// Runs one action with the program path from its CustomActionData. A panic is caught here: it
-/// must not cross the installer's call, and it fails the action instead.
-fn run(hinstall: u32, body: fn(&str) -> Result<(), ()>) -> u32 {
+/// must not cross the installer's call, and it fails the action instead. The outcome goes to the
+/// installer's verbose log, where a failure shows the line and the code that gave up.
+fn run(hinstall: u32, name: &str, body: fn(&str) -> Result<(), Failure>) -> u32 {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let data = msi::custom_action_data(hinstall)?;
         body(&data)
     }));
     match outcome {
-        Ok(Ok(())) => SUCCESS,
-        _ => FAILURE,
+        Ok(Ok(())) => {
+            msi::log(hinstall, &format!("{name}: done"));
+            SUCCESS
+        }
+        Ok(Err(failure)) => {
+            msi::log(
+                hinstall,
+                &format!(
+                    "{name}: failed at line {} with code 0x{:08X}",
+                    failure.line, failure.code as u32
+                ),
+            );
+            FAILURE
+        }
+        Err(_) => {
+            msi::log(hinstall, &format!("{name}: panicked"));
+            FAILURE
+        }
     }
 }
 
@@ -41,36 +72,36 @@ fn run(hinstall: u32, body: fn(&str) -> Result<(), ()>) -> u32 {
 /// 5.3). Used at install, upgrade and uninstall; skipped on a repair (design 7.1).
 #[unsafe(export_name = "WrenStopTrays")]
 pub extern "system" fn wren_stop_trays(hinstall: u32) -> u32 {
-    run(hinstall, trays::stop_all)
+    run(hinstall, "stop_all", trays::stop_all)
 }
 
 /// Deferred: make or replace the scheduled task `\Wren\Tray` (design 5.1, 6 and 7.1).
 #[unsafe(export_name = "WrenRegisterTask")]
 pub extern "system" fn wren_register_task(hinstall: u32) -> u32 {
-    run(hinstall, task::register)
+    run(hinstall, "register", task::register)
 }
 
 /// Deferred: start the task once, so a tray starts in each signed-in session (design 7.1, V27).
 /// Its rollback is [`wren_stop_trays`], which stops what this action started.
 #[unsafe(export_name = "WrenStartTask")]
 pub extern "system" fn wren_start_task(hinstall: u32) -> u32 {
-    run(hinstall, task::start)
+    run(hinstall, "start", task::start)
 }
 
 /// Rollback of a fresh install: remove the task the install made (design 7.1).
 #[unsafe(export_name = "WrenRollbackRegisterTask")]
 pub extern "system" fn wren_rollback_register_task(hinstall: u32) -> u32 {
-    run(hinstall, task::remove_ignoring_path)
+    run(hinstall, "remove_ignoring_path", task::remove_ignoring_path)
 }
 
 /// Deferred: remove the task on uninstall (design 7.1).
 #[unsafe(export_name = "WrenRemoveTask")]
 pub extern "system" fn wren_remove_task(hinstall: u32) -> u32 {
-    run(hinstall, task::remove_ignoring_path)
+    run(hinstall, "remove_ignoring_path", task::remove_ignoring_path)
 }
 
 /// Rollback of the uninstall: register the task again (design 7.1).
 #[unsafe(export_name = "WrenRollbackRemoveTask")]
 pub extern "system" fn wren_rollback_remove_task(hinstall: u32) -> u32 {
-    run(hinstall, task::register)
+    run(hinstall, "register", task::register)
 }
