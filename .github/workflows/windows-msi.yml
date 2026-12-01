@@ -105,6 +105,12 @@ jobs:
           $p = Start-Process -FilePath 'pwsh.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $wrapper) `
             -PassThru -WindowStyle Hidden -RedirectStandardInput $in -RedirectStandardOutput $out -RedirectStandardError $err
           $p.Id | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-pid.txt')
+          # A canary started the same way, to tell a stop of the runner's own from a stop by the test.
+          $canaryFile = Join-Path $env:RUNNER_TEMP 'install-tests-canary.txt'
+          $canaryCmd = "while (`$true) { Set-Content -LiteralPath '$canaryFile' -Value (Get-Date -Format 'HH:mm:ss.fff'); Start-Sleep -Seconds 1 }"
+          $c = Start-Process -FilePath 'pwsh.exe' -ArgumentList @('-NoProfile', '-Command', $canaryCmd) -PassThru -WindowStyle Hidden `
+            -RedirectStandardInput $in -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'canary-out.txt') -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'canary-err.txt')
+          $c.Id | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-canary-pid.txt')
           Write-Output "install tests started, process $($p.Id)"
 
       - name: Follow the install tests (limit 15 minutes)
@@ -141,6 +147,8 @@ jobs:
                       Select-Object -First 40 | ForEach-Object { Write-Output ("{0} [{1}] {2} {3}: {4}" -f $_.TimeCreated.ToString('HH:mm:ss'), $log, $_.Id, $_.ProviderName, (($_.Message -split "`r?`n" | Select-Object -First 4) -join ' | ')) }
                   } catch { Write-Output "event log $log : $($_.Exception.Message)" }
                 }
+                $cp = [int](Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-canary-pid.txt'))
+                Write-Output ("--- canary {0} alive: {1}; its last time stamp {2}; now {3}" -f $cp, [bool](Get-Process -Id $cp -ErrorAction SilentlyContinue), (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-canary.txt') -ErrorAction SilentlyContinue), (Get-Date -Format 'HH:mm:ss.fff'))
                 Write-Output '--- trace file of the test:'
                 Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-trace.txt') -ErrorAction SilentlyContinue | Select-Object -Last 15 | Write-Output
                 Write-Output '--- failed logons and ended test processes:'
