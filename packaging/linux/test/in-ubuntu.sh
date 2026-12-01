@@ -45,6 +45,7 @@ NEW=/dist/$V_NEW/wren_${V_NEW}_amd64.unsigned.deb
 run_suite "$V_OLD" "$V_NEW" "$OLD" "$NEW"
 run_script_matrix "$NEW"
 run_tamper_suite "$OLD" "$NEW"
+run_namespace_suite "$NEW"
 
 # lintian on the deb (design 12 step 9; the messages are kept in the report, none are hidden).
 say "== lintian on $V_NEW"

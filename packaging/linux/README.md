@@ -18,7 +18,9 @@ Both packages install exactly these files (`test/expected-files.txt`), all owned
 
 There is no service, no setuid file and no network use. The only script is the pre-removal step
 (`payload/pre-removal.sh`): on a real removal it sends SIGTERM to every process whose program,
-read from `/proc/<pid>/exe`, is `/usr/bin/wren`. An upgrade runs nothing.
+read from `/proc/<pid>/exe`, is `/usr/bin/wren`. An upgrade runs nothing. The signal goes only to
+processes in the script's own mount namespace: a process in a container or a sandbox has a
+`/usr/bin/wren` of its own, which reads the same from outside and may be any file.
 
 ## Build
 
@@ -67,6 +69,10 @@ The tests also run the pre-removal script with every argument that is not a real
 ordinary user, and check that an upgrade puts back an autostart entry that an administrator edited
 or deleted. The containers get `--cap-add=SYS_PTRACE`: the script reads `/proc/<pid>/exe` of other
 users' processes, which root on a real computer may do and root in a default container may not.
+
+One test starts a process in a mount namespace of its own, where `/usr/bin/wren` is another file,
+and checks that a removal does not signal it. For that the containers also get
+`--cap-add=SYS_ADMIN` and `--security-opt apparmor=unconfined`.
 
 The rpm marks `/usr/share/doc/wren/copyright` as `%license`, so a system that installs with
 `tsflags=nodocs` (the Fedora container image does) still gets the file at the path of design 7.3.

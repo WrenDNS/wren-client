@@ -13,21 +13,32 @@
 # read from /proc/<pid>/exe, never matched by name. When the package replaced the program while
 # it ran, the kernel shows the old file as "/usr/bin/wren (deleted)": that process is the same
 # program and gets the signal too.
+#
+# The path alone does not name the installed program: a process in another mount namespace (a
+# container, a sandbox, a namespace an ordinary user made) has a /usr/bin/wren of its own, which
+# can be any file, and its link reads the same from here. So the signal goes only to a process in
+# this script's own mount namespace, where /usr/bin is the folder the package wrote. When a
+# namespace cannot be read, that process gets no signal.
 
 set -e
 
 case "$1" in
   remove | 0)
-    for link in /proc/[0-9]*/exe; do
-      program=$(readlink "$link" 2>/dev/null) || continue
-      case "$program" in
-        /usr/bin/wren | "/usr/bin/wren (deleted)")
-          pid=${link#/proc/}
-          pid=${pid%/exe}
-          kill -TERM "$pid" 2>/dev/null || true
-          ;;
-      esac
-    done
+    own=$(readlink /proc/self/ns/mnt 2>/dev/null) || own=
+    if [ -n "$own" ]; then
+      for link in /proc/[0-9]*/exe; do
+        program=$(readlink "$link" 2>/dev/null) || continue
+        case "$program" in
+          /usr/bin/wren | "/usr/bin/wren (deleted)")
+            process=${link%/exe}
+            space=$(readlink "$process/ns/mnt" 2>/dev/null) || continue
+            if [ "$space" = "$own" ]; then
+              kill -TERM "${process#/proc/}" 2>/dev/null || true
+            fi
+            ;;
+        esac
+      done
+    fi
     ;;
 esac
 

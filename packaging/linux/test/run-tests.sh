@@ -64,7 +64,9 @@ run_in() {
   tag=$(printf '%s' "$image" | tr ':/' '--')
   # SYS_PTRACE: the pre-removal step reads /proc/<pid>/exe of processes of other users. root on a
   # real computer may; root in a container has no such right by default, so the tests give it.
-  MSYS_NO_PATHCONV=1 docker run --rm --cap-add=SYS_PTRACE \
+  # SYS_ADMIN, and no AppArmor profile where the host has AppArmor: one test makes a mount
+  # namespace of its own (a process whose /usr/bin/wren is another file).
+  MSYS_NO_PATHCONV=1 docker run --rm --cap-add=SYS_PTRACE --cap-add=SYS_ADMIN     --security-opt apparmor=unconfined \
     -e "V_OLD=$V_OLD" -e "V_NEW=$V_NEW" -e "TAG=$tag" \
     -v "$(dpath "$ROOT"):/src:ro" \
     -v "$(dpath "$OUT"):/dist:ro" \

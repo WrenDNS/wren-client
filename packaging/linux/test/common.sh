@@ -343,3 +343,38 @@ run_tamper_suite() {
   check "no file of the package is left after the removal" check_manifest_absent
   check "the package left no autostart entry behind" test ! -e /etc/xdg/autostart/wren.desktop
 }
+
+# A process in another mount namespace (a container or a sandbox on the same computer) whose own
+# /usr/bin/wren is another file. Seen from here its program reads "/usr/bin/wren" all the same, but
+# it is not the installed program: a removal must not signal it (design 7.3: "every process whose
+# program is /usr/bin/wren"). The other file is a copy of bash, so it runs under any name. Making a
+# mount namespace needs the right run-tests.sh gives the container (SYS_ADMIN).
+start_other_namespace() {
+  mkdir -p /opt/wren-test
+  cp /bin/bash /opt/wren-test/other
+  unshare -m sh -c 'mount --bind /opt/wren-test/other /usr/bin/wren && exec /usr/bin/wren -c "sleep 3000; true"' 2>>"$LOG" &
+  NS=$!
+  sleep 1
+}
+
+check_other_namespace_started() {
+  [ "$(exe_of "$NS")" = /usr/bin/wren ] && pid_alive "$NS" &&
+    [ "$(readlink "/proc/$NS/ns/mnt")" != "$(readlink /proc/self/ns/mnt)" ]
+}
+
+run_namespace_suite() {
+  NEW=$1
+  say "== removal with a process of another mount namespace whose /usr/bin/wren is another file"
+  check "install $NEW" pkg_install "$NEW"
+  start_other_namespace
+  check "the other namespace's process reads as /usr/bin/wren from here, in another mount namespace" check_other_namespace_started
+  start_watcher
+  sleep 2
+  check "the watcher runs /usr/bin/wren" check_watcher_program
+  check "remove" pkg_remove
+  check "the watcher got SIGTERM and ended with status 0" exit_status_of "$W"
+  check "the other namespace's process survives the removal" pid_alive "$NS"
+  kill "$NS" 2>/dev/null
+  wait "$NS" 2>/dev/null
+  rm -rf /opt/wren-test
+}

@@ -58,6 +58,7 @@ check "remove after the nodocs install" pkg_remove
 run_suite "$V_OLD" "$V_NEW" "$OLD" "$NEW"
 run_script_matrix "$NEW"
 run_tamper_suite "$OLD" "$NEW"
+run_namespace_suite "$NEW"
 
 # rpmlint on the rpm; the messages are kept in the report, none are hidden.
 say "== rpmlint on $V_NEW"
