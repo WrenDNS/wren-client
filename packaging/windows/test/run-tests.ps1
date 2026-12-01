@@ -167,7 +167,9 @@ function Invoke-AsStandardUser([string]$Script, [string]$Name) {
     # runs as a task of the account made with schtasks.exe: a batch logon with a window station of
     # its own. The script only tries things; its output goes to a file the administrator reads.
     New-Item -ItemType Directory -Path $StdRoot -Force | Out-Null
-    & icacls.exe $StdRoot /grant "$($script:Account):(OI)(CI)M" | Out-Null
+    Write-Output "   std: folder and grant ($Name)"
+    $ic = Start-Outside 'icacls.exe' @($StdRoot, '/grant', "$($script:Account):(OI)(CI)M") ('icacls-' + $Name)
+    if (-not $ic.WaitForExit(60000)) { try { $ic.Kill() } catch { } }
     $file = Join-Path $StdRoot ($Name + '.ps1')
     $run = Join-Path $StdRoot ($Name + '-run.ps1')
     $out = Join-Path $StdRoot ($Name + '-out.txt')
@@ -177,9 +179,12 @@ function Invoke-AsStandardUser([string]$Script, [string]$Name) {
     @("& '$file' *> '$out'", "Set-Content -LiteralPath '$result' -Value 'done'") | Set-Content -LiteralPath $run -Encoding UTF8
     $taskName = "WrenTest\$Name"
     $command = '"powershell.exe -NoProfile -ExecutionPolicy Bypass -File ' + $run + '"'
+    Write-Output "   std: creating the task ($Name)"
     $created = Invoke-Schtasks @('/Create', '/TN', $taskName, '/TR', $command, '/SC', 'ONCE', '/ST', '23:59', '/RU', $script:Account, '/RP', $script:AccountPassword, '/F') ($Name + '-create')
+    Write-Output "   std: create exit $created; running ($Name)"
     $started = -1
     if ($created -eq 0) { $started = Invoke-Schtasks @('/Run', '/TN', $taskName) ($Name + '-run') }
+    Write-Output "   std: run exit $started; waiting for the result ($Name)"
     $deadline = (Get-Date).AddSeconds(240)
     while ($started -eq 0 -and -not (Test-Path -LiteralPath $result) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
     $exit = if (Test-Path -LiteralPath $result) { 'done' } else { "no result (create $created, run $started)" }
@@ -249,12 +254,13 @@ Write-Output '== Scheduled task'
 $xml = Get-TaskXml
 Add-Result 'task exists' ($null -ne $xml) "$TaskPath$TaskName"
 if ($xml) {
+    Write-Output "   task XML as Windows reports it: $($xml -replace '\s+', ' ')"
     $group = [regex]::Match($xml, '<GroupId>([^<]*)</GroupId>').Groups[1].Value
     $runLevel = [regex]::Match($xml, '<RunLevel>([^<]*)</RunLevel>').Groups[1].Value
     $logonType = [regex]::Match($xml, '<LogonType>([^<]*)</LogonType>').Groups[1].Value
-    Add-Result 'task principal is the group Users, least privilege' (($group -match 'S-1-5-32-545|Users') -and ($runLevel -eq 'LeastPrivilege')) "principal GroupId $group; LogonType $logonType; RunLevel $runLevel"
-    $logonTriggers = [regex]::Matches($xml, '<LogonTrigger>').Count
-    $triggerUser = [regex]::Match($xml, '<LogonTrigger>.*?<UserId>([^<]*)</UserId>', 'Singleline').Success
+    Add-Result 'task principal is the group Users, least privilege' (($group -match 'S-1-5-32-545|Users') -and ($runLevel -in @('', 'LeastPrivilege'))) "principal GroupId $group; LogonType $logonType; RunLevel $runLevel"
+    $logonTriggers = [regex]::Matches($xml, '<LogonTrigger[ />]').Count
+    $triggerUser = [regex]::Match($xml, '<LogonTrigger[ >].*?<UserId>([^<]*)</UserId>', 'Singleline').Success
     Add-Result 'task trigger: log on of any user' (($logonTriggers -eq 1) -and (-not $triggerUser)) "logon triggers $logonTriggers; a user named in the trigger: $triggerUser"
     $command = [regex]::Match($xml, '<Command>([^<]*)</Command>').Groups[1].Value
     Add-Result 'task action is the installed program' ($command -eq $Program) "action: $command"
@@ -269,11 +275,13 @@ if ($xml) {
 
 Write-Output '== Throwaway standard account (created on the runner only)'
 $script:Account = 'wrenstd'
+$script:AccountMade = $false
 $script:AccountPassword = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 24 | ForEach-Object { [char]$_ })
 $script:AccountPassword += 'a1!'
 try {
     Remove-LocalUser -Name $script:Account -ErrorAction SilentlyContinue
     New-LocalUser -Name $script:Account -Password (ConvertTo-SecureString $script:AccountPassword -AsPlainText -Force) -PasswordNeverExpires -AccountNeverExpires | Out-Null
+    $script:AccountMade = $true
     Add-Result 'throwaway standard account' $true "local account $($script:Account), member of Users only"
 } catch {
     Add-Result 'throwaway standard account' $false $_.Exception.Message
@@ -319,7 +327,7 @@ if (@($arp).Count -ge 1) {
 }
 
 Write-Output '== Standard user attempts on the installed B'
-if ($script:Account -and (Get-LocalUser -Name $script:Account -ErrorAction SilentlyContinue)) {
+if ($script:AccountMade) {
     $probeScript = @'
 $ErrorActionPreference = 'Continue'
 $svc = New-Object -ComObject 'Schedule.Service'

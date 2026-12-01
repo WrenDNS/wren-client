@@ -106,13 +106,13 @@ jobs:
             -PassThru -WindowStyle Hidden -RedirectStandardInput $in -RedirectStandardOutput $out -RedirectStandardError $err
           Write-Output "install tests started, process $($p.Id)"
 
-      - name: Follow the install tests (limit 25 minutes)
+      - name: Follow the install tests (limit 20 minutes)
         shell: pwsh
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'install-tests-out.txt'
           $err = Join-Path $env:RUNNER_TEMP 'install-tests-err.txt'
           $done = Join-Path $env:RUNNER_TEMP 'install-tests-exit.txt'
-          $deadline = (Get-Date).AddMinutes(25)
+          $deadline = (Get-Date).AddMinutes(20)
           $shown = 0
           while (-not (Test-Path -LiteralPath $done) -and (Get-Date) -lt $deadline) {
             if (Test-Path -LiteralPath $out) {
