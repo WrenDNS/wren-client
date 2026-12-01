@@ -54,7 +54,7 @@ pub fn notify(bus: &mut Bus, balloon: &Balloon, action_label: &str) -> Option<Sh
             ],
         )
         .ok()?;
-    let id = reply.body.parser().get::<u32>().ok()?;
-    let by = reply.dynheader.sender.clone().unwrap_or_default();
+    let id = reply.u32_arg(0)?;
+    let by = reply.sender.clone().unwrap_or_default();
     Some(Shown { id, by })
 }

@@ -4,7 +4,7 @@
 //! rules that tell the item when the watcher comes or goes. Every answer is turned into a state by
 //! `wren_core::linux_tray::icon_state_for_host`.
 
-use rustbus::message_builder::MarshalledMessage;
+use wren_core::dbus::Message;
 
 use crate::bus::{Bus, s};
 
@@ -36,7 +36,7 @@ pub fn has_owner(bus: &mut Bus, name: &str) -> bool {
         &[s(name)],
     )
     .ok()
-    .and_then(|reply| reply.body.parser().get::<bool>().ok())
+    .and_then(|reply| reply.bool_arg(0))
     .unwrap_or(false)
 }
 
@@ -64,10 +64,8 @@ pub fn host_registered(bus: &mut Bus) -> bool {
 }
 
 /// The name a `NameOwnerChanged` signal is about, with its new owner (`sss`: name, old, new).
-pub fn name_owner_changed(signal: &MarshalledMessage) -> Option<(String, String)> {
-    let mut parser = signal.body.parser();
-    let name = parser.get::<String>().ok()?;
-    let _old = parser.get::<String>().ok()?;
-    let new = parser.get::<String>().ok()?;
+pub fn name_owner_changed(signal: &Message) -> Option<(String, String)> {
+    let name = signal.text_arg(0)?.to_owned();
+    let new = signal.text_arg(2)?.to_owned();
     Some((name, new))
 }

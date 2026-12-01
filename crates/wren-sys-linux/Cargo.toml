@@ -14,8 +14,6 @@ publish.workspace = true
 [dependencies]
 wren-core = { path = "../wren-core" }
 libc = "0.2"
-rustbus = "0.19"
-nix = "0.26"
 
 [dev-dependencies]
 wren-testwriter = { path = "../../tools/wren-testwriter" }

@@ -28,6 +28,8 @@ use wren_core::parts::notice::notify::{answer_linux, second_instance_offer};
 use wren_core::parts::notice::part::Env;
 use wren_core::status::{Outcome, Status, check};
 
+use wren_core::dbus::Message;
+
 use crate::bus::Bus;
 use crate::item::{Item, Served};
 use crate::log::LinuxLog;
@@ -193,12 +195,8 @@ fn serve_session(mut bus: Bus, me: ProcessId, options: &Options) -> u8 {
         if let Some(system) = ui.system.as_mut() {
             system.pump(Duration::ZERO);
             while let Some(signal) = system.next_signal() {
-                if signal.dynheader.member.as_deref() == Some("PrepareForSleep")
-                    && signal
-                        .body
-                        .parser()
-                        .get::<bool>()
-                        .is_ok_and(|asleep| !asleep)
+                if signal.member.as_deref() == Some("PrepareForSleep")
+                    && signal.bool_arg(0) == Some(false)
                 {
                     let _ = ui.to_driver.send(Msg::Wake);
                 }
@@ -291,11 +289,11 @@ impl Ui {
 
     /// A signal from the bus: the watcher's name, the host's registration, or an action of a
     /// notification (design 4.2, 2.4).
-    fn signal(&mut self, bus: &mut Bus, signal: &rustbus::message_builder::MarshalledMessage) {
-        let member = signal.dynheader.member.clone().unwrap_or_default();
+    fn signal(&mut self, bus: &mut Bus, signal: &Message) {
+        let member = signal.member.clone().unwrap_or_default();
         match member.as_str() {
             "NameOwnerChanged" => {
-                if from_the_bus(signal.dynheader.sender.as_deref())
+                if from_the_bus(signal.sender.as_deref())
                     && let Some((name, new_owner)) = name_owner_changed(signal)
                     && name == crate::watcher::WATCHER_NAME
                 {
@@ -309,16 +307,15 @@ impl Ui {
             }
             "StatusNotifierHostRegistered" => self.refresh(bus, false),
             "ActionInvoked" => {
-                let mut parser = signal.body.parser();
-                let id = parser.get::<u32>().ok();
-                let key = parser.get::<String>().ok();
+                let id = signal.u32_arg(0);
+                let key = signal.text_arg(1).map(str::to_owned);
                 if let (Some(id), Some(key)) = (id, key)
                     && let Some((shown, url)) = self.last_notice.clone()
                     && action_is_ours(
                         (shown.id, &shown.by),
                         (id, &key),
                         OPEN_ACTION,
-                        signal.dynheader.sender.as_deref(),
+                        signal.sender.as_deref(),
                     )
                 {
                     let _ = open(bus, &url);

@@ -21,12 +21,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{Scratch, is_root};
-use nix::sys::socket::UnixAddr;
-use rustbus::connection::Timeout;
-use rustbus::connection::rpc_conn::RpcConn;
-use rustbus::message_builder::{MarshalledMessage, MessageBuilder};
-use rustbus::params::Dict;
-use rustbus::params::{Base, Container, Param};
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use wren_core::dbus::sasl::{self, ServerLine};
+use wren_core::dbus::{Kind, Message, Value, frame_len};
+use wren_sys_linux::effective_uid;
 use wren_sys_linux::tray::{Options, run};
 
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
@@ -86,67 +86,198 @@ impl Drop for Bus {
     }
 }
 
+/// A client connection to the bus at `socket`: the authentication, the calls it makes, and the
+/// messages the bus sends it. A call takes its own reply; calls and signals wait for the fake
+/// services to take them.
+struct Conn {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    serial: u32,
+    calls: VecDeque<Message>,
+    signals: VecDeque<Message>,
+    replies: HashMap<u32, Message>,
+}
+
+impl Conn {
+    fn connect(socket: &Path) -> Self {
+        let mut stream = UnixStream::connect(socket).expect("connects");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a deadline");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("a deadline");
+        stream
+            .write_all(&sasl::auth_external_line(effective_uid()))
+            .expect("the authentication is sent");
+        let line = read_sasl_line(&mut stream);
+        assert!(
+            matches!(sasl::parse_line(&line), Ok(ServerLine::Ok(_))),
+            "the bus accepts the user"
+        );
+        stream.write_all(sasl::BEGIN_LINE).expect("BEGIN is sent");
+        let mut conn = Self {
+            stream,
+            buf: Vec::new(),
+            serial: 0,
+            calls: VecDeque::new(),
+            signals: VecDeque::new(),
+            replies: HashMap::new(),
+        };
+        conn.call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "Hello",
+            &[],
+        )
+        .expect("the hello");
+        conn
+    }
+
+    /// Sends a message, with the next serial.
+    fn send(&mut self, msg: &mut Message) {
+        self.serial += 1;
+        msg.serial = self.serial;
+        let bytes = msg.encode().expect("the message encodes");
+        self.stream
+            .write_all(&bytes)
+            .expect("the message is written");
+    }
+
+    /// Makes a method call and waits for its reply, for at most five seconds.
+    fn call(
+        &mut self,
+        dest: &str,
+        path: &str,
+        iface: &str,
+        member: &str,
+        params: &[Value],
+    ) -> Result<Message, String> {
+        let mut msg = Message::call(dest, path, iface, member, params.to_vec());
+        self.send(&mut msg);
+        let serial = msg.serial;
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(reply) = self.replies.remove(&serial) {
+                return if reply.kind == Kind::Error {
+                    Err(format!(
+                        "{} to {member}",
+                        reply.error_name.unwrap_or_default()
+                    ))
+                } else {
+                    Ok(reply)
+                };
+            }
+            if Instant::now() >= until {
+                return Err(format!("no reply to {member}"));
+            }
+            self.try_refill_once(Duration::from_millis(20));
+        }
+    }
+
+    /// Reads what the bus has for this connection, for at most `wait`. `true` when bytes came in.
+    fn try_refill_once(&mut self, wait: Duration) -> bool {
+        self.stream
+            .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
+            .expect("a deadline");
+        let mut chunk = [0u8; 4096];
+        let read = self.stream.read(&mut chunk).unwrap_or(0);
+        self.buf.extend_from_slice(&chunk[..read]);
+        while self.buf.len() >= 16 {
+            let total = frame_len(&self.buf).expect("the bus sends valid frames");
+            if self.buf.len() < total {
+                break;
+            }
+            let frame: Vec<u8> = self.buf.drain(..total).collect();
+            let msg = Message::decode(&frame).expect("the bus sends valid messages");
+            match msg.kind {
+                Kind::MethodReturn | Kind::Error => {
+                    if let Some(serial) = msg.reply_serial {
+                        self.replies.insert(serial, msg);
+                    }
+                }
+                Kind::MethodCall => self.calls.push_back(msg),
+                Kind::Signal => self.signals.push_back(msg),
+            }
+        }
+        read > 0
+    }
+
+    fn try_get_call(&mut self) -> Option<Message> {
+        self.calls.pop_front()
+    }
+
+    fn emit(
+        &mut self,
+        dest: Option<&str>,
+        path: &str,
+        iface: &str,
+        member: &str,
+        values: &[Value],
+    ) {
+        let mut msg = Message::signal(path, iface, member, values.to_vec());
+        msg.destination = dest.map(str::to_owned);
+        self.send(&mut msg);
+    }
+}
+
+/// One line of the authentication conversation, read a byte at a time.
+fn read_sasl_line(stream: &mut UnixStream) -> Vec<u8> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while line.last() != Some(&b'\n') && line.len() <= sasl::MAX_LINE {
+        stream.read_exact(&mut byte).expect("a line of the bus");
+        line.push(byte[0]);
+    }
+    line
+}
+
 /// A connection to the bus at `socket`.
-fn connect(socket: &Path) -> RpcConn {
-    let addr = UnixAddr::new(socket).expect("a socket path");
-    RpcConn::connect_to_path(addr, Timeout::Duration(Duration::from_secs(5))).expect("connects")
+fn connect(socket: &Path) -> Conn {
+    Conn::connect(socket)
 }
 
 /// Makes a method call and waits for its reply.
 fn call(
-    conn: &mut RpcConn,
+    conn: &mut Conn,
     dest: &str,
     path: &str,
     iface: &str,
     member: &str,
-    params: &[Param<'static, 'static>],
-) -> Result<MarshalledMessage, String> {
-    let mut msg = MessageBuilder::new()
-        .call(member)
-        .at(dest)
-        .on(path)
-        .with_interface(iface)
-        .build();
-    msg.body
-        .push_old_params(params)
-        .map_err(|e| format!("{e:?}"))?;
-    let serial = {
-        let context = conn.send_message(&mut msg).map_err(|e| format!("{e:?}"))?;
-        context.write_all().map_err(|e| format!("{e:?}"))?
-    };
-    let reply = conn
-        .wait_response(serial, Timeout::Duration(Duration::from_secs(5)))
-        .map_err(|e| format!("{e:?}"))?;
-    if reply.typ == rustbus::message_builder::MessageType::Error {
-        return Err(format!("error reply to {member}"));
-    }
-    Ok(reply)
+    params: &[Value],
+) -> Result<Message, String> {
+    conn.call(dest, path, iface, member, params)
 }
 
 /// Sends the answer to a method call.
-fn reply(conn: &mut RpcConn, to: &MarshalledMessage, values: &[Param<'static, 'static>]) {
-    let mut msg = to.dynheader.make_response();
-    if msg.body.push_old_params(values).is_ok()
-        && let Ok(context) = conn.send_message(&mut msg)
-    {
-        let _ = context.write_all();
-    }
+fn reply(conn: &mut Conn, to: &Message, values: &[Value]) {
+    let mut msg = Message::reply_to(to, values.to_vec());
+    conn.send(&mut msg);
 }
 
-fn s(text: &str) -> Param<'static, 'static> {
-    Param::Base(Base::String(text.to_owned()))
+fn s(text: &str) -> Value {
+    Value::string(text)
 }
 
-fn b(flag: bool) -> Param<'static, 'static> {
-    Param::Base(Base::Boolean(flag))
+fn b(flag: bool) -> Value {
+    Value::Bool(flag)
 }
 
-fn u(number: u32) -> Param<'static, 'static> {
-    Param::Base(Base::Uint32(number))
+fn u(number: u32) -> Value {
+    Value::Uint32(number)
 }
 
-fn variant(value: Param<'static, 'static>) -> Param<'static, 'static> {
-    Param::Container(Container::make_variant(value))
+fn i(number: i32) -> Value {
+    Value::Int32(number)
+}
+
+fn object_path(path: &str) -> Value {
+    Value::ObjectPath(path.to_owned())
+}
+
+fn variant(value: Value) -> Value {
+    Value::Variant(Box::new(value))
 }
 
 /// Something a fake service saw.
@@ -187,7 +318,7 @@ impl Drop for Service {
 /// Starts a fake service: it owns `name` and hands each method call to `handler`.
 fn service<F>(socket: PathBuf, name: &'static str, mut handler: F) -> Service
 where
-    F: FnMut(&mut RpcConn, &MarshalledMessage) + Send + 'static,
+    F: FnMut(&mut Conn, &Message) + Send + 'static,
 {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
@@ -202,7 +333,7 @@ where
             &[s(name), u(0)],
         );
         while !flag.load(Ordering::SeqCst) {
-            let _ = conn.try_refill_once(Timeout::Duration(Duration::from_millis(20)));
+            conn.try_refill_once(Duration::from_millis(20));
             while let Some(message) = conn.try_get_call() {
                 handler(&mut conn, &message);
             }
@@ -217,20 +348,17 @@ where
 /// The fake tray watcher: it records each registration, and answers whether a host is registered.
 fn watcher(socket: PathBuf, host: bool, log: Log) -> Service {
     service(socket, WATCHER, move |conn, message| {
-        let member = message.dynheader.member.clone().unwrap_or_default();
-        match member.as_str() {
+        match message.member.as_deref().unwrap_or_default() {
             "RegisterStatusNotifierItem" => {
-                if let Ok(name) = message.body.parser().get::<String>()
+                if let Some(name) = message.text_arg(0)
                     && let Ok(mut list) = log.lock()
                 {
-                    list.push(Seen::Registered(name));
+                    list.push(Seen::Registered(name.to_owned()));
                 }
                 reply(conn, message, &[]);
             }
             "Get" => {
-                let mut parser = message.body.parser();
-                let _iface = parser.get::<String>();
-                let name = parser.get::<String>().unwrap_or_default();
+                let name = message.text_arg(1).unwrap_or_default();
                 if name == "IsStatusNotifierHostRegistered" {
                     reply(conn, message, &[variant(b(host))]);
                 } else {
@@ -245,20 +373,17 @@ fn watcher(socket: PathBuf, host: bool, log: Log) -> Service {
 /// The fake notification service: it records each `Notify` and answers with id 7.
 fn notifications(socket: PathBuf, log: Log) -> Service {
     service(socket, NOTIFICATIONS, move |conn, message| {
-        if message.dynheader.member.as_deref() != Some("Notify") {
+        if message.member.as_deref() != Some("Notify") {
             return;
         }
-        let mut parser = message.body.parser();
-        let app = parser.get::<String>().unwrap_or_default();
-        let _replaces = parser.get::<u32>();
-        let _icon = parser.get::<String>();
-        let summary = parser.get::<String>().unwrap_or_default();
-        let body = parser.get::<String>().unwrap_or_default();
-        let actions = parser.get::<Vec<String>>().unwrap_or_default();
-        let desktop_entry = match parser.get_param() {
-            Ok(Param::Container(Container::Dict(dict))) => hint_text(&dict, "desktop-entry"),
-            _ => None,
-        };
+        let app = message.text_arg(0).unwrap_or_default().to_owned();
+        let summary = message.text_arg(3).unwrap_or_default().to_owned();
+        let body = message.text_arg(4).unwrap_or_default().to_owned();
+        let actions = string_array(message.body.get(5));
+        let desktop_entry = message
+            .body
+            .get(6)
+            .and_then(|hints| hint_text(hints, "desktop-entry"));
         if let Ok(mut list) = log.lock() {
             list.push(Seen::Notified {
                 app,
@@ -272,48 +397,47 @@ fn notifications(socket: PathBuf, log: Log) -> Service {
     })
 }
 
-/// The text of a string-valued hint in a dictionary of variants.
-fn hint_text(dict: &Dict<'_, '_>, key: &str) -> Option<String> {
-    dict.map.iter().find_map(|(name, value)| {
-        let name_text = match name {
-            Base::String(text) => text.as_str(),
-            Base::StringRef(text) => text,
-            _ => return None,
-        };
-        if name_text != key {
-            return None;
-        }
-        text_of(value)
+/// The strings of an array value, in order (none when the value is not an array).
+fn string_array(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array { items, .. }) => items
+            .iter()
+            .filter_map(|item| item.as_text().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The text of a string-valued hint in a dictionary of variants (`a{sv}`).
+fn hint_text(dict: &Value, key: &str) -> Option<String> {
+    let Value::Array { items, .. } = dict else {
+        return None;
+    };
+    items.iter().find_map(|entry| match entry {
+        Value::DictEntry(name, value) if name.as_text() == Some(key) => text_of(value),
+        _ => None,
     })
 }
 
 /// The text inside a variant (or a plain string).
-fn text_of(value: &Param<'_, '_>) -> Option<String> {
+fn text_of(value: &Value) -> Option<String> {
     match value {
-        Param::Base(Base::String(text)) => Some(text.clone()),
-        Param::Base(Base::StringRef(text)) => Some((*text).to_owned()),
-        Param::Container(Container::Variant(inner)) => text_of(&inner.value),
-        _ => None,
+        Value::Variant(inner) => text_of(inner),
+        other => other.as_text().map(str::to_owned),
     }
 }
 
 /// The fake desktop portal: it records each `OpenURI`.
 fn portal(socket: PathBuf, log: Log) -> Service {
     service(socket, PORTAL, move |conn, message| {
-        if message.dynheader.member.as_deref() != Some("OpenURI") {
+        if message.member.as_deref() != Some("OpenURI") {
             return;
         }
-        let mut parser = message.body.parser();
-        let _parent = parser.get::<String>();
-        let uri = parser.get::<String>().unwrap_or_default();
+        let uri = message.text_arg(1).unwrap_or_default().to_owned();
         if let Ok(mut list) = log.lock() {
             list.push(Seen::Opened(uri));
         }
-        reply(
-            conn,
-            message,
-            &[Param::Base(Base::ObjectPath("/request/1".to_owned()))],
-        );
+        reply(conn, message, &[object_path("/request/1")]);
     })
 }
 
@@ -395,7 +519,7 @@ fn end(stop: &AtomicBool, tray: JoinHandle<u8>) -> u8 {
 }
 
 /// The labels of the menu's rows, in order, read from `GetLayout`.
-fn menu_labels(client: &mut RpcConn) -> Vec<(i32, String)> {
+fn menu_labels(client: &mut Conn) -> Vec<(i32, String)> {
     let Ok(reply) = call(
         client,
         &item_name(),
@@ -403,36 +527,26 @@ fn menu_labels(client: &mut RpcConn) -> Vec<(i32, String)> {
         "com.canonical.dbusmenu",
         "GetLayout",
         &[
-            Param::Base(Base::Int32(0)),
-            Param::Base(Base::Int32(-1)),
-            Param::Container(
-                Container::make_array("s", Vec::<Param>::new().into_iter()).expect("an array"),
-            ),
+            i(0),
+            i(-1),
+            Value::array("s", Vec::new()).expect("an array"),
         ],
     ) else {
         // Not registered yet: the name has no owner, so the menu has no rows to read.
         return Vec::new();
     };
-    let mut parser = reply.body.parser();
-    let _revision = parser.get::<u32>();
-    let root = parser.get_param().expect("the root");
     let mut rows = Vec::new();
-    if let Param::Container(Container::Struct(parts)) = root
-        && let Some(Param::Container(Container::Array(children))) = parts.get(2)
+    if let Some(Value::Struct(parts)) = reply.body.get(1)
+        && let Some(Value::Array {
+            items: children, ..
+        }) = parts.get(2)
     {
-        for child in &children.values {
-            if let Param::Container(Container::Variant(inner)) = child
-                && let Param::Container(Container::Struct(item)) = &inner.value
+        for child in children {
+            if let Some(Value::Struct(item)) = child.unwrap_variant()
+                && let Some(Value::Int32(id)) = item.first()
             {
-                let id = match item.first() {
-                    Some(Param::Base(Base::Int32(id))) => *id,
-                    _ => continue,
-                };
-                let label = match item.get(1) {
-                    Some(Param::Container(Container::Dict(dict))) => hint_text(dict, "label"),
-                    _ => None,
-                };
-                rows.push((id, label.unwrap_or_default()));
+                let label = item.get(1).and_then(|dict| hint_text(dict, "label"));
+                rows.push((*id, label.unwrap_or_default()));
             }
         }
     }
@@ -440,7 +554,7 @@ fn menu_labels(client: &mut RpcConn) -> Vec<(i32, String)> {
 }
 
 /// The value of one item property, as text, read through `Properties.Get`.
-fn item_text(client: &mut RpcConn, name: &str) -> Option<String> {
+fn item_text(client: &mut Conn, name: &str) -> Option<String> {
     let reply = call(
         client,
         &item_name(),
@@ -450,12 +564,11 @@ fn item_text(client: &mut RpcConn, name: &str) -> Option<String> {
         &[s("org.kde.StatusNotifierItem"), s(name)],
     )
     .ok()?;
-    let mut parser = reply.body.parser();
-    parser.get_param().ok().and_then(|value| text_of(&value))
+    reply.body.first().and_then(text_of)
 }
 
 /// The object path held by a property, or `None` when the property is not of type `o`.
-fn item_object_path(client: &mut RpcConn, name: &str) -> Option<String> {
+fn item_object_path(client: &mut Conn, name: &str) -> Option<String> {
     let reply = call(
         client,
         &item_name(),
@@ -465,18 +578,14 @@ fn item_object_path(client: &mut RpcConn, name: &str) -> Option<String> {
         &[s("org.kde.StatusNotifierItem"), s(name)],
     )
     .ok()?;
-    match reply.body.parser().get_param().ok()? {
-        Param::Container(Container::Variant(inner)) => match &inner.value {
-            Param::Base(Base::ObjectPath(path)) => Some(path.clone()),
-            Param::Base(Base::ObjectPathRef(path)) => Some((*path).to_owned()),
-            _ => None,
-        },
+    match reply.body.first()?.unwrap_variant()? {
+        Value::ObjectPath(path) => Some(path.clone()),
         _ => None,
     }
 }
 
 /// The two strings of the `ToolTip` struct `(sa(iiay)ss)`: its title and its description.
-fn tooltip_texts(client: &mut RpcConn) -> Vec<String> {
+fn tooltip_texts(client: &mut Conn) -> Vec<String> {
     let reply = call(
         client,
         &item_name(),
@@ -487,9 +596,7 @@ fn tooltip_texts(client: &mut RpcConn) -> Vec<String> {
     )
     .expect("the tooltip");
     let mut found = Vec::new();
-    if let Ok(Param::Container(Container::Variant(inner))) = reply.body.parser().get_param()
-        && let Param::Container(Container::Struct(parts)) = &inner.value
-    {
+    if let Some(Value::Struct(parts)) = reply.body.first().and_then(Value::unwrap_variant) {
         found.extend(parts.iter().skip(2).filter_map(text_of));
     }
     found
@@ -731,12 +838,7 @@ fn choosing_the_link_row_opens_its_address_through_the_portal() {
         "/MenuBar",
         "com.canonical.dbusmenu",
         "Event",
-        &[
-            Param::Base(Base::Int32(link_id)),
-            s("clicked"),
-            variant(s("")),
-            u(0),
-        ],
+        &[i(link_id), s("clicked"), variant(s("")), u(0)],
     );
     assert!(event.is_ok(), "the event is answered");
     assert!(
@@ -934,20 +1036,14 @@ fn a_bus_that_another_user_runs_is_refused_and_cannot_claim_the_icon_is_shown() 
 
 /// Sends a signal from `conn`, to every subscriber or to `dest` alone.
 fn emit(
-    conn: &mut RpcConn,
+    conn: &mut Conn,
     dest: Option<&str>,
     path: &str,
     iface: &str,
     member: &str,
-    values: &[Param<'static, 'static>],
+    values: &[Value],
 ) {
-    let mut msg = MessageBuilder::new().signal(iface, member, path).build();
-    msg.dynheader.destination = dest.map(str::to_owned);
-    if msg.body.push_old_params(values).is_ok()
-        && let Ok(context) = conn.send_message(&mut msg)
-    {
-        let _ = context.write_all();
-    }
+    conn.emit(dest, path, iface, member, values);
 }
 
 /// A fake notification service that answers `Notify` with id 7 and, when a test asks with a `Poke`
@@ -955,7 +1051,7 @@ fn emit(
 /// chooses the action.
 fn notifications_with_action(socket: PathBuf, log: Log) -> Service {
     service(socket, NOTIFICATIONS, move |conn, message| {
-        match message.dynheader.member.as_deref() {
+        match message.member.as_deref() {
             Some("Notify") => {
                 if let Ok(mut list) = log.lock() {
                     list.push(Seen::Notified {
@@ -969,7 +1065,7 @@ fn notifications_with_action(socket: PathBuf, log: Log) -> Service {
                 reply(conn, message, &[u(7)]);
             }
             Some("Poke") => {
-                let id = message.body.parser().get::<u32>().unwrap_or(0);
+                let id = message.u32_arg(0).unwrap_or(0);
                 emit(
                     conn,
                     None,
@@ -986,7 +1082,7 @@ fn notifications_with_action(socket: PathBuf, log: Log) -> Service {
 }
 
 /// Asks the fake notification service to send the action of notification `id`.
-fn poke(client: &mut RpcConn, id: u32) -> bool {
+fn poke(client: &mut Conn, id: u32) -> bool {
     call(
         client,
         NOTIFICATIONS,
@@ -1091,4 +1187,159 @@ fn a_forged_loss_of_the_watcher_changes_nothing() {
         seen(&notified)
     );
     assert_eq!(end(stop, tray), 0);
+}
+
+/// Reads one whole message from a stream, as the bus client does.
+fn read_frame(conn: &mut UnixStream) -> Option<Message> {
+    let mut prefix = [0u8; 16];
+    conn.read_exact(&mut prefix).ok()?;
+    let total = frame_len(&prefix).ok()?;
+    let mut frame = prefix.to_vec();
+    frame.resize(total, 0);
+    conn.read_exact(&mut frame[16..]).ok()?;
+    Message::decode(&frame).ok()
+}
+
+/// A bus for a tray under test that answers every method call with an empty reply. After `calls`
+/// calls it sends `bad` bytes and keeps the connection open, so the tray sees a peer that breaks
+/// the wire format (design 10.3).
+fn misbehaving_bus(socket: PathBuf, calls: usize, bad: Vec<u8>) -> JoinHandle<()> {
+    // Bound before the thread starts, so the tray never connects to a socket that is not there yet.
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("a unix socket");
+    thread::spawn(move || {
+        let Ok((mut conn, _)) = listener.accept() else {
+            return;
+        };
+        let _ = read_sasl_line(&mut conn);
+        let _ = conn.write_all(b"OK 0123456789abcdef0123456789abcdef\r\n");
+        let _ = read_sasl_line(&mut conn);
+        let mut answered = 0usize;
+        while let Some(message) = read_frame(&mut conn) {
+            if message.kind != Kind::MethodCall {
+                continue;
+            }
+            let mut reply = Message::reply_to(&message, Vec::new());
+            reply.serial = u32::try_from(100 + answered).unwrap_or(100);
+            if let Ok(bytes) = reply.encode() {
+                let _ = conn.write_all(&bytes);
+            }
+            answered += 1;
+            if answered == calls {
+                let _ = conn.write_all(&bad);
+                thread::sleep(Duration::from_secs(10));
+                return;
+            }
+        }
+    })
+}
+
+#[test]
+fn an_unknown_method_and_bad_arguments_get_real_error_replies_the_bus_delivers() {
+    let _guard = serial();
+    if !is_root() {
+        eprintln!("skipped: the status file must be owned by root (design 4.1)");
+        return;
+    }
+    let scratch = Scratch::new("tray-errors");
+    let bus = Bus::start(scratch.path());
+    let _watch = watcher(bus.socket.clone(), true, Arc::default());
+    let (options, stop) = options(status_dir(&scratch, "icon_only"), bus.socket.clone());
+    let tray = thread::spawn(move || run(options));
+    let mut client = connect(&bus.socket);
+    assert!(
+        wait_for(Duration::from_secs(10), || item_text(&mut client, "Id")
+            .is_some()),
+        "the tray is on the bus"
+    );
+    let unknown = call(
+        &mut client,
+        &item_name(),
+        "/StatusNotifierItem",
+        "org.kde.StatusNotifierItem",
+        "NoSuchMethod",
+        &[],
+    )
+    .expect_err("a call the item does not have is refused");
+    assert!(
+        unknown.contains("org.freedesktop.DBus.Error.UnknownMethod"),
+        "{unknown}"
+    );
+    let bad_args = call(
+        &mut client,
+        &item_name(),
+        "/MenuBar",
+        "com.canonical.dbusmenu",
+        "GetLayout",
+        &[s("not an int")],
+    )
+    .expect_err("a call with the wrong arguments is refused");
+    assert!(
+        bad_args.contains("org.freedesktop.DBus.Error.InvalidArgs"),
+        "{bad_args}"
+    );
+    // The same error, read by a program that is not the tray: the bus delivers it as an error
+    // reply, the way `dbus-send` shows it.
+    if let Ok(output) = Command::new("dbus-send")
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}", bus.socket.display()),
+        )
+        .args([
+            "--print-reply",
+            &format!("--dest={}", item_name()),
+            "/StatusNotifierItem",
+            "org.kde.StatusNotifierItem.NoSuchMethod",
+        ])
+        .output()
+    {
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            text.contains("org.freedesktop.DBus.Error.UnknownMethod"),
+            "dbus-send sees the error: {text}"
+        );
+    }
+    assert_eq!(end(stop, tray), 0);
+}
+
+#[test]
+fn a_peer_that_sends_an_oversized_frame_ends_the_tray_with_code_one() {
+    let _guard = serial();
+    let scratch = Scratch::new("tray-oversized");
+    let socket = scratch.join("bus");
+    // The header of a frame whose body alone is over the cap: no body follows.
+    let mut bad = vec![b'l', 4, 0, 1];
+    bad.extend_from_slice(&(wren_core::dbus::MAX_MESSAGE as u32 + 1).to_le_bytes());
+    bad.extend_from_slice(&9u32.to_le_bytes());
+    bad.extend_from_slice(&0u32.to_le_bytes());
+    let fake = misbehaving_bus(socket.clone(), 2, bad);
+    let (options, stop) = options(scratch.join("homexdr"), socket);
+    let tray = thread::spawn(move || run(options));
+    assert_eq!(
+        ends_by_itself(tray, stop, Duration::from_secs(10)),
+        Some(1),
+        "an oversized frame is a lost bus: the tray ends with code 1 (design 5.3)"
+    );
+    drop(fake);
+}
+
+#[test]
+fn a_peer_that_sends_a_malformed_frame_ends_the_tray_with_code_one() {
+    let _guard = serial();
+    let scratch = Scratch::new("tray-malformed");
+    let socket = scratch.join("bus");
+    // A byte order flag that is neither little-endian nor big-endian.
+    let bad = b"X\x04\x00\x01\x00\x00\x00\x00\x09\x00\x00\x00\x00\x00\x00\x00".to_vec();
+    let fake = misbehaving_bus(socket.clone(), 2, bad);
+    let (options, stop) = options(scratch.join("homexdr"), socket);
+    let tray = thread::spawn(move || run(options));
+    assert_eq!(
+        ends_by_itself(tray, stop, Duration::from_secs(10)),
+        Some(1),
+        "a malformed frame is a lost bus: the tray ends with code 1 (design 5.3)"
+    );
+    drop(fake);
 }

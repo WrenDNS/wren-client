@@ -6,7 +6,7 @@
 //! The choices are made by `wren-core` (`linux_tray` for the words and the pixmap, `tray::choose`
 //! for what a chosen row does). This module only builds the replies.
 
-use rustbus::message_builder::MarshalledMessage;
+use wren_core::dbus::Message;
 use wren_core::linux_tray::{menu_items, pixmaps, row_index};
 use wren_core::panel::Row;
 use wren_core::tray::{Choice, balloon, choose, tooltip};
@@ -23,6 +23,10 @@ const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 const PEER_IFACE: &str = "org.freedesktop.DBus.Peer";
 /// The icon name a host looks up first. No icon theme ships it, so hosts use the pixmap.
 const ICON_NAME: &str = "wren-monitoring";
+/// The error a call the item does not have gets (design 10.1: a real error reply, not silence).
+const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
+/// The error a call with other arguments than its method takes gets.
+const INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
 
 /// What the item holds, as the host reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,11 +105,21 @@ impl Item {
         if self.active { "Active" } else { "Passive" }
     }
 
-    /// Answers one method call addressed to the item or the menu, and reports what else to do.
-    pub fn serve(&self, bus: &mut Bus, call: MarshalledMessage) -> Served {
-        let interface = call.dynheader.interface.clone().unwrap_or_default();
-        let member = call.dynheader.member.clone().unwrap_or_default();
-        let path = call.dynheader.object.clone().unwrap_or_default();
+    /// Answers one method call addressed to the item or the menu, and reports what else to do. A
+    /// call the item does not have gets the error `UnknownMethod`; a call whose arguments are not
+    /// the ones its method takes gets `InvalidArgs`. Both are real error replies (design 10.1).
+    pub fn serve(&self, bus: &mut Bus, call: Message) -> Served {
+        let path = call.path.clone().unwrap_or_default();
+        let interface = call.interface.clone().unwrap_or_default();
+        let member = call.member.clone().unwrap_or_default();
+        let Some(expected) = expected_args(&path, &interface, &member) else {
+            bus.reply_error(&call, UNKNOWN_METHOD);
+            return Served::Nothing;
+        };
+        if call.body_signature() != expected {
+            bus.reply_error(&call, INVALID_ARGS);
+            return Served::Nothing;
+        }
         match (path.as_str(), interface.as_str(), member.as_str()) {
             (_, PEER_IFACE, "Ping") => bus.reply(&call, &[]),
             (ITEM_PATH, PROPERTIES_IFACE, "Get") => self.property_reply(bus, &call, ITEM_IFACE),
@@ -128,7 +142,7 @@ impl Item {
             (MENU_PATH, MENU_IFACE, "GetGroupProperties") => self.group_reply(bus, &call),
             (MENU_PATH, MENU_IFACE, "AboutToShow") => bus.reply(&call, &[b(false)]),
             (MENU_PATH, MENU_IFACE, "Event") => return self.event(bus, &call),
-            _ => bus.reply_error(&call, "org.freedesktop.DBus.Error.UnknownMethod"),
+            _ => {}
         }
         Served::Nothing
     }
@@ -188,8 +202,8 @@ impl Item {
     }
 
     /// The reply to `Properties.Get` for `interface`: the value in a variant.
-    fn property_reply(&self, bus: &mut Bus, call: &MarshalledMessage, interface: &str) {
-        let name = read_second_string(call);
+    fn property_reply(&self, bus: &mut Bus, call: &Message, interface: &str) {
+        let name = call.text_arg(1).map(str::to_owned);
         let value = match (interface, name.as_deref()) {
             (ITEM_IFACE, Some(name)) => self.item_property(name),
             (MENU_IFACE, Some("Version")) => Some(u(3)),
@@ -205,7 +219,7 @@ impl Item {
     }
 
     /// The reply to `Properties.GetAll` for `interface`: a dictionary of every property.
-    fn all_properties_reply(&self, bus: &mut Bus, call: &MarshalledMessage, interface: &str) {
+    fn all_properties_reply(&self, bus: &mut Bus, call: &Message, interface: &str) {
         let entries: Vec<(String, Value)> = match interface {
             ITEM_IFACE => {
                 let mut all: Vec<(String, Value)> = self
@@ -245,8 +259,8 @@ impl Item {
 
     /// The reply to `GetLayout`: the root with one child per row. A layout asked for below the
     /// root gives the item with no children, because the menu has one level only (design 2.3).
-    fn layout_reply(&self, bus: &mut Bus, call: &MarshalledMessage) {
-        let parent = read_first_int(call).unwrap_or(0);
+    fn layout_reply(&self, bus: &mut Bus, call: &Message) {
+        let parent = call.i32_arg(0).unwrap_or(0);
         let children: Vec<Value> = if parent == 0 {
             menu_items(&self.rows)
                 .iter()
@@ -269,9 +283,9 @@ impl Item {
     }
 
     /// The reply to `GetGroupProperties` for the ids asked for: each row's properties.
-    fn group_reply(&self, bus: &mut Bus, call: &MarshalledMessage) {
+    fn group_reply(&self, bus: &mut Bus, call: &Message) {
         let items = menu_items(&self.rows);
-        let ids = read_int_array(call);
+        let ids = int_array(call, 0);
         let rows: Vec<Value> = items
             .iter()
             .filter(|item| ids.as_ref().is_none_or(|ids| ids.contains(&item.id)))
@@ -289,8 +303,9 @@ impl Item {
 
     /// A menu event: a click on a row. A click on the explain link gives the address to open
     /// (design 2.3, 10.1); every other event does nothing.
-    fn event(&self, bus: &mut Bus, call: &MarshalledMessage) -> Served {
-        let (id, kind) = read_id_and_kind(call).unwrap_or((0, String::new()));
+    fn event(&self, bus: &mut Bus, call: &Message) -> Served {
+        let id = call.i32_arg(0).unwrap_or(0);
+        let kind = call.text_arg(1).unwrap_or_default().to_owned();
         bus.reply(call, &[]);
         if kind != "clicked" {
             return Served::Nothing;
@@ -325,27 +340,27 @@ fn array_empty() -> Value {
     array("y", Vec::new()).unwrap_or_else(|_| i(0))
 }
 
-/// The second string argument of a call (for `Properties.Get`, `(ss)`).
-fn read_second_string(call: &MarshalledMessage) -> Option<String> {
-    let mut parser = call.body.parser();
-    let _interface = parser.get::<String>().ok()?;
-    parser.get::<String>().ok()
+/// The arguments each method of the item and the menu takes, as a signature. `None` for a method
+/// the item does not have. A call's arguments must match this before its method runs.
+fn expected_args(path: &str, interface: &str, member: &str) -> Option<&'static str> {
+    match (path, interface, member) {
+        (_, PEER_IFACE, "Ping") => Some(""),
+        (ITEM_PATH | MENU_PATH, PROPERTIES_IFACE, "Get") => Some("ss"),
+        (ITEM_PATH | MENU_PATH, PROPERTIES_IFACE, "GetAll") => Some("s"),
+        (ITEM_PATH, ITEM_IFACE, "Activate" | "SecondaryActivate" | "ContextMenu") => Some("ii"),
+        (ITEM_PATH, ITEM_IFACE, "Scroll") => Some("is"),
+        (MENU_PATH, MENU_IFACE, "GetLayout") => Some("iias"),
+        (MENU_PATH, MENU_IFACE, "GetGroupProperties") => Some("aias"),
+        (MENU_PATH, MENU_IFACE, "AboutToShow") => Some("i"),
+        (MENU_PATH, MENU_IFACE, "Event") => Some("isvu"),
+        _ => None,
+    }
 }
 
-/// The first integer argument of a call (for `GetLayout`, `(ii...)`).
-fn read_first_int(call: &MarshalledMessage) -> Option<i32> {
-    call.body.parser().get::<i32>().ok()
-}
-
-/// The `ai` argument of a call (for `GetGroupProperties`).
-fn read_int_array(call: &MarshalledMessage) -> Option<Vec<i32>> {
-    call.body.parser().get::<Vec<i32>>().ok()
-}
-
-/// The id and the event kind of an `Event` call (`isvu`).
-fn read_id_and_kind(call: &MarshalledMessage) -> Option<(i32, String)> {
-    let mut parser = call.body.parser();
-    let id = parser.get::<i32>().ok()?;
-    let kind = parser.get::<String>().ok()?;
-    Some((id, kind))
+/// The `ai` argument at `index` of a call (for `GetGroupProperties`), or `None` when it is not one.
+fn int_array(call: &Message, index: usize) -> Option<Vec<i32>> {
+    match call.body.get(index)? {
+        Value::Array { items, .. } => items.iter().map(Value::as_i32).collect(),
+        _ => None,
+    }
 }

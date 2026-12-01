@@ -1,55 +1,74 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A thin wrapper over the D-Bus client of `rustbus` (design sections 3.4, 3.5 and 10.1). It holds
-//! one connection to the session bus, makes method calls with a deadline, answers the calls the
-//! tray serves, and emits signals. It opens no network socket: the bus is a unix socket of this
-//! user's session.
+//! The tray's D-Bus client (design sections 3.4, 3.5 and 10.1): one connection to the session bus,
+//! method calls with a deadline and replies matched by serial, the answers the tray gives to the
+//! calls it serves (real error replies included), signals, and the bus rules. The wire format and
+//! the authentication lines are in `wren_core::dbus`; this module moves the bytes.
 //!
-//! The values that cross the bus are built here with the `Param` types: the helpers below make the
-//! variants and dictionaries the standard interfaces use.
+//! The transport is a `std` unix stream, nothing else: no socket crate and no network socket.
+//! Abstract addresses use std's Linux extension. The connection is made on a thread with a
+//! deadline of [`CONNECT_TIMEOUT`]; every later read and write has a deadline of its own, and a
+//! connection that cannot finish a message is lost. A lost connection ends the tray (design 5.3).
 
+use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use nix::sys::socket::UnixAddr;
-use rustbus::connection::Error as ConnError;
-use rustbus::connection::Timeout;
-use rustbus::connection::rpc_conn::RpcConn;
-use rustbus::message_builder::{MarshalledMessage, MessageBuilder, MessageType};
-use rustbus::params::{Base, Container, Param};
+pub use wren_core::dbus::Value;
+use wren_core::dbus::sasl::{self, ServerLine};
+use wren_core::dbus::{Kind, Message, frame_len};
 use wren_core::linux_tray::{BusAddress, bus_peer_ok, session_bus_address};
 
 use crate::system::effective_uid;
-
-/// A value that crosses the bus.
-pub type Value = Param<'static, 'static>;
 
 /// What went wrong with a bus operation. The text is for the code that reads it, never for a
 /// person; it holds no content of a status file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BusError(pub &'static str);
 
-/// The answer of a method call: the reply message, or the error name the bus or the peer gave.
-pub type CallResult = Result<MarshalledMessage, BusError>;
+/// The answer of a method call: the reply message, or the error the bus or the peer gave.
+pub type CallResult = Result<Message, BusError>;
 
-/// How long one blocking step may wait for the bus, in milliseconds.
+/// How long one call may wait for its reply, and how long one send may take, in total.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long the whole connection to a bus may take: the socket, the authentication and the hello.
-/// The authentication of `rustbus` reads with no deadline of its own, so the connection is made on
-/// a thread and this is the longest the caller waits for it.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A connection to one bus.
+/// The most signals and method calls held for the tray's loop. A message past this is dropped, or,
+/// for a call, answered with an error at once, so memory does not grow with what a peer sends.
+pub const MAX_QUEUE: usize = 64;
+
+const BUS_NAME: &str = "org.freedesktop.DBus";
+const BUS_PATH: &str = "/org/freedesktop/DBus";
+const BUS_IFACE: &str = "org.freedesktop.DBus";
+/// The default system bus socket when the environment names none.
+const SYSTEM_SOCKET: &str = "/var/run/dbus/system_bus_socket";
+
+/// One connection to a bus.
 pub struct Bus {
-    conn: RpcConn,
+    stream: UnixStream,
+    /// Bytes read from the bus that do not yet make a whole message.
+    inbuf: Vec<u8>,
+    /// The serial of the last message sent.
+    serial: u32,
+    /// The serial of the call waiting for its reply, if one is waiting.
+    awaited: Option<u32>,
+    /// The reply to the call waiting, once it has arrived.
+    answer: Option<Message>,
+    /// Method calls addressed to this connection, not yet taken.
+    calls: VecDeque<Message>,
+    /// Signals this connection is subscribed to, not yet taken.
+    signals: VecDeque<Message>,
     /// Set when the connection can carry no more messages: the bus closed it, sent bytes that are
-    /// no message, or took only a part of a message within the deadline.
+    /// no message, or took only part of a message within the deadline.
     lost: bool,
 }
 
@@ -65,7 +84,7 @@ impl Bus {
     pub fn connect(path: Option<&Path>) -> Result<Self, BusError> {
         match path {
             Some(path) => {
-                let addr = UnixAddr::new(path).map_err(|_| BusError("bus-address"))?;
+                let addr = SocketAddr::from_pathname(path).map_err(|_| BusError("bus-address"))?;
                 Self::open(addr, true)
             }
             None => {
@@ -77,13 +96,14 @@ impl Bus {
     }
 
     /// Connects to the session bus that `value` names, in the form of `DBUS_SESSION_BUS_ADDRESS`.
-    /// Only a unix socket is an address here (`wren_core::linux_tray::session_bus_address`): a
-    /// value that names a network socket or a program to start is refused before anything is
-    /// opened (design 10.1).
+    /// Only a unix socket is an address here (`wren_core::linux_tray::session_bus_address`): a value
+    /// that names a network socket or a program to start is refused before anything is opened.
     pub fn connect_address(value: &str) -> Result<Self, BusError> {
         let addr = match session_bus_address(value) {
-            Some(BusAddress::Path(bytes)) => UnixAddr::new(Path::new(OsStr::from_bytes(&bytes))),
-            Some(BusAddress::Abstract(bytes)) => UnixAddr::new_abstract(&bytes),
+            Some(BusAddress::Path(bytes)) => {
+                SocketAddr::from_pathname(Path::new(OsStr::from_bytes(&bytes)))
+            }
+            Some(BusAddress::Abstract(bytes)) => SocketAddr::from_abstract_name(&bytes),
             None => return Err(BusError("bus-address")),
         };
         Self::open(addr.map_err(|_| BusError("bus-address"))?, true)
@@ -91,47 +111,28 @@ impl Bus {
 
     /// Connects to the system bus, or fails when there is none.
     pub fn system() -> Result<Self, BusError> {
-        let addr =
-            rustbus::connection::get_system_bus_path().map_err(|_| BusError("system-bus"))?;
+        let path = match std::env::var("DBUS_SYSTEM_BUS_ADDRESS") {
+            Ok(value) => match session_bus_address(&value) {
+                Some(BusAddress::Path(bytes)) => Path::new(OsStr::from_bytes(&bytes)).to_path_buf(),
+                _ => return Err(BusError("system-bus")),
+            },
+            Err(_) => Path::new(SYSTEM_SOCKET).to_path_buf(),
+        };
         // The system bus is not this user's: its socket has a fixed path that only root can make.
+        let addr = SocketAddr::from_pathname(path).map_err(|_| BusError("system-bus"))?;
         Self::open(addr, false).map_err(|_| BusError("system-bus"))
     }
 
-    /// Connects to the bus at `addr` within [`CONNECT_TIMEOUT`]. The sockets are then closed in any
-    /// program the tray starts, and with `own_user` the bus must be a process of this user.
-    fn open(addr: UnixAddr, own_user: bool) -> Result<Self, BusError> {
+    /// Connects to the bus at `addr` within [`CONNECT_TIMEOUT`]. A peer that takes the connection
+    /// and never answers leaves its thread in a read with a deadline; this caller goes on without
+    /// it, and the thread ends when its deadline does.
+    fn open(addr: SocketAddr, own_user: bool) -> Result<Self, BusError> {
         let (done, wait) = mpsc::channel();
         thread::spawn(move || {
-            let _ = done.send(RpcConn::connect_to_path(
-                addr,
-                Timeout::Duration(CALL_TIMEOUT),
-            ));
+            let _ = done.send(handshake(&addr, own_user));
         });
-        // A peer that takes the connection and never answers leaves that thread in its read. This
-        // caller goes on without it; a connection that comes later is dropped with the channel.
-        let conn = wait
-            .recv_timeout(CONNECT_TIMEOUT)
+        wait.recv_timeout(CONNECT_TIMEOUT)
             .map_err(|_| BusError("bus-connect"))?
-            .map_err(|_| BusError("bus-connect"))?;
-        let bus = Self { conn, lost: false };
-        for fd in bus.fds() {
-            close_on_exec(fd).map_err(|_| BusError("bus-socket"))?;
-        }
-        if own_user
-            && !bus_peer_ok(
-                bus.fds().first().and_then(|fd| peer_uid(*fd)),
-                effective_uid(),
-            )
-        {
-            return Err(BusError("bus-owner"));
-        }
-        Ok(bus)
-    }
-
-    /// The sockets of the connection: the one it reads and the copy it writes.
-    fn fds(&self) -> [RawFd; 2] {
-        let conn = self.conn.conn();
-        [conn.recv.as_raw_fd(), conn.send.as_raw_fd()]
     }
 
     /// Whether the connection is of no more use (see the field). The tray then ends: without its
@@ -142,16 +143,8 @@ impl Bus {
 
     /// Subscribes to the signals that match `rule` (`org.freedesktop.DBus.AddMatch`).
     pub fn add_match(&mut self, rule: &str) -> Result<(), BusError> {
-        let mut call = MessageBuilder::new()
-            .call("AddMatch")
-            .at("org.freedesktop.DBus")
-            .on("/org/freedesktop/DBus")
-            .with_interface("org.freedesktop.DBus")
-            .build();
-        call.body
-            .push_param(rule)
-            .map_err(|_| BusError("marshal"))?;
-        self.call_message(&mut call).map(|_| ())
+        self.call(BUS_NAME, BUS_PATH, BUS_IFACE, "AddMatch", &[s(rule)])
+            .map(|_| ())
     }
 
     /// Asks the bus for a well-known name without queueing (`DBUS_NAME_FLAG_DO_NOT_QUEUE`). `true`
@@ -160,25 +153,19 @@ impl Bus {
         const DO_NOT_QUEUE: u32 = 0x4;
         const PRIMARY_OWNER: u32 = 1;
         const ALREADY_OWNER: u32 = 4;
-        let mut call = MessageBuilder::new()
-            .call("RequestName")
-            .at("org.freedesktop.DBus")
-            .on("/org/freedesktop/DBus")
-            .with_interface("org.freedesktop.DBus")
-            .build();
-        call.body
-            .push_old_params(&[s(name), u(DO_NOT_QUEUE)])
-            .map_err(|_| BusError("marshal"))?;
-        let reply = self.call_message(&mut call)?;
-        let code = reply
-            .body
-            .parser()
-            .get::<u32>()
-            .map_err(|_| BusError("reply"))?;
+        let reply = self.call(
+            BUS_NAME,
+            BUS_PATH,
+            BUS_IFACE,
+            "RequestName",
+            &[s(name), u(DO_NOT_QUEUE)],
+        )?;
+        let code = reply.u32_arg(0).ok_or(BusError("reply"))?;
         Ok(code == PRIMARY_OWNER || code == ALREADY_OWNER)
     }
 
-    /// Makes a method call to `dest` and returns the reply's body, or the error.
+    /// Makes a method call to `dest` and returns the reply, or the error. The call waits at most
+    /// [`CALL_TIMEOUT`] for its reply; a reply to another serial is dropped.
     pub fn call(
         &mut self,
         dest: &str,
@@ -187,16 +174,27 @@ impl Bus {
         member: &str,
         args: &[Value],
     ) -> CallResult {
-        let mut call = MessageBuilder::new()
-            .call(member)
-            .at(dest)
-            .on(path)
-            .with_interface(iface)
-            .build();
-        call.body
-            .push_old_params(args)
-            .map_err(|_| BusError("marshal"))?;
-        self.call_message(&mut call)
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        let mut msg = Message::call(dest, path, iface, member, args.to_vec());
+        msg.serial = self.next_serial();
+        let serial = msg.serial;
+        self.send_until(&msg, deadline)?;
+        self.awaited = Some(serial);
+        self.answer = None;
+        let outcome = loop {
+            if let Some(reply) = self.answer.take() {
+                break Ok(reply);
+            }
+            if self.lost || Instant::now() >= deadline {
+                break Err(BusError("no-reply"));
+            }
+            self.read_until(deadline);
+        };
+        self.awaited = None;
+        match outcome {
+            Ok(reply) if reply.kind == Kind::Error => Err(BusError("error-reply")),
+            other => other,
+        }
     }
 
     /// Reads a boolean property through `org.freedesktop.DBus.Properties.Get`. `None` when the
@@ -217,128 +215,255 @@ impl Bus {
                 &[s(iface), s(name)],
             )
             .ok()?;
-        let mut parser = reply.body.parser();
-        match parser.get_param().ok()? {
-            Param::Container(Container::Variant(variant)) => match &variant.value {
-                Param::Base(Base::Boolean(flag)) => Some(*flag),
-                Param::Base(Base::BooleanRef(flag)) => Some(**flag),
-                _ => None,
-            },
-            _ => None,
-        }
+        reply.body.first()?.unwrap_variant()?.as_bool()
     }
 
-    /// Sends a reply with the given values to a method call. A reply that cannot be built or
+    /// Sends the answer with the given values to a method call. A reply that cannot be built or
     /// written is dropped: the caller of the call then times out, and nothing else depends on it.
-    pub fn reply(&mut self, call: &MarshalledMessage, values: &[Value]) {
-        let mut reply = call.dynheader.make_response();
-        if reply.body.push_old_params(values).is_ok() {
-            self.send(&mut reply);
-        }
+    pub fn reply(&mut self, call: &Message, values: &[Value]) {
+        let reply = Message::reply_to(call, values.to_vec());
+        self.send_best_effort(reply);
     }
 
-    /// Answers a method call the tray does not serve.
-    ///
-    /// The caller gets an empty normal reply, not a D-Bus error: `rustbus` 0.19.3 gives this
-    /// message the type of a normal reply and never writes the error's name into the header, and a
-    /// message of the error type without that name makes the bus close the connection. `name` is
-    /// kept for a client that can send it.
-    pub fn reply_error(&mut self, call: &MarshalledMessage, name: &str) {
-        let mut reply = call.dynheader.make_error_response(name, None);
-        self.send(&mut reply);
+    /// Answers a method call the tray does not serve with a real D-Bus error reply, named `name`
+    /// (for example `org.freedesktop.DBus.Error.UnknownMethod`). The caller of the call gets the
+    /// error at once; nothing waits for it.
+    pub fn reply_error(&mut self, call: &Message, name: &str) {
+        let reply = Message::error_to(call, name, "the tray does not serve this call");
+        self.send_best_effort(reply);
     }
 
     /// Emits a signal from `path` of `iface` with the given values.
     pub fn signal(&mut self, path: &str, iface: &str, member: &str, values: &[Value]) {
-        let mut msg = MessageBuilder::new().signal(iface, member, path).build();
-        if msg.body.push_old_params(values).is_ok() {
-            self.send(&mut msg);
-        }
+        let msg = Message::signal(path, iface, member, values.to_vec());
+        self.send_best_effort(msg);
     }
 
     /// Reads whatever the bus has for this connection, for at most `wait`. Messages are then taken
-    /// with [`Bus::next_call`] and [`Bus::next_signal`].
-    ///
-    /// A wait of zero reads only what is already there. Any failure but "nothing came in time"
-    /// means the connection is lost ([`Bus::is_lost`]).
+    /// with [`Bus::next_call`] and [`Bus::next_signal`]. Complete messages already read are
+    /// handled first.
     pub fn pump(&mut self, wait: Duration) {
-        // A deadline of zero would end the read before it starts, so that case does not block.
-        let timeout = if wait.is_zero() {
-            Timeout::Nonblock
-        } else {
-            Timeout::Duration(wait)
-        };
-        match self.conn.try_refill_once(timeout) {
-            Ok(_) | Err(ConnError::TimedOut) => {}
-            Err(_) => self.lost = true,
+        self.parse();
+        if !self.lost {
+            self.read_until(Instant::now() + wait);
         }
     }
 
     /// The next method call addressed to this connection, if one has arrived.
-    pub fn next_call(&mut self) -> Option<MarshalledMessage> {
-        self.conn.try_get_call()
+    pub fn next_call(&mut self) -> Option<Message> {
+        self.calls.pop_front()
     }
 
     /// The next signal this connection is subscribed to, if one has arrived.
-    pub fn next_signal(&mut self) -> Option<MarshalledMessage> {
-        self.conn.try_get_signal()
+    pub fn next_signal(&mut self) -> Option<Message> {
+        self.signals.pop_front()
     }
 
-    /// Sends a message and waits for its reply (a method call), within [`CALL_TIMEOUT`].
-    fn call_message(&mut self, call: &mut MarshalledMessage) -> CallResult {
-        let context = self.conn.send_message(call).map_err(|_| BusError("send"))?;
-        // A bounded write: a peer that stops reading must not hold the bus thread (design 3.4).
-        let serial = match context.write(Timeout::Duration(CALL_TIMEOUT)) {
-            Ok(serial) => serial,
-            Err((context, _)) => {
-                // A part of the message may be on the wire, so nothing more can follow it.
-                context.force_finish();
-                self.lost = true;
-                return Err(BusError("send"));
+    /// The next serial for a message this connection sends. Serial zero is never used.
+    fn next_serial(&mut self) -> u32 {
+        self.serial = self.serial.checked_add(1).unwrap_or(1);
+        self.serial
+    }
+
+    /// The socket of the connection, for the close-on-exec check of the tests.
+    #[cfg(test)]
+    fn fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+
+    /// Encodes and writes a message within `deadline`. A write that stops part way leaves the
+    /// bus unusable, so the connection is lost.
+    fn send_until(&mut self, msg: &Message, deadline: Instant) -> Result<(), BusError> {
+        let bytes = msg.encode().map_err(|_| BusError("marshal"))?;
+        let mut rest: &[u8] = &bytes;
+        while !rest.is_empty() {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or(BusError("send"))?;
+            self.stream
+                .set_write_timeout(Some(left))
+                .map_err(|_| BusError("send"))?;
+            match self.stream.write(rest) {
+                Ok(0) => break,
+                Ok(sent) => rest = rest.get(sent..).unwrap_or_default(),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
             }
-        };
-        let reply = match self
-            .conn
-            .wait_response(serial, Timeout::Duration(CALL_TIMEOUT))
-        {
-            Ok(reply) => reply,
-            Err(ConnError::TimedOut) => return Err(BusError("no-reply")),
-            Err(_) => {
+        }
+        if rest.is_empty() {
+            Ok(())
+        } else {
+            if rest.len() < bytes.len() {
                 self.lost = true;
-                return Err(BusError("no-reply"));
             }
-        };
-        match reply.typ {
-            MessageType::Error => Err(BusError("error-reply")),
-            _ => Ok(reply),
+            Err(BusError("send"))
         }
     }
 
-    /// Sends one message, best effort: a failed send is the same as a lost message.
-    fn send(&mut self, msg: &mut MarshalledMessage) {
-        if let Ok(context) = self.conn.send_message(msg)
-            && let Err((context, _)) = context.write(Timeout::Duration(CALL_TIMEOUT))
-        {
-            context.force_finish();
+    /// Sends one message with its own deadline, best effort.
+    fn send_best_effort(&mut self, mut msg: Message) {
+        msg.serial = self.next_serial();
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        let _ = self.send_until(&msg, deadline);
+    }
+
+    /// Reads from the bus once, within `deadline`, and handles the complete messages read.
+    fn read_until(&mut self, deadline: Instant) {
+        if self.lost {
+            return;
+        }
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        if self.stream.set_read_timeout(Some(wait)).is_err() {
             self.lost = true;
+            return;
+        }
+        let mut chunk = [0u8; 4096];
+        match self.stream.read(&mut chunk) {
+            Ok(0) => self.lost = true,
+            Ok(count) => {
+                if let Some(bytes) = chunk.get(..count) {
+                    self.inbuf.extend_from_slice(bytes);
+                }
+                self.parse();
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => self.lost = true,
+        }
+    }
+
+    /// Takes each complete message out of the read buffer and routes it. A frame that is no
+    /// message, or is over the size cap, loses the connection before its body is read.
+    fn parse(&mut self) {
+        while !self.lost && self.inbuf.len() >= 16 {
+            let Ok(total) = frame_len(&self.inbuf) else {
+                self.lost_now();
+                return;
+            };
+            if self.inbuf.len() < total {
+                return;
+            }
+            let frame: Vec<u8> = self.inbuf.drain(..total).collect();
+            match Message::decode(&frame) {
+                Ok(msg) => self.route(msg),
+                Err(_) => self.lost_now(),
+            }
+        }
+    }
+
+    fn lost_now(&mut self) {
+        self.lost = true;
+        self.inbuf.clear();
+    }
+
+    /// Routes one message. A reply is kept only for the call that waits for it; any other reply is
+    /// dropped. Calls and signals are queued up to [`MAX_QUEUE`].
+    fn route(&mut self, msg: Message) {
+        match msg.kind {
+            Kind::MethodReturn | Kind::Error => {
+                if self.awaited.is_some()
+                    && msg.reply_serial == self.awaited
+                    && self.answer.is_none()
+                {
+                    self.answer = Some(msg);
+                }
+            }
+            Kind::MethodCall => {
+                if self.calls.len() < MAX_QUEUE {
+                    self.calls.push_back(msg);
+                } else {
+                    let refused = Message::error_to(
+                        &msg,
+                        "org.freedesktop.DBus.Error.LimitsExceeded",
+                        "the tray is busy",
+                    );
+                    self.send_best_effort(refused);
+                }
+            }
+            Kind::Signal => {
+                if self.signals.len() < MAX_QUEUE {
+                    self.signals.push_back(msg);
+                }
+            }
         }
     }
 }
 
-/// Marks a socket to be closed in a program this process starts. `rustbus` opens the bus socket
-/// without that mark, so the program that opens the explain link, and the browser it starts, would
-/// hold the tray's connection to the session bus.
-fn close_on_exec(fd: RawFd) -> io::Result<()> {
+/// Connects to `addr`, authenticates with the user's own id (the bus must be this user's when
+/// `own_user`), and sends the hello. Every step has its own deadline of [`CONNECT_TIMEOUT`].
+fn handshake(addr: &SocketAddr, own_user: bool) -> Result<Bus, BusError> {
+    let mut stream = UnixStream::connect_addr(addr).map_err(|_| BusError("bus-connect"))?;
+    stream
+        .set_read_timeout(Some(CONNECT_TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(CONNECT_TIMEOUT)))
+        .map_err(|_| BusError("bus-socket"))?;
+    if own_user && !bus_peer_ok(peer_uid(stream.as_raw_fd()), effective_uid()) {
+        return Err(BusError("bus-owner"));
+    }
+    authenticate(&mut stream, effective_uid())?;
+    let mut bus = Bus {
+        stream,
+        inbuf: Vec::new(),
+        serial: 0,
+        awaited: None,
+        answer: None,
+        calls: VecDeque::new(),
+        signals: VecDeque::new(),
+        lost: false,
+    };
+    bus.call(BUS_NAME, BUS_PATH, BUS_IFACE, "Hello", &[])?;
+    Ok(bus)
+}
+
+/// The authentication conversation: the EXTERNAL mechanism with the user id, one line at a time
+/// (every line is bounded), then BEGIN. Nothing after `OK` is read, so no message is consumed.
+fn authenticate(stream: &mut UnixStream, uid: u32) -> Result<(), BusError> {
+    stream
+        .write_all(&sasl::auth_external_line(uid))
+        .map_err(|_| BusError("bus-auth"))?;
+    let line = read_line(stream)?;
+    match sasl::parse_line(&line) {
+        Ok(ServerLine::Ok(_)) => {}
+        _ => return Err(BusError("bus-auth")),
+    }
+    stream
+        .write_all(sasl::BEGIN_LINE)
+        .map_err(|_| BusError("bus-auth"))
+}
+
+/// Reads one line, one byte at a time so that nothing past it is taken, up to the line limit.
+fn read_line(stream: &mut UnixStream) -> Result<Vec<u8>, BusError> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if line.len() > sasl::MAX_LINE {
+            return Err(BusError("bus-auth"));
+        }
+        stream
+            .read_exact(&mut byte)
+            .map_err(|_| BusError("bus-auth"))?;
+        line.push(byte[0]);
+        if byte[0] == b'\n' {
+            return Ok(line);
+        }
+    }
+}
+
+/// Whether a socket is marked to be closed in a program this process starts. std opens its
+/// sockets with the mark already set; the test checks it on the bus socket.
+#[cfg(test)]
+fn close_on_exec_is_set(fd: RawFd) -> bool {
     // SAFETY: `fcntl` with `F_GETFD` takes a descriptor number and touches no memory.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fcntl` with `F_SETFD` takes a descriptor number and an integer of flags.
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    flags >= 0 && flags & libc::FD_CLOEXEC != 0
 }
 
 /// The user of the process at the other end of a unix socket (`SO_PEERCRED`: the one that made the
@@ -366,63 +491,63 @@ fn peer_uid(fd: RawFd) -> Option<u32> {
 
 /// A string value.
 pub fn s(text: &str) -> Value {
-    Param::Base(Base::String(text.to_owned()))
+    Value::string(text)
 }
 
-/// An object path value (`o`), which is not the same type as a string on the bus.
+/// An object path value (`o`).
 pub fn object_path(path: &str) -> Value {
-    Param::Base(Base::ObjectPath(path.to_owned()))
+    Value::ObjectPath(path.to_owned())
 }
 
 /// A boolean value.
 pub fn b(flag: bool) -> Value {
-    Param::Base(Base::Boolean(flag))
+    Value::Bool(flag)
 }
 
 /// An unsigned 32-bit value.
 pub fn u(number: u32) -> Value {
-    Param::Base(Base::Uint32(number))
+    Value::Uint32(number)
 }
 
 /// A byte.
 pub fn byte(value: u8) -> Value {
-    Param::Base(Base::Byte(value))
+    Value::Byte(value)
 }
 
 /// A signed 32-bit value.
 pub fn i(number: i32) -> Value {
-    Param::Base(Base::Int32(number))
+    Value::Int32(number)
 }
 
 /// A value inside a variant (`v`).
 pub fn variant(value: Value) -> Value {
-    Param::Container(Container::make_variant(value))
+    Value::Variant(Box::new(value))
 }
 
 /// A struct of values (`(...)`).
 pub fn structure(values: Vec<Value>) -> Value {
-    Param::Container(Container::make_struct(values))
+    Value::Struct(values)
 }
 
 /// A dictionary of string keys to values of the given value signature (`a{s?}`).
 pub fn dict(value_sig: &str, entries: Vec<(String, Value)>) -> Result<Value, BusError> {
-    Container::make_dict("s", value_sig, entries.into_iter())
-        .map(Param::Container)
-        .map_err(|_| BusError("marshal"))
+    let items = entries
+        .into_iter()
+        .map(|(key, value)| Value::DictEntry(Box::new(Value::string(&key)), Box::new(value)))
+        .collect();
+    array(&format!("{{s{value_sig}}}"), items)
 }
 
 /// An array of values of the given element signature (`a?`).
 pub fn array(element_sig: &str, values: Vec<Value>) -> Result<Value, BusError> {
-    Container::make_array(element_sig, values.into_iter())
-        .map(Param::Container)
-        .map_err(|_| BusError("marshal"))
+    Value::array(element_sig, values).map_err(|_| BusError("marshal"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::{Child, Command, Stdio};
-    use std::time::Instant;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A private session bus, ended when the test ends. `None` when `dbus-daemon` is not installed.
     struct Daemon {
@@ -433,8 +558,8 @@ mod tests {
     impl Daemon {
         fn start() -> Option<Self> {
             // The tests of this module run at the same time: each bus has a folder of its own.
-            static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            static COUNT: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNT.fetch_add(1, Ordering::SeqCst);
             let dir = std::env::temp_dir().join(format!("wren-bus-{}-{n}", std::process::id()));
             std::fs::create_dir_all(&dir).ok()?;
             let socket = dir.join("bus");
@@ -449,7 +574,7 @@ mod tests {
             let daemon = Self { child, socket };
             let limit = Instant::now() + Duration::from_secs(10);
             while !daemon.socket.exists() && Instant::now() < limit {
-                std::thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(20));
             }
             Some(daemon)
         }
@@ -468,6 +593,49 @@ mod tests {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
+    }
+
+    /// A fake bus on a socket of its own: it accepts one client, authenticates it, answers its
+    /// hello, and then hands the connection to `script`. The folder is removed by the caller.
+    fn fake_bus(
+        name: &str,
+        script: impl FnOnce(UnixStream) + Send + 'static,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("wren-fake-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a folder for the fake bus");
+        let socket = dir.join("bus");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("a unix socket");
+        thread::spawn(move || {
+            let Ok((mut conn, _)) = listener.accept() else {
+                return;
+            };
+            let _ = read_line(&mut conn);
+            let _ = conn.write_all(b"OK 0123456789abcdef0123456789abcdef\r\n");
+            let _ = read_line(&mut conn);
+            let Ok(hello) = read_message(&mut conn) else {
+                return;
+            };
+            let mut answer = Message::reply_to(&hello, vec![s(":1.1")]);
+            answer.serial = 1;
+            if let Ok(bytes) = answer.encode() {
+                let _ = conn.write_all(&bytes);
+            }
+            script(conn);
+        });
+        (dir, socket)
+    }
+
+    /// Reads one whole message from a stream, as the client does.
+    fn read_message(conn: &mut UnixStream) -> Result<Message, BusError> {
+        let mut prefix = [0u8; 16];
+        conn.read_exact(&mut prefix).map_err(|_| BusError("read"))?;
+        let total = frame_len(&prefix).map_err(|_| BusError("frame"))?;
+        let mut frame = prefix.to_vec();
+        frame.resize(total, 0);
+        conn.read_exact(&mut frame[16..])
+            .map_err(|_| BusError("read"))?;
+        Message::decode(&frame).map_err(|_| BusError("decode"))
     }
 
     #[test]
@@ -503,28 +671,24 @@ mod tests {
                 "{address:?}"
             );
         }
-        std::thread::sleep(Duration::from_millis(300));
+        thread::sleep(Duration::from_millis(300));
         assert!(!marker.exists(), "no program was started for an address");
         assert!(started.elapsed() < Duration::from_secs(3));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn an_address_of_the_usual_form_reaches_the_bus_and_its_sockets_close_on_exec() {
+    fn an_address_of_the_usual_form_reaches_the_bus_and_its_socket_closes_on_exec() {
         let Some(daemon) = Daemon::start() else {
             eprintln!("skipped: dbus-daemon is not installed");
             return;
         };
         let address = format!("unix:path={},guid=00", daemon.socket.display());
         let bus = Bus::connect_address(&address).expect("connects by the address text");
-        for fd in bus.fds() {
-            // SAFETY: `fcntl` with `F_GETFD` takes a descriptor number and touches no memory.
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            assert!(
-                flags >= 0 && flags & libc::FD_CLOEXEC != 0,
-                "the bus socket {fd} would stay open in a program the tray starts"
-            );
-        }
+        assert!(
+            close_on_exec_is_set(bus.fd()),
+            "the bus socket would stay open in a program the tray starts"
+        );
         assert!(!bus.is_lost());
     }
 
@@ -545,9 +709,9 @@ mod tests {
         while !heard && Instant::now() < limit {
             reader.pump(Duration::ZERO);
             while let Some(signal) = reader.next_signal() {
-                heard |= signal.dynheader.member.as_deref() == Some("Hello");
+                heard |= signal.member.as_deref() == Some("Hello");
             }
-            std::thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(10));
         }
         assert!(heard, "a signal is read with a wait of zero");
         assert!(
@@ -586,21 +750,15 @@ mod tests {
         // SAFETY: `kill` takes two integers and touches no memory of this process.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
         // More bytes than a unix socket buffers, so the write cannot finish while nobody reads.
-        let big = "x".repeat(8 * 1024 * 1024);
-        let worker = std::thread::spawn(move || {
+        let big = "x".repeat(900 * 1024);
+        let worker = thread::spawn(move || {
             let started = Instant::now();
-            let result = bus.call(
-                "org.freedesktop.DBus",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus",
-                "NameHasOwner",
-                &[s(&big)],
-            );
+            let result = bus.call(BUS_NAME, BUS_PATH, BUS_IFACE, "NameHasOwner", &[s(&big)]);
             (result.is_err(), started.elapsed())
         });
         let limit = Instant::now() + Duration::from_secs(20);
         while !worker.is_finished() && Instant::now() < limit {
-            std::thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(50));
         }
         assert!(
             worker.is_finished(),
@@ -609,5 +767,94 @@ mod tests {
         let (failed, took) = worker.join().expect("the worker ends");
         assert!(failed, "a call to a bus that does not read fails");
         assert!(took < Duration::from_secs(10), "it failed in {took:?}");
+    }
+
+    #[test]
+    fn a_peer_that_sends_an_oversized_frame_loses_the_connection() {
+        let (dir, socket) = fake_bus("oversized", |mut conn| {
+            // The header of a frame whose body alone is over the cap; no body follows.
+            let mut prefix = vec![b'l', 4, 0, 1];
+            prefix.extend_from_slice(&(wren_core::dbus::MAX_MESSAGE as u32).to_le_bytes());
+            prefix.extend_from_slice(&7u32.to_le_bytes());
+            prefix.extend_from_slice(&0u32.to_le_bytes());
+            let _ = conn.write_all(&prefix);
+            thread::sleep(Duration::from_secs(5));
+        });
+        let mut bus = Bus::connect(Some(&socket)).expect("connects to the fake bus");
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !bus.is_lost() && Instant::now() < limit {
+            bus.pump(Duration::from_millis(20));
+        }
+        assert!(
+            bus.is_lost(),
+            "an oversized frame loses the connection at once"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_peer_that_sends_a_malformed_frame_loses_the_connection() {
+        let (dir, socket) = fake_bus("malformed", |mut conn| {
+            // A byte order flag that is neither `l` nor `B`.
+            let _ =
+                conn.write_all(b"X\x04\x00\x01\x00\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00");
+            thread::sleep(Duration::from_secs(5));
+        });
+        let mut bus = Bus::connect(Some(&socket)).expect("connects to the fake bus");
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !bus.is_lost() && Instant::now() < limit {
+            bus.pump(Duration::from_millis(20));
+        }
+        assert!(bus.is_lost(), "a malformed frame loses the connection");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_flood_of_replies_nobody_waits_for_does_not_grow_the_queues() {
+        let (dir, socket) = fake_bus("flood", |mut conn| {
+            // Replies to serials no call waits for, then signals, more than the queue holds.
+            for serial in 0..5000u32 {
+                let mut reply = Message::new(Kind::MethodReturn);
+                reply.serial = 100 + serial;
+                reply.reply_serial = Some(9_000_000);
+                reply.body = vec![Value::Uint32(serial)];
+                if let Ok(bytes) = reply.encode() {
+                    let _ = conn.write_all(&bytes);
+                }
+            }
+            for serial in 0..5000u32 {
+                let mut signal = Message::signal("/a", "org.a.B", "C", vec![Value::Uint32(serial)]);
+                signal.serial = 6000 + serial;
+                if let Ok(bytes) = signal.encode() {
+                    let _ = conn.write_all(&bytes);
+                }
+            }
+            thread::sleep(Duration::from_secs(5));
+        });
+        let mut bus = Bus::connect(Some(&socket)).expect("connects to the fake bus");
+        let limit = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < limit && !bus.is_lost() {
+            bus.pump(Duration::from_millis(5));
+            assert!(bus.signals.len() <= MAX_QUEUE, "the signal queue is capped");
+            assert!(bus.calls.len() <= MAX_QUEUE, "the call queue is capped");
+            assert!(
+                bus.inbuf.len() <= wren_core::dbus::MAX_MESSAGE + 4096,
+                "the read buffer is capped"
+            );
+        }
+        assert!(
+            !bus.is_lost(),
+            "a flood of valid messages is not a malformed peer"
+        );
+        assert!(
+            bus.answer.is_none(),
+            "no reply is kept for a call nobody made"
+        );
+        assert_eq!(
+            bus.signals.len(),
+            MAX_QUEUE,
+            "the queue holds what it may and no more"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
