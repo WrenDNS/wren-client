@@ -283,7 +283,39 @@ fn is_ours(folder: &Object) -> Result<bool, Failure> {
     }
     let text = take_bstr(raw);
     let owner_ok = text.starts_with("O:BA") || text.starts_with("O:SY");
-    Ok(owner_ok && text.contains(SDDL))
+    // The protected list, from its "D:" to the end. The service writes the rights of authenticated
+    // users as a number (0x1200a9), so the list is compared entry by entry, not as text.
+    let dacl = text.find("D:").map(|at| &text[at..]);
+    Ok(owner_ok && dacl.is_some_and(dacl_is_ours))
+}
+
+/// Whether a protected discretionary list (as SDDL text) holds only the entries of [`SDDL`]:
+/// full control for administrators and SYSTEM, read and execute for authenticated users.
+fn dacl_is_ours(dacl: &str) -> bool {
+    let Some(entries) = dacl.strip_prefix("D:P") else {
+        return false;
+    };
+    let mut count = 0;
+    for entry in entries.split('(').skip(1) {
+        let Some(body) = entry.strip_suffix(')') else {
+            return false;
+        };
+        let fields: Vec<&str> = body.split(';').collect();
+        // An allow entry with no flags and no object types.
+        let plain = fields[1].is_empty() && fields[3].is_empty() && fields[4].is_empty();
+        if fields.len() != 6 || fields[0] != "A" || !plain {
+            return false;
+        }
+        let ours = matches!(
+            (fields[2], fields[5]),
+            ("FA", "BA") | ("FA", "SY") | ("FRFX", "AU") | ("0x1200a9", "AU")
+        );
+        if !ours {
+            return false;
+        }
+        count += 1;
+    }
+    count == 3
 }
 
 /// The text of a BSTR the service returned. The BSTR is freed here.
@@ -476,6 +508,25 @@ mod tests {
     fn the_security_descriptor_lets_standard_users_only_read_and_run() {
         // Full control for administrators and SYSTEM; read and execute for authenticated users.
         assert_eq!(SDDL, "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;AU)");
+    }
+
+    #[test]
+    fn a_folder_is_ours_only_with_exactly_the_package_entries() {
+        // The text the Task Scheduler gives for a folder the package made.
+        assert!(dacl_is_ours(
+            "D:PAI(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;AU)"
+        ));
+        assert!(dacl_is_ours("D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;AU)"));
+        for bad in [
+            "D:AI(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;AU)",
+            "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;AU)(A;;FA;;;WD)",
+            "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;AU)(A;ID;FA;;;BU)",
+            "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FW;;;AU)",
+            "D:P(A;;FA;;;BA)(A;;FA;;;SY)",
+            "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;AU",
+        ] {
+            assert!(!dacl_is_ours(bad), "accepted {bad:?}");
+        }
     }
 
     #[test]

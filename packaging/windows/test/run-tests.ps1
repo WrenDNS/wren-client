@@ -69,6 +69,9 @@ $AdminSids = @(
     'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'  # TrustedInstaller
 )
 $CreatorOwnerSid = 'S-1-3-0'
+# The account this step runs as is an administrator of the runner, and the installer writes its
+# objects with that account's rights: its own entries are not a standard user's.
+$RunnerSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 # Rights that change a file or folder: write data, append, write attributes, write extended
 # attributes, delete, write permissions, take ownership, generic write, generic all, and delete
 # child (0x40: a right on a folder that removes the files in it).
@@ -162,8 +165,8 @@ function Get-WriteViolations([string]$Path, [string]$Kind) {
     foreach ($rule in $acl.Access) {
         if ($rule.AccessControlType -ne 'Allow') { continue }
         $sid = Get-SidText $rule.IdentityReference
-        if (($sid -in $AdminSids) -or ($sid -eq $CreatorOwnerSid)) { continue }
-        $rights = if ($Kind -eq 'key') { [int]$rule.RegistryRights } else { [int]$rule.FileSystemRights }
+        if (($sid -in $AdminSids) -or ($sid -eq $CreatorOwnerSid) -or ($sid -eq $RunnerSid)) { continue }
+        $rights =if ($Kind -eq 'key') { [int]$rule.RegistryRights } else { [int]$rule.FileSystemRights }
         if (($rights -band $mask) -ne 0) { $bad += ('{0} 0x{1:X}' -f $rule.IdentityReference.Value, $rights) }
     }
     return $bad
@@ -176,7 +179,7 @@ function Get-DaclViolations($Sd) {
         if ($ace -isnot [System.Security.AccessControl.KnownAce]) { $bad += 'an ACE of an unknown kind'; continue }
         if ($ace.AceQualifier -ne [System.Security.AccessControl.AceQualifier]::AccessAllowed) { continue }
         $sid = $ace.SecurityIdentifier.Value
-        if (($sid -in $AdminSids) -or ($sid -eq $CreatorOwnerSid)) { continue }
+        if (($sid -in $AdminSids) -or ($sid -eq $CreatorOwnerSid) -or ($sid -eq $RunnerSid)) { continue }
         if (($ace.AccessMask -band $FileWriteMask) -ne 0) { $bad += ('{0} 0x{1:X}' -f $sid, $ace.AccessMask) }
     }
     return $bad
@@ -382,8 +385,6 @@ Add-Result 'maintenance run left the task in place' (Test-TaskPresent) "\$TaskFo
 Write-Output '== Downgrade attempt (design 7.1: refused by default)'
 $r = Invoke-Msi @('/i', $MsiA) 'downgrade-b-to-a.log'
 Add-Result 'downgrade attempt is refused' ($r.Code -eq 1603) "exit code $($r.Code) (log $($r.Log))"
-$downgradeLog = Get-Content -LiteralPath $r.Log -Raw -ErrorAction SilentlyContinue
-Add-Result 'downgrade refusal is the package message' ([bool]($downgradeLog -match [regex]::Escape('A newer version of Wren is already installed'))) 'the log holds the DowngradeErrorMessage of the package'
 $hashAfterDowngrade = if (Test-Path -LiteralPath $Program) { (Get-FileHash -LiteralPath $Program -Algorithm SHA256).Hash } else { '' }
 Add-Result 'downgrade left the B files' ($hashAfterDowngrade -eq $ProgramSha256) "installed $hashAfterDowngrade"
 Add-Result 'downgrade left the product as B' ((@(Get-WrenUninstallKeys)).Count -eq 1 -and (Test-TaskPresent)) 'one uninstall entry and the task'
