@@ -8,7 +8,11 @@
 #                       localtime_r; design 3.5 lists it; MIT OR Apache-2.0)
 #   windows-sys         wren-sys-windows (the Win32 and NT calls of the notice files; design 3.5, step 7;
 #                       MIT OR Apache-2.0, with its windows_* import-library crates)
-# The macOS crates (objc2 family), zbus and the tray crates are not in the tree yet. Each is added
+#   rustbus, nix        wren-sys-linux (the D-Bus session of the Linux tray; MIT and MIT. rustbus is a
+#                       pure-Rust client and needs no socket crate. zbus, the design's first choice
+#                       (design 3.5), enables socket2 in every feature set that opens a bus connection,
+#                       and socket2 is banned by name here, so it was not used; see the step-6 report)
+# The macOS crates (objc2 family) and the tray crates are not in the tree yet. Each is added
 # with the step that needs it, and this list is extended then.
 
 [graph]

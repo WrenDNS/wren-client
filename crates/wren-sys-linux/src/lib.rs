@@ -8,14 +8,21 @@
 
 #![cfg(target_os = "linux")]
 
+mod bus;
 mod fsx;
+mod item;
 pub mod lock;
 pub mod log;
 mod notice_files;
+mod notification;
+mod open;
 mod procs;
 pub mod stop;
+pub mod supervise;
 mod system;
+pub mod tray;
 mod user_files;
+mod watcher;
 
 pub use lock::{InstanceLock, take as take_instance_lock};
 pub use log::{LinuxLog, state_dir, state_dir_in};

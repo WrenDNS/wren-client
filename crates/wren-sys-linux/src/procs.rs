@@ -98,6 +98,12 @@ impl LinuxProcessInfo {
         Some(ProcessId { pid, start })
     }
 
+    /// The logind session of this process, from its own cgroup. `None` when it cannot be learned:
+    /// the tray then takes no lock (design 5.2).
+    pub fn own_session(&self) -> Option<String> {
+        self.session_of(std::process::id())
+    }
+
     /// The session of process `pid`, from its cgroup. `None` when it cannot be learned.
     fn session_of(&self, pid: u32) -> Option<String> {
         let cgroup = read_in(&open_process(pid)?, "cgroup")?;

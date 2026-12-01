@@ -38,3 +38,8 @@ pub fn install() -> io::Result<()> {
 pub fn stop_requested() -> bool {
     STOP.load(Ordering::SeqCst)
 }
+
+/// The flag the handler sets, for the tray and the watcher to read.
+pub fn flag() -> &'static AtomicBool {
+    &STOP
+}
