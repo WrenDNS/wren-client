@@ -315,21 +315,56 @@ impl StopEvent {
     }
 }
 
-/// Opens the stop event named `name` for a wait only, when it exists. The event is never created
-/// here, so a watcher that looks at it leaves nothing behind.
+/// The security text the tray's own stop event gets for this user (see [`own_security`]), or `None`
+/// when it cannot be worked out.
+fn own_event_security() -> Option<String> {
+    let sid = user_sid_text()?;
+    let sddl = wide(&stop_sddl(&sid));
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `sddl` is NUL-terminated and lives for the call. The descriptor is written by the call
+    // with memory freed below.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let own = own_security(&attributes);
+    // SAFETY: the descriptor came from the conversion above and is freed once, here.
+    unsafe { LocalFree(descriptor as HLOCAL) };
+    own
+}
+
+/// Opens the stop event named `name` for a wait only, when it exists and is a tray's own: this user
+/// owns it, and its access list and integrity label are those of the tray's event (the rule of
+/// [`create`]). An event another program made under the name is not a stop: a signalled one would end
+/// the watcher after a crash of the tray, in place of the restart (design 5.1). The event is never
+/// created here, so a watcher that looks at it leaves nothing behind.
 fn open_for_wait(name: &str) -> Option<OwnedHandle> {
+    let own = own_event_security()?;
     let text = wide(name);
     // SAFETY: `text` is NUL-terminated and lives for the call.
-    let handle = unsafe { OpenEventW(SYNCHRONIZE, 0, text.as_ptr()) };
+    let handle = unsafe { OpenEventW(READ_CONTROL | SYNCHRONIZE, 0, text.as_ptr()) };
     if handle.is_null() {
         return None;
     }
     // SAFETY: `handle` is a new handle from `OpenEventW`, owned by nothing else.
-    Some(unsafe { OwnedHandle::from_raw_handle(handle) })
+    let event = unsafe { OwnedHandle::from_raw_handle(handle) };
+    ours(event, &own).map(|event| event.handle)
 }
 
-/// Whether the event named `name` exists and is signalled now. Waits no time; an event that does not
-/// exist is not signalled.
+/// Whether the event named `name` exists, is a tray's own and is signalled now. Waits no time; an
+/// event that does not exist, or that another program made, is not signalled.
 pub fn is_signalled(name: &str) -> bool {
     open_for_wait(name).is_some_and(|event| {
         // SAFETY: the handle is live for the call (owned by `event`); the timeout is zero.
@@ -338,8 +373,8 @@ pub fn is_signalled(name: &str) -> bool {
 }
 
 /// Waits up to `wait` for the event named `name` to be signalled. Returns true when it was. When the
-/// event does not exist, the wait is a plain sleep and the answer is false (the watcher then starts
-/// the tray again after its wait).
+/// event does not exist or is not a tray's own, the wait is a plain sleep and the answer is false (the
+/// watcher then starts the tray again after its wait).
 pub fn wait_named(name: &str, wait: std::time::Duration) -> bool {
     let Some(event) = open_for_wait(name) else {
         std::thread::sleep(wait);
