@@ -36,7 +36,7 @@ following a link and checked for its owner (`crates/wren-msi-ca/src/trays.rs`).
 
 | Action | When | Rollback |
 |---|---|---|
-| `WrenStopTraysInstall` (before `RemoveExistingProducts`) | install and upgrade, not repair | none (the trays restart at the next sign-in) |
+| (none; an older release's own uninstall stops its trays in `RemoveExistingProducts`) | upgrade | none |
 | `WrenRegisterTask` (after `InstallFiles`) | install and upgrade | `WrenRollbackRegisterTask` removes the task on a fresh install |
 | `WrenStartTask` (after `WrenRegisterTask`) | install and upgrade | `WrenStopTraysRollback` stops what it started |
 | `WrenStopTraysRemove` (before `RemoveFiles`) | uninstall | none |

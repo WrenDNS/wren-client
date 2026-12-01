@@ -91,16 +91,10 @@
       name) or a rollback. Each deferred action is set by an immediate action of the same name
       before it, as the Windows Installer requires. None runs on a repair (REINSTALL).
 
-      Order on install and upgrade: stop the trays before the old program is removed (MajorUpgrade
-      runs RemoveExistingProducts), register the task after the files, then start it. Order on
+      Order on install and upgrade: register the task after the files, then start it. Order on
       uninstall: stop the trays before the files are removed, then remove the task.
     -->
     <Binary Id="WrenMsiCa" SourceFile="$(var.CustomActionPath)" />
-
-    <CustomAction Id="SetWrenStopTraysInstall" Property="WrenStopTraysInstall"
-                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
-    <CustomAction Id="WrenStopTraysInstall" BinaryKey="WrenMsiCa" DllEntry="WrenStopTrays"
-                  Execute="deferred" Impersonate="no" Return="check" />
 
     <CustomAction Id="SetWrenStopTraysRemove" Property="WrenStopTraysRemove"
                   Value="[ProgramFiles64Folder]Wren\wren.exe" />
@@ -138,10 +132,10 @@
                   Execute="rollback" Impersonate="no" Return="ignore" />
 
     <InstallExecuteSequence>
-      <!-- Install and upgrade: stop the trays before the old program goes (MajorUpgrade). -->
-      <Custom Action="SetWrenStopTraysInstall" Before="WrenStopTraysInstall">NOT REMOVE AND NOT REINSTALL</Custom>
-      <Custom Action="WrenStopTraysInstall" Before="RemoveExistingProducts">NOT REMOVE AND NOT REINSTALL</Custom>
-
+      <!-- Install and upgrade. The trays of an older release are stopped by that release's own
+           uninstall sequence (the removal of the old product in RemoveExistingProducts runs its
+           WrenStopTraysRemove before its files go). Nothing may sit between InstallInitialize and
+           RemoveExistingProducts (MSI error 2613, ICE63), so this package adds no action there. -->
       <!-- Install and upgrade: the task after the files, then one start of it. -->
       <Custom Action="SetWrenRegisterTask" Before="WrenRegisterTask">NOT REMOVE AND NOT REINSTALL</Custom>
       <Custom Action="WrenRegisterTask" After="InstallFiles">NOT REMOVE AND NOT REINSTALL</Custom>

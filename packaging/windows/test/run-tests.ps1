@@ -310,7 +310,7 @@ foreach ($row in $tables.Binary) { Write-Output ("   BINARY: " + ($row -join ' |
 $perUser = @($tables.Registry | Where-Object { $_[1] -eq '1' -or $_[1] -eq '-1' })
 Add-Result 'no per-user registry entries (HKCU)' ($perUser.Count -eq 0) "registry rows $($tables.Registry.Count); per-user rows $($perUser.Count)"
 $caNames = @($tables.CustomAction | ForEach-Object { $_[0] })
-$expectedCa = @('SetWrenStopTraysInstall', 'WrenStopTraysInstall', 'SetWrenStopTraysRemove', 'WrenStopTraysRemove', 'SetWrenRegisterTask', 'WrenRegisterTask', 'SetWrenStartTask', 'WrenStartTask', 'SetWrenRemoveTask', 'WrenRemoveTask', 'WrenRollbackRegisterTask', 'SetWrenStopTraysRollback', 'WrenStopTraysRollback', 'SetWrenRollbackRemoveTask', 'WrenRollbackRemoveTask')
+$expectedCa = @('SetWrenStopTraysRemove', 'WrenStopTraysRemove', 'SetWrenRegisterTask', 'WrenRegisterTask', 'SetWrenStartTask', 'WrenStartTask', 'SetWrenRemoveTask', 'WrenRemoveTask', 'WrenRollbackRegisterTask', 'SetWrenStopTraysRollback', 'WrenStopTraysRollback', 'SetWrenRollbackRemoveTask', 'WrenRollbackRemoveTask')
 $extra = @($caNames | Where-Object { $_ -notin $expectedCa })
 Add-Result 'custom actions are exactly the design set' ($extra.Count -eq 0 -and $caNames.Count -eq $expectedCa.Count) "custom actions $($caNames.Count); not in the design: $($extra -join ',')"
 $binNames = @($tables.Binary | ForEach-Object { $_[0] })
