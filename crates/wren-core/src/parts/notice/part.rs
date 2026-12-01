@@ -191,6 +191,13 @@ impl NoticePart {
         self.notice_on() || !self.answered
     }
 
+    /// Whether a second instance's request shows the notice again (design 5.2): a notice applies and
+    /// the `when_hidden` in force is not `icon_only`. Untrusted and read-error displays count as
+    /// `notify_and_report` (or the last good read's value, for a read error after one).
+    pub fn second_instance_offer(&self) -> bool {
+        self.notice_on() && self.when_in_force() != WhenHidden::IconOnly
+    }
+
     /// Whether this tray has yielded the notice to another app in this session.
     pub fn yielded(&self) -> bool {
         self.role == Some(Role::Yield)

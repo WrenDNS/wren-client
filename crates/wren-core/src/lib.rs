@@ -3,7 +3,9 @@
 
 #![warn(missing_docs)]
 
+pub mod art;
 pub mod clock;
+pub mod driver;
 pub mod explain_url;
 pub mod ifaces;
 pub mod instance;
@@ -14,3 +16,5 @@ pub mod status;
 pub mod text;
 pub mod texts;
 pub mod time;
+pub mod tray;
+pub mod watch;
