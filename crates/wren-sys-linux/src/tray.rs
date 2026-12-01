@@ -412,7 +412,7 @@ struct DriverContext {
 /// The driver's loop (design 3.4): it waits for the next message or its next wake, takes the step,
 /// and carries out what the step asks for. A panic in the step gives the safe answer (design 3.2).
 fn run_driver(mut ctx: DriverContext, inbox: Receiver<Msg>, clock: SystemClock) {
-    let mut driver = Driver::new(ctx.me);
+    let mut driver = Driver::with_balloon_needs_icon(ctx.me, false);
     let local = LinuxLocalTime;
     let procs = LinuxProcessInfo;
     let mut last_good: Option<Status> = None;

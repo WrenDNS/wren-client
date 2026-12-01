@@ -119,6 +119,9 @@ pub struct Driver {
     icon: IconState,
     /// Whether the user interface has the icon on the taskbar.
     icon_added: bool,
+    /// Whether the sign-in balloon waits for an added icon. Windows needs one (its balloon hangs on
+    /// the icon, design 2.4); macOS and Linux show a notification with no icon (design 2.4).
+    balloon_needs_icon: bool,
     /// Whether a notice applied at the last step (for the log).
     last_on: bool,
     /// The role at the last step (for the log).
@@ -134,13 +137,21 @@ pub struct Driver {
 }
 
 impl Driver {
-    /// The driver for the tray process `me`. Nothing is read or shown until the first step.
+    /// The driver for the tray process `me` on Windows, where the balloon needs an added icon.
+    /// Nothing is read or shown until the first step.
     pub fn new(me: ProcessId) -> Self {
+        Self::with_balloon_needs_icon(me, true)
+    }
+
+    /// The driver for the tray process `me`. `balloon_needs_icon` is true on Windows (design 2.4) and
+    /// false where a notification needs no icon (macOS and Linux).
+    pub fn with_balloon_needs_icon(me: ProcessId, balloon_needs_icon: bool) -> Self {
         Self {
             part: NoticePart::new(me),
             me,
             icon: IconState::Unknown,
             icon_added: false,
+            balloon_needs_icon,
             last_on: false,
             last_role: None,
             last_untrusted: None,
@@ -268,7 +279,8 @@ impl Driver {
         if report.start_read {
             cmds.push(Cmd::StartRead);
         }
-        if report.show_notification && self.icon_added {
+        let icon_ready = self.icon_added || !self.balloon_needs_icon;
+        if report.show_notification && icon_ready {
             cmds.push(Cmd::Balloon);
         }
         if report.notice_on != self.last_on {
@@ -696,6 +708,20 @@ mod tests {
             icon_of(&cmds).cloned().flatten().is_some(),
             "the icon is still wanted"
         );
+    }
+
+    #[test]
+    fn where_a_balloon_needs_no_icon_a_failed_icon_add_still_shows_the_sign_in_balloon() {
+        // macOS and Linux (design 2.4): a notification does not need the icon, so when the status
+        // item cannot be made the person is still told. Windows keeps its rule (the test above).
+        let mut rig = Rig::new(handed(Some(good_file("notify_and_report"))));
+        rig.driver = Driver::with_balloon_needs_icon(ME, false);
+        rig.send(Msg::Tick);
+        rig.send(Msg::Read(handed(Some(good_file("notify_and_report")))));
+        rig.send(Msg::IconAdded(false));
+        rig.wait(Duration::from_secs(6));
+        let cmds = rig.send(Msg::Tick);
+        assert!(has(&cmds, &Cmd::Balloon), "the hidden icon is announced");
     }
 
     #[test]
