@@ -66,6 +66,17 @@ function Add-Result([string]$Name, [bool]$Pass, [string]$Detail) {
 # (for example an elevation prompt) must fail the check, not hold the job until its timeout.
 $WaitLimitSeconds = 300
 
+# Starts a program with its input and output in files of the test folder, never in this step's
+# handles. Returns the process.
+function Start-Outside([string]$FilePath, [string[]]$Arguments, [string]$Name) {
+    $in = Join-Path $Work ($Name + '-in.txt')
+    if (-not (Test-Path -LiteralPath $in)) { '' | Set-Content -LiteralPath $in -Encoding ASCII }
+    $out = Join-Path $Work ($Name + '-out.txt')
+    $err = Join-Path $Work ($Name + '-err.txt')
+    return Start-Process -FilePath $FilePath -ArgumentList $Arguments -PassThru -WindowStyle Hidden `
+        -RedirectStandardInput $in -RedirectStandardOutput $out -RedirectStandardError $err
+}
+
 function Wait-Limited($Process) {
     if ($Process.WaitForExit($WaitLimitSeconds * 1000)) { return $true }
     try { $Process.Kill() } catch { }
@@ -75,7 +86,9 @@ function Wait-Limited($Process) {
 function Invoke-Msiexec([string[]]$Arguments, [string]$LogName) {
     $log = Join-Path $Work $LogName
     $all = @($Arguments) + @('/qn', '/norestart', '/l*v', $log)
-    $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList $all -PassThru
+    # Every started process gets its own files for input and output: a child that inherits this
+    # step's handles keeps the step from ever ending on the runner.
+    $process = Start-Outside 'msiexec.exe' $all ('msiexec-' + [System.IO.Path]::GetFileNameWithoutExtension($LogName))
     if (-not (Wait-Limited $process)) {
         Write-Host "   msiexec $($Arguments -join ' ') did not end within $WaitLimitSeconds seconds; killed"
         return [pscustomobject]@{ Code = -1; Log = $log }
@@ -142,9 +155,12 @@ function Invoke-AsStandardUser([string]$Script, [string]$Name) {
     $Script | Set-Content -LiteralPath $file -Encoding UTF8
     $secure = ConvertTo-SecureString $script:AccountPassword -AsPlainText -Force
     $cred = New-Object System.Management.Automation.PSCredential(".\$($script:Account)", $secure)
+    $in = Join-Path $Work ($Name + '-in.txt')
+    '' | Set-Content -LiteralPath $in -Encoding ASCII
+    $err = Join-Path $Work ($Name + '-err.txt')
     $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $file) `
-        -Credential $cred -PassThru -WindowStyle Hidden -RedirectStandardOutput $out `
-        -RedirectStandardError (Join-Path $Work ($Name + '-err.txt'))
+        -Credential $cred -PassThru -WindowStyle Hidden -RedirectStandardInput $in `
+        -RedirectStandardOutput $out -RedirectStandardError $err
     $limited = Wait-Limited $p
     $lines = @()
     if (Test-Path -LiteralPath $out) { $lines = @(Get-Content -LiteralPath $out) }
@@ -228,8 +244,7 @@ $pidsBefore = @()
 try {
     # The tray keeps running after this script ends. Its output goes to files, not to this step's
     # pipes: a child that holds the step's pipes keeps the job's step from ever ending.
-    $started = Start-Process -FilePath $Program -ArgumentList '--tray' -PassThru -WindowStyle Hidden `
-        -RedirectStandardOutput (Join-Path $Work 'tray-out.txt') -RedirectStandardError (Join-Path $Work 'tray-err.txt')
+    $started = Start-Outside $Program @('--tray') 'tray'
     Start-Sleep -Seconds 3
     $pidsBefore = @(Get-TrayProcesses | ForEach-Object { $_.ProcessId })
     Add-Result 'tray process started for the upgrade test' ($pidsBefore.Count -ge 1) "pids $($pidsBefore -join ',') (the process may exit at once on a runner with no desktop)"

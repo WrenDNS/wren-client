@@ -83,6 +83,7 @@ jobs:
       # The install tests (design 7.1 and 11.4). Output goes to the job log.
       - name: Install tests on the runner
         shell: pwsh
+        timeout-minutes: 25
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'msi'
           $program = (Resolve-Path 'target\release\wren.exe').Path
@@ -95,3 +96,12 @@ jobs:
             -VersionA $env:WREN_MSI_VERSION_A `
             -VersionB $env:WREN_MSI_VERSION_B
           if ($LASTEXITCODE -ne 0) { throw 'install tests failed' }
+
+      # Ends whatever the tests left running (a tray, a watcher), so that no process of the test
+      # holds the job open. The installer's own uninstall is the test's job, not this step's.
+      - name: Stop anything the tests left running
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Process -Name wren -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Write-Output 'done'
