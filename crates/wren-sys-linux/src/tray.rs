@@ -9,17 +9,19 @@
 //! watcher when the watcher is on the bus, and again when the watcher comes back. Without a watcher
 //! the icon is `hidden` and the sign-in notification carries the notice (design 2.4).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wren_core::clock::Clock;
 use wren_core::driver::{Cmd, Driver, Msg};
 use wren_core::ifaces::{IconState, NoticeFiles, ProcessId};
 use wren_core::instance::{Start, start_for};
-use wren_core::linux_tray::{action_is_ours, balloon, from_the_bus, icon_state_for_host};
+use wren_core::linux_tray::{
+    action_is_ours, balloon, from_the_bus, from_the_owner, icon_state_for_host,
+};
 use wren_core::log::Event;
 use wren_core::panel::Row;
 #[cfg(test)]
@@ -39,7 +41,8 @@ use crate::panic::guarded;
 use crate::procs::LinuxProcessInfo;
 use crate::system::{LinuxLocalTime, SystemClock, effective_uid};
 use crate::watcher::{
-    SESSION_RULES, SYSTEM_RULE, has_owner, host_registered, name_owner_changed, register,
+    LOGIN_NAME, SESSION_RULES, SYSTEM_RULE, has_owner, host_registered, name_owner_changed,
+    register,
 };
 use crate::{LinuxNoticeFiles, take_instance_lock};
 
@@ -54,6 +57,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const STOP_WAIT: Duration = Duration::from_secs(2);
 /// How long each step of the bus thread waits for the bus before it looks at its other inputs.
 const BUS_STEP: Duration = Duration::from_millis(20);
+/// How often, at most, the tray asks the system bus again who the login service is, when a sleep
+/// signal comes from a connection it does not know as that service.
+const LOGIN_ASK_EVERY: Duration = Duration::from_secs(5);
 
 /// What the system and this program need to run one tray: the folders, the bus, and the stop flag.
 #[derive(Debug)]
@@ -66,6 +72,8 @@ pub struct Options {
     pub state_dir: Option<PathBuf>,
     /// The session bus's socket path, or `None` for the session bus named by the environment.
     pub bus_path: Option<PathBuf>,
+    /// The system bus's socket path for a test, or `None` for the system bus of the computer.
+    pub system_bus_path: Option<PathBuf>,
     /// Set when a stop is asked for (a signal, or a test).
     pub stop: &'static AtomicBool,
 }
@@ -165,7 +173,7 @@ fn serve_session(mut bus: Bus, me: ProcessId, options: &Options) -> u8 {
     thread::spawn(move || run_driver(driver_context, inbox, clock));
 
     let mut ui = Ui::new(to_driver.clone());
-    ui.start(&mut bus);
+    ui.start(&mut bus, options.system_bus_path.as_deref());
     loop {
         let stopped = options.stop.load(Ordering::SeqCst);
         // A tray whose session bus is gone has no icon and can send no notification, so it must not
@@ -192,15 +200,17 @@ fn serve_session(mut bus: Bus, me: ProcessId, options: &Options) -> u8 {
             // The sleep signal is an extra: the tray goes on without the system bus.
             ui.system = None;
         }
-        if let Some(system) = ui.system.as_mut() {
+        if let Some(mut system) = ui.system.take() {
             system.pump(Duration::ZERO);
             while let Some(signal) = system.next_signal() {
                 if signal.member.as_deref() == Some("PrepareForSleep")
                     && signal.bool_arg(0) == Some(false)
+                    && ui.sleep_signal_counts(&mut system, &signal)
                 {
                     let _ = ui.to_driver.send(Msg::Wake);
                 }
             }
+            ui.system = Some(system);
         }
     }
 }
@@ -222,6 +232,10 @@ struct Ui {
     last_notice: Option<(Shown, String)>,
     /// The system bus, when it can be reached, for the sleep signal (design 4.4).
     system: Option<Bus>,
+    /// The connection that owns the login service's name on the system bus, as the bus said last,
+    /// and when it was asked. A sleep signal counts from that connection only.
+    login: Option<String>,
+    login_asked: Option<Instant>,
 }
 
 impl Ui {
@@ -233,17 +247,42 @@ impl Ui {
             shown: false,
             last_notice: None,
             system: None,
+            login: None,
+            login_asked: None,
         }
     }
 
+    /// Whether a sleep signal on the system bus is the login service's own (design 10.6): its
+    /// sender must be the connection that owns the service's name. The system bus lets every user
+    /// send such a signal. When the sender is not the owner the tray knows, the bus is asked again
+    /// (the service may have started anew), at most once in [`LOGIN_ASK_EVERY`].
+    fn sleep_signal_counts(&mut self, system: &mut Bus, signal: &Message) -> bool {
+        let sender = signal.sender.as_deref();
+        if from_the_owner(sender, self.login.as_deref()) {
+            return true;
+        }
+        let now = Instant::now();
+        let may_ask = self
+            .login_asked
+            .is_none_or(|asked| now.saturating_duration_since(asked) >= LOGIN_ASK_EVERY);
+        if !may_ask {
+            return false;
+        }
+        self.login_asked = Some(now);
+        self.login = system.name_owner(LOGIN_NAME);
+        from_the_owner(sender, self.login.as_deref())
+    }
+
     /// The bus setup: the item's name, the rules, the system bus, and the first registration.
-    fn start(&mut self, bus: &mut Bus) {
+    fn start(&mut self, bus: &mut Bus, system_bus: Option<&Path>) {
         let _ = bus.request_name(&self.name);
         for rule in SESSION_RULES {
             let _ = bus.add_match(rule);
         }
-        self.system = Bus::system().ok().map(|mut system| {
+        self.system = Bus::system(system_bus).ok().map(|mut system| {
             let _ = system.add_match(SYSTEM_RULE);
+            self.login = system.name_owner(LOGIN_NAME);
+            self.login_asked = Some(Instant::now());
             system
         });
         self.refresh(bus, true);

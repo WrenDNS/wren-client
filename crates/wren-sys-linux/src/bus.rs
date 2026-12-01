@@ -162,14 +162,17 @@ impl Bus {
         Self::open(addr.map_err(|_| BusError("bus-address"))?, true)
     }
 
-    /// Connects to the system bus, or fails when there is none.
-    pub fn system() -> Result<Self, BusError> {
-        let path = match std::env::var("DBUS_SYSTEM_BUS_ADDRESS") {
-            Ok(value) => match session_bus_address(&value) {
+    /// Connects to the system bus, or fails when there is none. `at` is the socket of the bus for
+    /// a test; `None` is the bus of the system: the one `DBUS_SYSTEM_BUS_ADDRESS` names, else the
+    /// fixed path.
+    pub fn system(at: Option<&Path>) -> Result<Self, BusError> {
+        let path = match (at, std::env::var("DBUS_SYSTEM_BUS_ADDRESS")) {
+            (Some(path), _) => path.to_path_buf(),
+            (None, Ok(value)) => match session_bus_address(&value) {
                 Some(BusAddress::Path(bytes)) => Path::new(OsStr::from_bytes(&bytes)).to_path_buf(),
                 _ => return Err(BusError("system-bus")),
             },
-            Err(_) => Path::new(SYSTEM_SOCKET).to_path_buf(),
+            (None, Err(_)) => Path::new(SYSTEM_SOCKET).to_path_buf(),
         };
         // The system bus is not this user's: its socket has a fixed path that only root can make.
         let addr = SocketAddr::from_pathname(path).map_err(|_| BusError("system-bus"))?;
@@ -233,6 +236,12 @@ impl Bus {
         let from = self.answerer(dest, deadline)?;
         let msg = Message::call(dest, path, iface, member, args.to_vec());
         self.exchange(msg, &from, deadline)
+    }
+
+    /// The connection that owns `name` now, as the bus says, or `None` when nobody owns it or the
+    /// bus does not answer within [`CALL_TIMEOUT`].
+    pub fn name_owner(&mut self, name: &str) -> Option<String> {
+        self.owner(name, Instant::now() + CALL_TIMEOUT)
     }
 
     /// The bus name of the connection that answers a call to `dest`: `dest` itself when it is the

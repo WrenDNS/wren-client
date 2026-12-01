@@ -28,6 +28,7 @@ pub fn run_tray() -> ExitCode {
         runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
         state_dir: state,
         bus_path: None,
+        system_bus_path: None,
         stop: stop::flag(),
     };
     ExitCode::from(tray::run(options))

@@ -148,6 +148,16 @@ pub fn reply_counts(sender: Option<&str>, answerer: &str) -> bool {
     sender == Some(answerer) || from_the_bus(sender)
 }
 
+/// Whether a signal comes from the connection that owns a service's name (design 10.6). `owner`
+/// is the connection the bus names as the owner, `None` when the name has none. The system bus
+/// lets every user of the computer send a signal, to everyone or to one connection, so a signal
+/// that says "the computer has woken" counts only from the login service itself: every such
+/// signal starts the timer of the sign-in notice again, and another user who sends one every few
+/// seconds would hold the notice back for good.
+pub fn from_the_owner(sender: Option<&str>, owner: Option<&str>) -> bool {
+    matches!((sender, owner), (Some(sender), Some(owner)) if sender == owner && owner.starts_with(':'))
+}
+
 /// One item of the menu (design 2.3). The ids are the row's place plus one: DBusMenu's root is 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuItem {
@@ -378,6 +388,28 @@ mod tests {
         assert!(!bus_peer_ok(Some(1001), 1000));
         assert!(!bus_peer_ok(Some(0), 1000), "not the bus of root either");
         assert!(!bus_peer_ok(None, 1000), "an unknown peer is not taken");
+    }
+
+    #[test]
+    fn a_signal_counts_only_from_the_owner_of_the_name() {
+        assert!(from_the_owner(Some(":1.4"), Some(":1.4")));
+        assert!(
+            !from_the_owner(Some(":1.77"), Some(":1.4")),
+            "another user on the system bus"
+        );
+        assert!(
+            !from_the_owner(Some(":1.77"), None),
+            "the name has no owner"
+        );
+        assert!(!from_the_owner(None, Some(":1.4")), "no sender");
+        assert!(!from_the_owner(None, None));
+        assert!(
+            !from_the_owner(
+                Some("org.freedesktop.login1"),
+                Some("org.freedesktop.login1")
+            ),
+            "an owner is a connection, not a name"
+        );
     }
 
     #[test]

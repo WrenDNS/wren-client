@@ -506,6 +506,8 @@ fn options(status: PathBuf, socket: PathBuf) -> (Options, &'static AtomicBool) {
             runtime_dir: None,
             state_dir: None,
             bus_path: Some(socket),
+            // No test but the ones of the sleep signal has a system bus: a path with no socket.
+            system_bus_path: Some(PathBuf::from("/nonexistent/wren-test/system-bus")),
             stop,
         },
         stop,
@@ -1848,6 +1850,160 @@ fn a_forged_reply_cannot_say_that_a_tray_host_is_registered() {
     assert!(
         body.contains(CONTACT),
         "the notice has the words of a session with no tray host: {body}"
+    );
+    assert_eq!(end(stop, tray), 0);
+}
+
+/// A private bus that stands for the system bus, in a folder of its own under the scratch folder.
+fn system_bus(scratch: &Scratch) -> Bus {
+    let dir = scratch.join("system");
+    std::fs::create_dir_all(&dir).expect("a folder for the system bus");
+    Bus::start(&dir)
+}
+
+/// The unique names of the other connections on the bus of `conn`.
+fn other_connections(conn: &mut Conn) -> Vec<String> {
+    let Ok(reply) = call(
+        conn,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "ListNames",
+        &[],
+    ) else {
+        return Vec::new();
+    };
+    string_array(reply.body.first())
+        .into_iter()
+        .filter(|name| name.starts_with(':'))
+        .collect()
+}
+
+/// Sends "the computer has woken" from `conn`: once to everyone, and once to each connection
+/// alone, which no rule of the receiver filters.
+fn send_woken(conn: &mut Conn) {
+    let args = [b(false)];
+    let path = "/org/freedesktop/login1";
+    let iface = "org.freedesktop.login1.Manager";
+    conn.emit(None, path, iface, "PrepareForSleep", &args);
+    for name in other_connections(conn) {
+        conn.emit(Some(&name), path, iface, "PrepareForSleep", &args);
+    }
+}
+
+#[test]
+fn a_sleep_signal_of_another_user_does_not_hold_the_sign_in_notice_back() {
+    let _guard = serial();
+    if !is_root() {
+        eprintln!("skipped: the status file must be owned by root (design 4.1)");
+        return;
+    }
+    let scratch = Scratch::new("tray-forged-wake");
+    let bus = Bus::start(scratch.path());
+    let system = system_bus(&scratch);
+    // The login service is on the system bus and says nothing.
+    let mut login = connect(&system.socket);
+    call(
+        &mut login,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "RequestName",
+        &[s("org.freedesktop.login1"), u(0)],
+    )
+    .expect("the login service has its name");
+    let sent: Log = Arc::default();
+    let _notes = notifications(bus.socket.clone(), sent.clone());
+    let (mut options, stop) = options(
+        status_dir(&scratch, "notify_and_report"),
+        bus.socket.clone(),
+    );
+    options.system_bus_path = Some(system.socket.clone());
+    // Another user of the computer is on the system bus too, and says "the computer has woken"
+    // twice a second. Each wake starts the timer of the sign-in notice again (design 4.4), so a
+    // tray that believes these never sends the notice.
+    let halt = Arc::new(AtomicBool::new(false));
+    let flag = halt.clone();
+    let socket = system.socket.clone();
+    let forger = thread::spawn(move || {
+        let mut conn = connect(&socket);
+        while !flag.load(Ordering::SeqCst) {
+            send_woken(&mut conn);
+            thread::sleep(Duration::from_millis(500));
+        }
+    });
+    let tray = thread::spawn(move || run(options));
+    let notified = wait_for(Duration::from_secs(20), || {
+        seen(&sent)
+            .iter()
+            .any(|seen| matches!(seen, Seen::Notified { .. }))
+    });
+    halt.store(true, Ordering::SeqCst);
+    let _ = forger.join();
+    assert!(
+        notified,
+        "the sign-in notice is sent although another user keeps saying that the computer woke"
+    );
+    assert_eq!(end(stop, tray), 0);
+}
+
+/// The contact line the menu shows now (the row after the status row), if the menu has it.
+fn menu_has(client: &mut Conn, words: &str) -> bool {
+    menu_labels(client).iter().any(|(_, label)| label == words)
+}
+
+#[test]
+fn the_sleep_signal_of_the_login_service_makes_the_tray_read_at_once_and_a_forged_one_does_not() {
+    let _guard = serial();
+    if !is_root() {
+        eprintln!("skipped: the status file must be owned by root (design 4.1)");
+        return;
+    }
+    let scratch = Scratch::new("tray-wake");
+    let bus = Bus::start(scratch.path());
+    let system = system_bus(&scratch);
+    let mut login = connect(&system.socket);
+    call(
+        &mut login,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "RequestName",
+        &[s("org.freedesktop.login1"), u(0)],
+    )
+    .expect("the login service has its name");
+    let _watch = watcher(bus.socket.clone(), true, Arc::default());
+    let status = status_dir(&scratch, "icon_only");
+    let (mut options, stop) = options(status.clone(), bus.socket.clone());
+    options.system_bus_path = Some(system.socket.clone());
+    let tray = thread::spawn(move || run(options));
+    let mut client = connect(&bus.socket);
+    assert!(
+        wait_for(Duration::from_secs(10), || menu_has(&mut client, CONTACT)),
+        "the menu shows the contact line of the first read"
+    );
+    // The status file changes. The tray reads it again at its next poll, half a minute away.
+    let changed = "Ask the other admin";
+    let json = std::fs::read_to_string(status.join("notice.json"))
+        .expect("the status file")
+        .replace(CONTACT, changed);
+    wren_testwriter::write_status(&status, json.as_bytes(), 0o755, 0o644, 0)
+        .expect("the status file is written again");
+    // Another user says "the computer has woken": nothing is read.
+    let mut forger = connect(&system.socket);
+    for _ in 0..4 {
+        send_woken(&mut forger);
+        thread::sleep(Duration::from_millis(500));
+    }
+    assert!(
+        menu_has(&mut client, CONTACT) && !menu_has(&mut client, changed),
+        "a sleep signal that is not the login service's makes the tray do nothing"
+    );
+    // The login service says it: the tray reads at once.
+    send_woken(&mut login);
+    assert!(
+        wait_for(Duration::from_secs(8), || menu_has(&mut client, changed)),
+        "the login service's own signal makes the tray read at once (design 4.4)"
     );
     assert_eq!(end(stop, tray), 0);
 }

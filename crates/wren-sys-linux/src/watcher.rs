@@ -21,9 +21,13 @@ pub const SESSION_RULES: [&str; 3] = [
     "type='signal',interface='org.kde.StatusNotifierWatcher',member='StatusNotifierHostRegistered'",
     "type='signal',interface='org.freedesktop.Notifications',member='ActionInvoked'",
 ];
-/// The rule for the sleep signal on the system bus.
-pub const SYSTEM_RULE: &str =
-    "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'";
+/// The name of the login service on the system bus, which alone says that the computer sleeps or
+/// has woken.
+pub const LOGIN_NAME: &str = "org.freedesktop.login1";
+/// The rule for the sleep signal on the system bus. It names the sender, so the bus hands over
+/// the login service's own signal only. A signal sent to the tray's connection alone passes any
+/// rule; the tray checks the sender of each one itself (`Ui::sleep_signal_counts`).
+pub const SYSTEM_RULE: &str = "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'";
 
 /// Whether a name has an owner on the bus (`org.freedesktop.DBus.NameHasOwner`). `false` on any
 /// error.
