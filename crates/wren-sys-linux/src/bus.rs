@@ -8,6 +8,17 @@
 //! Abstract addresses use std's Linux extension. The connection is made on a thread with a
 //! deadline of [`CONNECT_TIMEOUT`]; every later read and write has a deadline of its own, and a
 //! connection that cannot finish a message is lost. A lost connection ends the tray (design 5.3).
+//!
+//! What comes in is the traffic of the bus itself and whatever any program of the session sends
+//! through the bus. Two rules follow from that:
+//!
+//! - A message the bus relays is well formed, but it can pass every limit this client has. Such a
+//!   message costs its sender that message and nothing else: it is passed over without being kept
+//!   (a call is answered with an error), and the connection stays. Only bytes that are no message
+//!   at all, which no bus relays, lose the connection.
+//! - A reply counts only when it comes from the connection that was called, or from the bus
+//!   itself. Any program can send a reply with the next serial to the tray; it must not be able to
+//!   answer in the name of the tray host or of the notification service.
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -23,8 +34,8 @@ use std::time::{Duration, Instant};
 
 pub use wren_core::dbus::Value;
 use wren_core::dbus::sasl::{self, ServerLine};
-use wren_core::dbus::{Kind, Message, frame_len};
-use wren_core::linux_tray::{BusAddress, bus_peer_ok, session_bus_address};
+use wren_core::dbus::{Error, Kind, Message, frame_extent, frame_len, header_len};
+use wren_core::linux_tray::{BusAddress, bus_peer_ok, reply_counts, session_bus_address};
 
 use crate::system::effective_uid;
 
@@ -52,6 +63,27 @@ pub const MAX_QUEUE: usize = 64;
 /// this much, not [`wren_core::dbus::MAX_MESSAGE`] times.
 pub const MAX_KEPT: usize = 64 * 1024;
 
+/// The most values (see `wren_core::dbus::MAX_VALUES`) a message this connection reads may hold.
+/// The calls the tray serves, the signals it asks for and the replies it waits for hold a few
+/// dozen. A byte on the wire can be a value of fifty bytes or more in memory, so this number, with
+/// [`MAX_KEPT`] and [`MAX_QUEUE`], is what bounds the memory a peer can make the tray hold.
+pub const MAX_KEPT_VALUES: usize = 512;
+
+/// The most bytes one read takes from the bus for the messages that are kept. The tray's loop
+/// serves what one read brought before it reads again, so a read must not bring more calls than
+/// the queue holds.
+const READ_CHUNK: usize = 4096;
+/// The most bytes one read takes of a frame that is passed over, and the most such reads in one
+/// step. These bytes are dropped as they are read, so a frame of the largest size the bus relays
+/// is gone in a second or two and the tray hears the bus again.
+const SKIP_CHUNK: usize = 64 * 1024;
+const SKIP_READS: usize = 64;
+
+/// The error a call gets when it is over a limit of this client, or when the queue is full.
+const LIMITS_EXCEEDED: &str = "org.freedesktop.DBus.Error.LimitsExceeded";
+/// The error a call gets when it names a descriptor type, which this client never takes.
+const NOT_SUPPORTED: &str = "org.freedesktop.DBus.Error.NotSupported";
+
 /// The flag of a method call whose sender wants no reply (`NO_REPLY_EXPECTED`). No reply or error
 /// reply is sent for such a call.
 const NO_REPLY_EXPECTED: u8 = 0x1;
@@ -73,8 +105,12 @@ pub struct Bus {
     inbuf: Vec<u8>,
     /// The serial of the last message sent.
     serial: u32,
-    /// The serial of the call waiting for its reply, if one is waiting.
-    awaited: Option<u32>,
+    /// The call waiting for its reply, if one is waiting: its serial, and the bus name of the
+    /// connection whose reply counts.
+    awaited: Option<(u32, String)>,
+    /// How many bytes of a frame over the size cap are still to come. They are dropped as they
+    /// arrive.
+    skip: usize,
     /// The reply to the call waiting, once it has arrived.
     answer: Option<Message>,
     /// Method calls addressed to this connection, not yet taken.
@@ -181,8 +217,10 @@ impl Bus {
         Ok(code == PRIMARY_OWNER || code == ALREADY_OWNER)
     }
 
-    /// Makes a method call to `dest` and returns the reply, or the error. The call waits at most
-    /// [`CALL_TIMEOUT`] for its reply; a reply to another serial is dropped.
+    /// Makes a method call to `dest` and returns the reply, or the error. The call takes at most
+    /// [`CALL_TIMEOUT`] in all. The reply must come from the connection that owns `dest`, or from
+    /// the bus itself (which answers for a name nobody owns); a reply to another serial, or from
+    /// any other connection, is dropped.
     pub fn call(
         &mut self,
         dest: &str,
@@ -192,11 +230,50 @@ impl Bus {
         args: &[Value],
     ) -> CallResult {
         let deadline = Instant::now() + CALL_TIMEOUT;
-        let mut msg = Message::call(dest, path, iface, member, args.to_vec());
+        let from = self.answerer(dest, deadline)?;
+        let msg = Message::call(dest, path, iface, member, args.to_vec());
+        self.exchange(msg, &from, deadline)
+    }
+
+    /// The bus name of the connection that answers a call to `dest`: `dest` itself when it is the
+    /// bus or the own name of a connection, else the connection that owns the name now. A name
+    /// without an owner is one the bus may start a service for; the bus is asked to, and the owner
+    /// is read again. A name that still has no owner cannot be called.
+    fn answerer(&mut self, dest: &str, deadline: Instant) -> Result<String, BusError> {
+        if dest == BUS_NAME || dest.starts_with(':') {
+            return Ok(dest.to_owned());
+        }
+        if let Some(owner) = self.owner(dest, deadline) {
+            return Ok(owner);
+        }
+        let start = Message::call(
+            BUS_NAME,
+            BUS_PATH,
+            BUS_IFACE,
+            "StartServiceByName",
+            vec![s(dest), u(0)],
+        );
+        self.exchange(start, BUS_NAME, deadline)?;
+        self.owner(dest, deadline).ok_or(BusError("no-owner"))
+    }
+
+    /// The connection that owns `name` now (`org.freedesktop.DBus.GetNameOwner`), as the bus says.
+    fn owner(&mut self, name: &str, deadline: Instant) -> Option<String> {
+        let ask = Message::call(BUS_NAME, BUS_PATH, BUS_IFACE, "GetNameOwner", vec![s(name)]);
+        let reply = self.exchange(ask, BUS_NAME, deadline).ok()?;
+        reply
+            .text_arg(0)
+            .filter(|owner| owner.starts_with(':'))
+            .map(str::to_owned)
+    }
+
+    /// Sends the call `msg` and waits until `deadline` for the reply that `from` (or the bus)
+    /// sends to its serial.
+    fn exchange(&mut self, mut msg: Message, from: &str, deadline: Instant) -> CallResult {
         msg.serial = self.next_serial();
         let serial = msg.serial;
         self.send_until(&msg, deadline)?;
-        self.awaited = Some(serial);
+        self.awaited = Some((serial, from.to_owned()));
         self.answer = None;
         let outcome = loop {
             if let Some(reply) = self.answer.take() {
@@ -331,27 +408,54 @@ impl Bus {
         let _ = self.send_until(&msg, deadline);
     }
 
-    /// Reads from the bus once, within `deadline`, and handles the complete messages read.
+    /// Reads from the bus once, within `deadline`, and handles the complete messages read. While
+    /// a frame is being passed over, more reads follow at once, for as long as its bytes are
+    /// there, up to [`SKIP_READS`].
     fn read_until(&mut self, deadline: Instant) {
-        if self.lost {
-            return;
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let mut came = self.read_once(wait);
+        let mut more = SKIP_READS;
+        while came && self.skip > 0 && more > 0 {
+            more -= 1;
+            came = self.read_once(Duration::ZERO);
         }
-        let wait = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1));
+    }
+
+    /// Makes one read from the bus, waiting at most `wait` for bytes. `true` when bytes came.
+    /// Bytes of a frame that is passed over are counted and dropped; the read never takes more of
+    /// them than that frame has left, so the next frame is read from its first byte.
+    fn read_once(&mut self, wait: Duration) -> bool {
+        if self.lost {
+            return false;
+        }
+        let wait = wait.max(Duration::from_millis(1));
         if self.stream.set_read_timeout(Some(wait)).is_err() {
             self.lost = true;
-            return;
+            return false;
         }
-        let mut chunk = [0u8; 4096];
-        match self.stream.read(&mut chunk) {
-            Ok(0) => self.lost = true,
+        let mut chunk = [0u8; SKIP_CHUNK];
+        let room = if self.skip > 0 {
+            self.skip.min(SKIP_CHUNK)
+        } else {
+            READ_CHUNK
+        };
+        let Some(space) = chunk.get_mut(..room) else {
+            return false;
+        };
+        match self.stream.read(space) {
+            Ok(0) => {
+                self.lost = true;
+                false
+            }
             Ok(count) => {
-                if let Some(bytes) = chunk.get(..count) {
+                self.progress = Instant::now();
+                if self.skip > 0 {
+                    self.skip = self.skip.saturating_sub(count);
+                } else if let Some(bytes) = chunk.get(..count) {
                     self.inbuf.extend_from_slice(bytes);
                 }
-                self.progress = Instant::now();
                 self.parse();
+                true
             }
             Err(error)
                 if matches!(
@@ -361,28 +465,74 @@ impl Bus {
                         | io::ErrorKind::Interrupted
                 ) =>
             {
-                if !self.inbuf.is_empty() && self.progress.elapsed() > STALL_LIMIT {
+                let partial = !self.inbuf.is_empty() || self.skip > 0;
+                if partial && self.progress.elapsed() > STALL_LIMIT {
                     self.lost_now();
                 }
+                false
             }
-            Err(_) => self.lost = true,
+            Err(_) => {
+                self.lost = true;
+                false
+            }
         }
     }
 
-    /// Takes each complete message out of the read buffer and routes it. A frame that is no
-    /// message, or is over the size cap, loses the connection before its body is read.
+    /// Takes each complete message out of the read buffer and routes it.
+    ///
+    /// - Bytes that are no frame of the protocol (a wrong byte order flag or version, a length
+    ///   over the limit of the protocol itself) lose the connection before anything more is read.
+    /// - A frame over the size cap of this client is passed over: its header is read when it is
+    ///   small enough, so that a call gets its error reply, and its bytes are dropped as they
+    ///   arrive.
+    /// - A frame under the cap is decoded. One that passes another limit of the client is dropped
+    ///   (a call gets its error reply). One that is malformed loses the connection: a bus does
+    ///   not relay it.
     fn parse(&mut self) {
-        while !self.lost && self.inbuf.len() >= 16 {
-            let Ok(total) = frame_len(&self.inbuf) else {
+        while !self.lost {
+            if self.skip > 0 {
+                let gone = self.skip.min(self.inbuf.len());
+                self.inbuf.drain(..gone);
+                self.skip -= gone;
+                if self.skip > 0 {
+                    return;
+                }
+            }
+            if self.inbuf.len() < 16 {
+                return;
+            }
+            let Ok(total) = frame_extent(&self.inbuf) else {
                 self.lost_now();
                 return;
             };
+            if frame_len(&self.inbuf).is_err() {
+                if let Ok(head) = header_len(&self.inbuf) {
+                    if self.inbuf.len() < head {
+                        return;
+                    }
+                    match Message::decode_header(&self.inbuf) {
+                        Ok(message) => self.refuse(&message, LIMITS_EXCEEDED),
+                        Err(error) if error.is_refusal() => {}
+                        Err(_) => {
+                            self.lost_now();
+                            return;
+                        }
+                    }
+                }
+                self.skip = total;
+                continue;
+            }
             if self.inbuf.len() < total {
                 return;
             }
             let frame: Vec<u8> = self.inbuf.drain(..total).collect();
-            match Message::decode(&frame) {
+            match Message::decode_within(&frame, MAX_KEPT_VALUES) {
                 Ok(msg) => self.route(msg, total),
+                Err(error) if error.is_refusal() => match Message::decode_header(&frame) {
+                    Ok(message) => self.refuse(&message, refusal_name(error)),
+                    Err(error) if error.is_refusal() => {}
+                    Err(_) => self.lost_now(),
+                },
                 Err(_) => self.lost_now(),
             }
         }
@@ -391,15 +541,28 @@ impl Bus {
     fn lost_now(&mut self) {
         self.lost = true;
         self.inbuf.clear();
+        self.skip = 0;
     }
 
-    /// Routes one message. A reply is kept only for the call that waits for it; any other reply is
-    /// dropped. Calls and signals of at most [`MAX_KEPT`] bytes are queued up to [`MAX_QUEUE`].
+    /// Answers a call that is not taken with the error `name`. `message` is the call, or its
+    /// header alone. Any other kind of message, and a call that wants no reply, gets no answer.
+    fn refuse(&mut self, message: &Message, name: &str) {
+        if message.kind != Kind::MethodCall || message.flags & NO_REPLY_EXPECTED != 0 {
+            return;
+        }
+        let refused = Message::error_to(message, name, "the tray does not take this call");
+        self.send_best_effort(refused);
+    }
+
+    /// Routes one message. A reply is kept only for the call that waits for it, and only from the
+    /// connection that was called or from the bus; any other reply is dropped. Calls and signals
+    /// of at most [`MAX_KEPT`] bytes are queued up to [`MAX_QUEUE`].
     fn route(&mut self, msg: Message, size: usize) {
         match msg.kind {
             Kind::MethodReturn | Kind::Error => {
-                if self.awaited.is_some()
-                    && msg.reply_serial == self.awaited
+                if let Some((serial, from)) = &self.awaited
+                    && msg.reply_serial == Some(*serial)
+                    && reply_counts(msg.sender.as_deref(), from)
                     && self.answer.is_none()
                 {
                     self.answer = Some(msg);
@@ -409,15 +572,7 @@ impl Bus {
                 if self.calls.len() < MAX_QUEUE && size <= MAX_KEPT {
                     self.calls.push_back(msg);
                 } else {
-                    if msg.flags & NO_REPLY_EXPECTED != 0 {
-                        return;
-                    }
-                    let refused = Message::error_to(
-                        &msg,
-                        "org.freedesktop.DBus.Error.LimitsExceeded",
-                        "the tray is busy",
-                    );
-                    self.send_best_effort(refused);
+                    self.refuse(&msg, LIMITS_EXCEEDED);
                 }
             }
             Kind::Signal => {
@@ -426,6 +581,15 @@ impl Bus {
                 }
             }
         }
+    }
+}
+
+/// The error name a call gets when its message is refused with `error`.
+fn refusal_name(error: Error) -> &'static str {
+    if error == Error::Fds {
+        NOT_SUPPORTED
+    } else {
+        LIMITS_EXCEEDED
     }
 }
 
@@ -445,6 +609,7 @@ fn handshake(addr: &SocketAddr, own_user: bool, limit: Duration) -> Result<Bus, 
         inbuf: Vec::new(),
         serial: 0,
         awaited: None,
+        skip: 0,
         answer: None,
         calls: VecDeque::new(),
         signals: VecDeque::new(),
@@ -667,6 +832,8 @@ mod tests {
             };
             let mut answer = Message::reply_to(&hello, vec![s(":1.1")]);
             answer.serial = 1;
+            // A bus names itself as the sender of its replies; the client takes no other.
+            answer.sender = Some(BUS_NAME.to_owned());
             if let Ok(bytes) = answer.encode() {
                 let _ = conn.write_all(&bytes);
             }
@@ -819,26 +986,313 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_that_sends_an_oversized_frame_loses_the_connection() {
+    fn a_frame_longer_than_the_protocol_allows_loses_the_connection() {
         let (dir, socket) = fake_bus("oversized", |mut conn| {
-            // The header of a frame whose body alone is over the cap; no body follows.
+            // The header of a frame whose body alone is over the 128 MiB of the protocol. No bus
+            // sends it, and no body follows.
             let mut prefix = vec![b'l', 4, 0, 1];
-            prefix.extend_from_slice(&(wren_core::dbus::MAX_MESSAGE as u32).to_le_bytes());
+            prefix.extend_from_slice(&(wren_core::dbus::PROTOCOL_MAX_MESSAGE as u32).to_le_bytes());
             prefix.extend_from_slice(&7u32.to_le_bytes());
             prefix.extend_from_slice(&0u32.to_le_bytes());
             let _ = conn.write_all(&prefix);
             thread::sleep(Duration::from_secs(5));
         });
         let mut bus = Bus::connect(Some(&socket)).expect("connects to the fake bus");
-        let limit = Instant::now() + Duration::from_secs(5);
-        while !bus.is_lost() && Instant::now() < limit {
+        let started = Instant::now();
+        while !bus.is_lost() && started.elapsed() < Duration::from_secs(5) {
             bus.pump(Duration::from_millis(20));
         }
+        assert!(bus.is_lost(), "bytes that are no frame lose the connection");
         assert!(
-            bus.is_lost(),
-            "an oversized frame loses the connection at once"
+            started.elapsed() < STALL_LIMIT,
+            "at once, not after the wait for the rest of a message: {:?}",
+            started.elapsed()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bytes of `message` with `signature` as its body signature and `body` as its body. The
+    /// message is encoded without a body, and the signature field and the body are put in by
+    /// hand, so that a test can send what the encoder refuses to write.
+    fn with_raw_body(message: &Message, signature: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut bytes = message.encode().expect("the message without its body");
+        // The fields end where the padding to the body begins: the array length says where.
+        let fields = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        bytes.truncate(16 + fields);
+        while !bytes.len().is_multiple_of(8) {
+            bytes.push(0);
+        }
+        bytes.extend_from_slice(&[8, 1, b'g', 0]);
+        bytes.push(u8::try_from(signature.len()).expect("a short signature"));
+        bytes.extend_from_slice(signature);
+        bytes.push(0);
+        let fields = u32::try_from(bytes.len() - 16).expect("a short header");
+        bytes[12..16].copy_from_slice(&fields.to_le_bytes());
+        while !bytes.len().is_multiple_of(8) {
+            bytes.push(0);
+        }
+        bytes.extend_from_slice(body);
+        let len = u32::try_from(body.len()).expect("a body length");
+        bytes[4..8].copy_from_slice(&len.to_le_bytes());
+        bytes
+    }
+
+    /// A call from `:1.9` with the serial `serial` and a raw body (see [`with_raw_body`]).
+    fn raw_call(serial: u32, member: &str, signature: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut call = Message::call(":1.1", "/x", "org.a.B", member, Vec::new());
+        call.serial = serial;
+        call.sender = Some(":1.9".to_owned());
+        with_raw_body(&call, signature, body)
+    }
+
+    /// A byte array (`ay`) of `count` bytes, as it is on the wire at the start of a body.
+    fn byte_array(count: usize) -> Vec<u8> {
+        let mut body = u32::try_from(count)
+            .expect("a length")
+            .to_le_bytes()
+            .to_vec();
+        body.extend(std::iter::repeat_n(1u8, count));
+        body
+    }
+
+    /// What the tray answered to the calls of a fake bus: the serial each answer is for, and the
+    /// last element of its error name.
+    fn answers(conn: &mut UnixStream, count: usize) -> Vec<(u32, String)> {
+        let mut found = Vec::new();
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+        while found.len() < count {
+            let Ok(message) = read_message(conn) else {
+                break;
+            };
+            let name = message.error_name.unwrap_or_default();
+            let short = name.rsplit('.').next().unwrap_or_default().to_owned();
+            found.push((message.reply_serial.unwrap_or(0), short));
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_frame_over_the_size_cap_is_passed_over_and_the_connection_stays() {
+        let (tx, rx) = mpsc::channel();
+        let (dir, socket) = fake_bus("passed-over", move |mut conn| {
+            // A call and a signal of 3 MiB each, as a bus relays them from any program, then a
+            // signal of the usual size.
+            let big = vec![b'x'; 3 * wren_core::dbus::MAX_MESSAGE];
+            let mut text = u32::try_from(big.len())
+                .expect("a length")
+                .to_le_bytes()
+                .to_vec();
+            text.extend_from_slice(&big);
+            text.push(0);
+            let call = raw_call(31, "Big", b"s", &text);
+            let mut signal = Message::signal("/a", "org.a.B", "Big", Vec::new());
+            signal.serial = 32;
+            let signal = with_raw_body(&signal, b"s", &text);
+            let mut after = Message::signal("/a", "org.a.B", "After", vec![Value::Uint32(7)]);
+            after.serial = 33;
+            let after = after.encode().expect("a signal");
+            let writer = conn.try_clone().expect("a second handle");
+            let sender = thread::spawn(move || {
+                let mut writer = writer;
+                for bytes in [&call, &signal, &after] {
+                    let _ = writer.write_all(bytes);
+                }
+            });
+            let _ = tx.send(answers(&mut conn, 1));
+            let _ = sender.join();
+            thread::sleep(Duration::from_secs(1));
+        });
+        let mut bus = Bus::connect(Some(&socket)).expect("connects to the fake bus");
+        let started = Instant::now();
+        let mut heard = Vec::new();
+        let mut most = 0;
+        while heard.is_empty() && started.elapsed() < Duration::from_secs(20) && !bus.is_lost() {
+            bus.pump(Duration::from_millis(20));
+            most = most.max(bus.inbuf.len());
+            while let Some(signal) = bus.next_signal() {
+                heard.push(signal.member.unwrap_or_default());
+            }
+        }
+        assert!(!bus.is_lost(), "a frame over the cap is no lost bus");
+        assert_eq!(
+            heard,
+            vec!["After".to_owned()],
+            "the message after it arrives"
+        );
+        assert!(
+            bus.next_call().is_none(),
+            "the call over the cap is not kept"
+        );
+        assert!(
+            most <= MAX_KEPT + 16 + 8 + READ_CHUNK,
+            "the bytes passed over are not held: {most}"
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(vec![(31, "LimitsExceeded".to_owned())]),
+            "the call over the cap gets its error reply"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_message_over_a_limit_costs_that_message_and_not_the_connection() {
+        let (tx, rx) = mpsc::channel();
+        let (dir, socket) = fake_bus("refused", move |mut conn| {
+            // What a real bus relays from any program of the session: well formed, and over one
+            // of the limits of this client.
+            let mut variants = Vec::new();
+            for _ in 0..20 {
+                variants.extend_from_slice(&[1u8, b'v', 0]);
+            }
+            variants.extend_from_slice(&[1, b'y', 0, 7]);
+            let arrays = [b"aaaaaaaaaaaaaaaaaaaa".as_slice(), b"y"].concat();
+            let frames = vec![
+                raw_call(
+                    41,
+                    "Bytes",
+                    b"ay",
+                    &byte_array(wren_core::dbus::MAX_ARRAY + 1),
+                ),
+                raw_call(42, "Variants", b"v", &variants),
+                raw_call(43, "Arrays", &arrays, &[0; 4]),
+                raw_call(44, "SignatureValue", b"g", &[1, b'h', 0]),
+                raw_call(45, "Descriptor", b"h", &[0; 4]),
+                raw_call(46, "VariantDescriptor", b"v", &[1, b'h', 0, 0, 0, 0, 0, 0]),
+                raw_call(47, "ManyValues", b"ay", &byte_array(MAX_KEPT_VALUES)),
+                raw_call(48, "Last", b"ay", &byte_array(8)),
+            ];
+            let mut signal = Message::signal("/a", "org.a.B", "ManyValues", Vec::new());
+            signal.serial = 49;
+            let mut all = with_raw_body(&signal, b"ay", &byte_array(60_000));
+            for frame in &frames {
+                all.extend_from_slice(frame);
+            }
+            let _ = conn.write_all(&all);
+            let _ = tx.send(answers(&mut conn, 6));
+            thread::sleep(Duration::from_secs(1));
+        });
+        let mut bus = Bus::connect(Some(&socket)).expect("connects to the fake bus");
+        let started = Instant::now();
+        let mut calls = Vec::new();
+        while calls.len() < 2 && started.elapsed() < Duration::from_secs(10) && !bus.is_lost() {
+            bus.pump(Duration::from_millis(20));
+            while let Some(call) = bus.next_call() {
+                calls.push(call.member.unwrap_or_default());
+            }
+        }
+        assert!(!bus.is_lost(), "none of these is a lost bus");
+        assert_eq!(
+            calls,
+            vec!["SignatureValue".to_owned(), "Last".to_owned()],
+            "only the calls under the limits are kept"
+        );
+        assert!(
+            bus.next_signal().is_none(),
+            "the signal of too many values is not kept"
+        );
+        let limits = "LimitsExceeded".to_owned();
+        let unsupported = "NotSupported".to_owned();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(vec![
+                (41, limits.clone()),
+                (42, limits.clone()),
+                (43, limits.clone()),
+                (45, unsupported.clone()),
+                (46, unsupported),
+                (47, limits),
+            ]),
+            "each refused call gets the error that says why"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reply_from_a_connection_that_was_not_called_is_not_the_answer() {
+        let Some(daemon) = Daemon::start() else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        // The service that is called: it owns the name and never answers.
+        let mut service = Bus::connect(Some(&daemon.socket)).expect("connects to the private bus");
+        assert_eq!(service.request_name("test.wren.Service"), Ok(true));
+        let mut caller = Bus::connect(Some(&daemon.socket)).expect("connects to the private bus");
+        assert_eq!(caller.request_name("test.wren.Caller"), Ok(true));
+        // Another program of the session: it sends replies to the serials the caller uses next,
+        // for the question to the bus and for the call itself.
+        let mut forger = Bus::connect(Some(&daemon.socket)).expect("connects to the private bus");
+        let next = caller.serial;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let forging = thread::spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                for serial in next + 1..next + 6 {
+                    for body in [vec![u(7)], vec![s(":1.999")]] {
+                        let mut reply = Message::new(Kind::MethodReturn);
+                        reply.reply_serial = Some(serial);
+                        reply.destination = Some("test.wren.Caller".to_owned());
+                        reply.body = body;
+                        forger.send_best_effort(reply);
+                    }
+                }
+                forger.pump(Duration::ZERO);
+            }
+        });
+        thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        let outcome = caller.call("test.wren.Service", "/x", "test.wren.Iface", "Ask", &[]);
+        stop.store(true, Ordering::SeqCst);
+        let _ = forging.join();
+        assert_eq!(
+            outcome,
+            Err(BusError("no-reply")),
+            "a forged reply is not the answer of the service"
+        );
+        assert!(
+            started.elapsed() >= CALL_TIMEOUT - Duration::from_millis(100),
+            "the call waited for the service: {:?}",
+            started.elapsed()
+        );
+        assert!(!caller.is_lost());
+        // The service answers a later call, and that answer counts.
+        let asker = thread::spawn(move || {
+            let reply = caller.call("test.wren.Service", "/x", "test.wren.Iface", "Ask", &[]);
+            reply.ok().and_then(|reply| reply.u32_arg(0))
+        });
+        let limit = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < limit && !asker.is_finished() {
+            service.pump(Duration::from_millis(20));
+            while let Some(call) = service.next_call() {
+                service.reply(&call, &[u(3)]);
+            }
+        }
+        assert_eq!(
+            asker.join().ok().flatten(),
+            Some(3),
+            "the reply of the service that was called is taken"
+        );
+    }
+
+    #[test]
+    fn a_name_that_nobody_owns_and_no_service_file_names_cannot_be_called() {
+        let Some(daemon) = Daemon::start() else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let mut bus = Bus::connect(Some(&daemon.socket)).expect("connects to the private bus");
+        let started = Instant::now();
+        assert_eq!(
+            bus.call("test.wren.Nobody", "/x", "test.wren.Iface", "Ask", &[]),
+            Err(BusError("error-reply")),
+            "the bus says that it knows no such service"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "and says so at once"
+        );
+        assert!(!bus.is_lost());
     }
 
     #[test]
@@ -887,7 +1341,7 @@ mod tests {
             assert!(bus.signals.len() <= MAX_QUEUE, "the signal queue is capped");
             assert!(bus.calls.len() <= MAX_QUEUE, "the call queue is capped");
             assert!(
-                bus.inbuf.len() <= wren_core::dbus::MAX_MESSAGE + 4096,
+                bus.inbuf.len() <= wren_core::dbus::MAX_MESSAGE + READ_CHUNK,
                 "the read buffer is capped"
             );
         }
@@ -1130,6 +1584,7 @@ mod tests {
             if let Ok(hello) = read_message(&mut conn) {
                 let mut answer = Message::reply_to(&hello, Vec::new());
                 answer.serial = 1;
+                answer.sender = Some(BUS_NAME.to_owned());
                 if let Ok(bytes) = answer.encode() {
                     let _ = conn.write_all(&bytes);
                 }

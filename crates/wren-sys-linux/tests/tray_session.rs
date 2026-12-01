@@ -1220,6 +1220,8 @@ fn misbehaving_bus(socket: PathBuf, calls: usize, bad: Vec<u8>) -> JoinHandle<()
             }
             let mut reply = Message::reply_to(&message, Vec::new());
             reply.serial = u32::try_from(100 + answered).unwrap_or(100);
+            // A bus names itself as the sender of its replies; the tray takes no other.
+            reply.sender = Some("org.freedesktop.DBus".to_owned());
             if let Ok(bytes) = reply.encode() {
                 let _ = conn.write_all(&bytes);
             }
@@ -1530,9 +1532,11 @@ fn a_peer_that_sends_an_oversized_frame_ends_the_tray_with_code_one() {
     let _guard = serial();
     let scratch = Scratch::new("tray-oversized");
     let socket = scratch.join("bus");
-    // The header of a frame whose body alone is over the cap: no body follows.
+    // The header of a frame whose body alone is over the 128 MiB of the protocol, which no bus
+    // sends: no body follows. (A frame over the cap of the tray and under that limit is one a bus
+    // relays from any program; the tray passes it over, see the test of the limits below.)
     let mut bad = vec![b'l', 4, 0, 1];
-    bad.extend_from_slice(&(wren_core::dbus::MAX_MESSAGE as u32 + 1).to_le_bytes());
+    bad.extend_from_slice(&(wren_core::dbus::PROTOCOL_MAX_MESSAGE as u32 + 1).to_le_bytes());
     bad.extend_from_slice(&9u32.to_le_bytes());
     bad.extend_from_slice(&0u32.to_le_bytes());
     let fake = misbehaving_bus(socket.clone(), 2, bad);
@@ -1562,4 +1566,288 @@ fn a_peer_that_sends_a_malformed_frame_ends_the_tray_with_code_one() {
         "a malformed frame is a lost bus: the tray ends with code 1 (design 5.3)"
     );
     drop(fake);
+}
+
+/// The bytes of `message` with `signature` as its body signature and `body` as its body. The
+/// message is encoded without a body, and the signature field and the body are put in by hand, so
+/// that a test can send what the encoder of the tray refuses to write and a bus still relays.
+fn with_raw_body(message: &Message, signature: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut bytes = message.encode().expect("the message without its body");
+    let fields = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    bytes.truncate(16 + fields);
+    while !bytes.len().is_multiple_of(8) {
+        bytes.push(0);
+    }
+    bytes.extend_from_slice(&[8, 1, b'g', 0]);
+    bytes.push(u8::try_from(signature.len()).expect("a short signature"));
+    bytes.extend_from_slice(signature);
+    bytes.push(0);
+    let fields = u32::try_from(bytes.len() - 16).expect("a short header");
+    bytes[12..16].copy_from_slice(&fields.to_le_bytes());
+    while !bytes.len().is_multiple_of(8) {
+        bytes.push(0);
+    }
+    bytes.extend_from_slice(body);
+    let len = u32::try_from(body.len()).expect("a body length");
+    bytes[4..8].copy_from_slice(&len.to_le_bytes());
+    bytes
+}
+
+/// A byte array (`ay`) of `count` bytes, as it is on the wire at the start of a body.
+fn byte_array(count: usize) -> Vec<u8> {
+    let mut body = u32::try_from(count)
+        .expect("a length")
+        .to_le_bytes()
+        .to_vec();
+    body.extend(std::iter::repeat_n(1u8, count));
+    body
+}
+
+/// A string (`s`) of `count` bytes, as it is on the wire at the start of a body.
+fn long_string(count: usize) -> Vec<u8> {
+    let mut body = byte_array(count);
+    body.push(0);
+    body
+}
+
+impl Conn {
+    /// Sends a call to the item with a raw body, and gives the name of the error it is answered
+    /// with (empty for a reply that is no error, `none` for no reply within five seconds).
+    fn raw_call(&mut self, signature: &[u8], body: &[u8]) -> String {
+        self.serial += 1;
+        let mut call = Message::call(
+            &item_name(),
+            "/StatusNotifierItem",
+            "org.kde.StatusNotifierItem",
+            "Activate",
+            Vec::new(),
+        );
+        call.serial = self.serial;
+        let serial = call.serial;
+        let bytes = with_raw_body(&call, signature, body);
+        self.stream.write_all(&bytes).expect("the call is written");
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            if let Some(reply) = self.replies.remove(&serial) {
+                return reply.error_name.unwrap_or_default();
+            }
+            self.try_refill_once(Duration::from_millis(20));
+        }
+        "none".to_owned()
+    }
+
+    /// Sends a message that is no call, with a raw body.
+    fn raw_send(&mut self, mut message: Message, signature: &[u8], body: &[u8]) {
+        self.serial += 1;
+        message.serial = self.serial;
+        message.destination = Some(item_name());
+        let bytes = with_raw_body(&message, signature, body);
+        self.stream
+            .write_all(&bytes)
+            .expect("the message is written");
+    }
+}
+
+#[test]
+fn a_message_over_the_limits_of_the_tray_that_the_bus_relays_does_not_end_the_tray() {
+    let _guard = serial();
+    if !is_root() {
+        eprintln!("skipped: the status file must be owned by root (design 4.1)");
+        return;
+    }
+    let scratch = Scratch::new("tray-limits");
+    let bus = Bus::start(scratch.path());
+    let _watch = watcher(bus.socket.clone(), true, Arc::default());
+    let (options, stop) = options(status_dir(&scratch, "icon_only"), bus.socket.clone());
+    let tray = thread::spawn(move || run(options));
+    let mut client = connect(&bus.socket);
+    assert!(
+        wait_for(Duration::from_secs(10), || item_text(&mut client, "Id")
+            .is_some()),
+        "the tray is on the bus"
+    );
+    // Each of these is a message that the bus takes from any program of the session and hands to
+    // the tray. A tray that ends on one of them can be ended by one message, again and again.
+    let limits = "org.freedesktop.DBus.Error.LimitsExceeded";
+    let unsupported = "org.freedesktop.DBus.Error.NotSupported";
+    let mut variants = Vec::new();
+    for _ in 0..20 {
+        variants.extend_from_slice(&[1u8, b'v', 0]);
+    }
+    variants.extend_from_slice(&[1, b'y', 0, 7]);
+    let megabyte = wren_core::dbus::MAX_MESSAGE;
+    let calls: Vec<(&str, &[u8], Vec<u8>, &str)> = vec![
+        (
+            "a byte array over the array cap",
+            b"ay",
+            byte_array(65_537),
+            limits,
+        ),
+        (
+            "a string over the message cap",
+            b"s",
+            long_string(megabyte + 100_000),
+            limits,
+        ),
+        ("a string of 8 MiB", b"s", long_string(8 * megabyte), limits),
+        ("twenty variants in each other", b"v", variants, limits),
+        (
+            "twenty arrays in each other",
+            b"aaaaaaaaaaaaaaaaaaaay",
+            vec![0; 4],
+            limits,
+        ),
+        (
+            "a descriptor type and no descriptor",
+            b"h",
+            vec![0; 4],
+            unsupported,
+        ),
+        (
+            "a variant of a descriptor type",
+            b"v",
+            vec![1, b'h', 0, 0, 0, 0, 0, 0],
+            unsupported,
+        ),
+        (
+            "nine thousand values under every byte cap",
+            b"ay",
+            byte_array(9000),
+            limits,
+        ),
+        (
+            "a signature value that names a descriptor",
+            b"g",
+            vec![1, b'h', 0],
+            "org.freedesktop.DBus.Error.InvalidArgs",
+        ),
+    ];
+    for (what, signature, body, error) in calls {
+        let mut sender = connect(&bus.socket);
+        assert_eq!(sender.raw_call(signature, &body), error, "{what}");
+        assert!(!tray.is_finished(), "the tray ended on {what}");
+    }
+    // The same for messages that get no answer: a signal, a reply and an error sent to the tray.
+    let mut sender = connect(&bus.socket);
+    let signal = Message::signal("/a", "org.a.B", "C", Vec::new());
+    sender.raw_send(signal.clone(), b"ay", &byte_array(65_537));
+    sender.raw_send(signal, b"s", &long_string(megabyte + 100_000));
+    let mut reply = Message::new(Kind::MethodReturn);
+    reply.reply_serial = Some(424_242);
+    sender.raw_send(reply.clone(), b"ay", &byte_array(65_537));
+    sender.raw_send(reply, b"s", &long_string(megabyte + 100_000));
+    let mut error = Message::new(Kind::Error);
+    error.reply_serial = Some(424_242);
+    error.error_name = Some("org.a.Error".to_owned());
+    sender.raw_send(error, b"s", &long_string(megabyte + 100_000));
+    // The tray is still there and still answers, after all of them were read.
+    assert_eq!(
+        item_text(&mut client, "Id").as_deref(),
+        Some("wren"),
+        "the tray still serves its item"
+    );
+    assert_eq!(
+        client.raw_call(b"ii", &[0; 8]),
+        "",
+        "and a call under the limits is served"
+    );
+    assert!(!tray.is_finished(), "the tray runs on");
+    assert_eq!(end(stop, tray), 0);
+}
+
+/// A tray watcher that says no host is registered, and takes `delay` to say it, as a busy host
+/// does.
+fn slow_watcher(socket: PathBuf, delay: Duration) -> Service {
+    service(socket, WATCHER, move |conn, message| {
+        match message.member.as_deref().unwrap_or_default() {
+            "RegisterStatusNotifierItem" => reply(conn, message, &[]),
+            "Get" => {
+                thread::sleep(delay);
+                reply(conn, message, &[variant(b(false))]);
+            }
+            _ => {}
+        }
+    })
+}
+
+#[test]
+fn a_forged_reply_cannot_say_that_a_tray_host_is_registered() {
+    let _guard = serial();
+    if !is_root() {
+        eprintln!("skipped: the status file must be owned by root (design 4.1)");
+        return;
+    }
+    let scratch = Scratch::new("tray-forged-reply");
+    let bus = Bus::start(scratch.path());
+    // The real watcher is on the bus. It says that no host is registered, a little late.
+    let _watch = slow_watcher(bus.socket.clone(), Duration::from_millis(300));
+    let sent: Log = Arc::default();
+    let _notes = notifications(bus.socket.clone(), sent.clone());
+    let (options, stop) = options(
+        status_dir(&scratch, "notify_and_report"),
+        bus.socket.clone(),
+    );
+    let tray = thread::spawn(move || run(options));
+    let mut forger = connect(&bus.socket);
+    assert!(
+        wait_for(Duration::from_secs(10), || item_text(&mut forger, "Id")
+            .is_some()),
+        "the tray is on the bus"
+    );
+    // Another program of the session, with no name on the bus. It reads the serial the tray is
+    // at from any answer of the tray, makes the tray ask the watcher again, and sends "a host is
+    // registered" to the serials the tray uses next, before the watcher answers. Three times,
+    // well before the sign-in notice is due.
+    for _ in 0..3 {
+        let at = call(
+            &mut forger,
+            &item_name(),
+            "/StatusNotifierItem",
+            "org.freedesktop.DBus.Peer",
+            "Ping",
+            &[],
+        )
+        .expect("the tray answers a ping")
+        .serial;
+        forger.emit(
+            None,
+            "/StatusNotifierWatcher",
+            WATCHER,
+            "StatusNotifierHostRegistered",
+            &[],
+        );
+        let until = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < until {
+            // The question to the bus is the next serial; the questions to the watcher follow.
+            for serial in at + 2..at + 8 {
+                let mut forged = Message::new(Kind::MethodReturn);
+                forged.reply_serial = Some(serial);
+                forged.destination = Some(item_name());
+                forged.body = vec![variant(b(true))];
+                forger.send(&mut forged);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let notified = wait_for(Duration::from_secs(20), || {
+        seen(&sent)
+            .iter()
+            .any(|seen| matches!(seen, Seen::Notified { .. }))
+    });
+    assert!(
+        notified,
+        "the watcher said that no host is registered, so the sign-in notice is sent: a forged \
+         reply must not hold it back"
+    );
+    let Some(Seen::Notified { body, .. }) = seen(&sent)
+        .into_iter()
+        .find(|s| matches!(s, Seen::Notified { .. }))
+    else {
+        panic!("a notification");
+    };
+    assert!(
+        body.contains(CONTACT),
+        "the notice has the words of a session with no tray host: {body}"
+    );
+    assert_eq!(end(stop, tray), 0);
 }

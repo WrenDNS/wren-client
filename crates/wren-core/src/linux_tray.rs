@@ -137,6 +137,17 @@ pub fn from_the_bus(sender: Option<&str>) -> bool {
     sender == Some("org.freedesktop.DBus")
 }
 
+/// Whether a reply to a call counts as its answer, by the sender of the reply (design 10.6,
+/// another program of the same user). `answerer` is the bus name of the connection that was
+/// called: the bus itself, or the connection that owned the called name when the call was made.
+/// The bus sets the sender of every message, so no program can name another one there. A reply
+/// counts from the answerer, and from the bus, which answers in the place of a name that nobody
+/// owns. Any other program can send a reply with the next serial; without this rule it could say
+/// that a tray host is registered, or that the notification was shown.
+pub fn reply_counts(sender: Option<&str>, answerer: &str) -> bool {
+    sender == Some(answerer) || from_the_bus(sender)
+}
+
 /// One item of the menu (design 2.3). The ids are the row's place plus one: DBusMenu's root is 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuItem {
@@ -367,6 +378,28 @@ mod tests {
         assert!(!bus_peer_ok(Some(1001), 1000));
         assert!(!bus_peer_ok(Some(0), 1000), "not the bus of root either");
         assert!(!bus_peer_ok(None, 1000), "an unknown peer is not taken");
+    }
+
+    #[test]
+    fn a_reply_counts_only_from_the_connection_that_was_called_or_from_the_bus() {
+        // A call to the notification service, owned by `:1.5`.
+        assert!(reply_counts(Some(":1.5"), ":1.5"));
+        assert!(
+            reply_counts(Some("org.freedesktop.DBus"), ":1.5"),
+            "the bus answers when the name has no owner"
+        );
+        assert!(
+            !reply_counts(Some(":1.66"), ":1.5"),
+            "another program of the session"
+        );
+        assert!(!reply_counts(None, ":1.5"), "no sender at all");
+        // A call to the bus itself.
+        assert!(reply_counts(
+            Some("org.freedesktop.DBus"),
+            "org.freedesktop.DBus"
+        ));
+        assert!(!reply_counts(Some(":1.66"), "org.freedesktop.DBus"));
+        assert!(!reply_counts(None, "org.freedesktop.DBus"));
     }
 
     #[test]
