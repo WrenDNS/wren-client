@@ -170,6 +170,182 @@ mod tests {
     }
 
     #[test]
+    fn no_other_scheme_path_or_host_form_reaches_the_system() {
+        for bad in [
+            "file:///C:/Windows/System32/calc.exe",
+            "file://host/share/x",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "ms-settings:privacy",
+            r"\\host\share\x",
+            "//host/share/x",
+            r"https:\\host\share",
+            "https:/host/x",
+            "https://",
+            "https://.example.test/",
+            "https://example..test/",
+            "https://example.test:/",
+            "https://example.test:80x/",
+            "https://ex\u{430}mple.test/",
+            "https://example.test/\u{e9}",
+            "https://example.test/%",
+            "https://example.test/%4",
+            "https://example.test/%USERNAME%",
+            "https://example.test/a\tb",
+            "https://example.test/a\nb",
+            "https://example.test/ ",
+            "https://example.test/a\u{0}b",
+            "https://example.test/a>b",
+            "cmd /c calc",
+            "calc.exe",
+            r"C:\Windows\System32\calc.exe",
+        ] {
+            assert_eq!(
+                open_argument(bad),
+                None,
+                "{bad:?} must not reach the system"
+            );
+        }
+    }
+
+    #[test]
+    fn what_reaches_the_system_is_the_checked_string_itself() {
+        // An ampersand, a percent escape with two hex digits, an A-label host and a host of digits are
+        // allowed by design 4.1 step 12. The system gets the string as one argument, with no shell, so
+        // none of them is a command. A host that only looks like another one cannot be told here.
+        for good in [
+            "https://example.test/?a=1&b=2",
+            "https://example.test/%41%2f",
+            "https://xn--bcher-kva.example/",
+            "https://192.0.2.7:8443/x",
+        ] {
+            assert_eq!(open_argument(good).as_deref(), Some(good));
+        }
+    }
+
+    /// A good status file with these strings in the places a writer controls.
+    fn panel_of(contact: &str, text: &str, reason: &str) -> Vec<Row> {
+        use crate::ifaces::FixedOffset;
+        use crate::panel::panel;
+        use crate::status::{FileFacts, FolderFacts, Handed, Open, Read, check};
+        use crate::time::parse_utc;
+        const NOW: &str = "2026-11-30T09:00:00Z";
+        let escaped = |raw: &str| -> String {
+            raw.chars()
+                .flat_map(|c| {
+                    let mut units = [0_u16; 2];
+                    c.encode_utf16(&mut units)
+                        .iter()
+                        .map(|unit| format!("\\u{unit:04x}"))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let bytes = format!(
+            "{{\"schema\":1,\"product\":\"WrenXDR\",\"written_at\":\"{NOW}\",\"agent\":\"running\",\
+             \"notice\":{{\"text_id\":\"monitored-1\",\"contact_line\":\"{}\",             \"explain_url\":\"https://xdr.example.test/\"}},\"panel\":\"live\",\
+             \"when_hidden\":\"notify_and_report\",\
+             \"recording\":[{{\"id\":\"not-a-known-id\",\"text\":\"{}\",\"state\":\"running\"}}],\
+             \"admin_can\":[],\"network\":{{\"cut_off\":true,\"by\":\"administrator\",\"reason\":\"{}\"}}}}",
+            escaped(contact),
+            escaped(text),
+            escaped(reason)
+        )
+        .into_bytes();
+        let handed = Handed {
+            folder: Open::Found(FolderFacts {
+                plain_dir: true,
+                owner_ok: true,
+            }),
+            file: Open::Found(FileFacts {
+                plain_file_one_link: true,
+                owner_ok: true,
+                read: Read::Bytes(bytes),
+            }),
+        };
+        let outcome = check(
+            handed,
+            parse_utc(NOW).unwrap_or(crate::clock::UtcTime::EPOCH),
+        );
+        panel(&outcome, &FixedOffset(Some(0)), "0.0.0", None).unwrap_or_default()
+    }
+
+    fn words(row: &Row) -> &str {
+        match row {
+            Row::Text(words) => words,
+            Row::Link { label, .. } => label,
+        }
+    }
+
+    #[test]
+    fn file_text_cannot_add_a_row_change_a_fixed_row_or_reach_the_tooltip_or_balloon() {
+        let fixed = tooltip();
+        let plain = panel_of("Ask Dad", "Programs", "why");
+        // Line breaks, tabs (the menu's column mark), the bell and backspace (menu-bar marks), bidi
+        // controls and an ampersand, with words that copy Wren's own rows.
+        let fake =
+            format!("x\r\n{fixed}\n\tWren 9.9.9\u{2028}Status unknown.\u{202e}\u{7}\u{8}&Quit");
+        let hostile = panel_of(&fake, &fake, &fake);
+        assert_eq!(
+            plain.len(),
+            9,
+            "the fixed row, contact, cut-off, two lists of two rows, link, version"
+        );
+        assert_eq!(hostile.len(), plain.len(), "no row is added");
+        assert_eq!(
+            hostile.first().map(words),
+            Some(fixed.as_str()),
+            "the first row is the fixed sentence"
+        );
+        assert_eq!(hostile.last().map(words), Some("Wren 0.0.0"));
+        for row in &hostile {
+            let shown = windows_menu_text(words(row));
+            let breaks = |c: char| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    )
+            };
+            assert!(
+                !shown.chars().any(breaks),
+                "a control, a line break or a bidi control reached a menu row: {shown:?}"
+            );
+            assert!(
+                !shown.replace("&&", "").contains('&'),
+                "a single ampersand would mark an access key: {shown:?}"
+            );
+        }
+        assert_eq!(
+            hostile.iter().filter(|row| words(row) == fixed).count(),
+            1,
+            "the fixed sentence is a row of its own once"
+        );
+        // The tooltip and the balloon are the tray's own words, whatever the file says.
+        assert_eq!(tooltip(), fixed);
+        assert_eq!(balloon().0, "Wren");
+        assert!(!balloon().1.contains("9.9.9"));
+        // The stated limit: inside its own row, file text can copy the words of another row.
+        assert!(
+            hostile
+                .iter()
+                .any(|row| words(row).contains("Status unknown."))
+        );
+    }
+
+    #[test]
+    fn the_longest_file_texts_stay_one_row_each_within_their_limits() {
+        // 260 characters in each place, which the size cap of the file still allows.
+        let long = "\u{1F600}&".repeat(130);
+        let rows = panel_of(&long, &long, &long);
+        assert_eq!(rows.len(), 9);
+        for row in &rows {
+            // 200 characters of file text at most, inside the tray's own frame for the row.
+            assert!(words(row).chars().count() <= 300, "{}", words(row).len());
+        }
+    }
+
+    #[test]
     fn an_https_link_that_passes_the_check_as_it_is_is_the_argument() {
         assert_eq!(
             open_argument("https://xdr.example.test/monitoring?x=1#top").as_deref(),
