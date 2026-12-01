@@ -176,6 +176,13 @@ function Invoke-AsStandardUser([string]$Script, [string]$Name) {
     return [pscustomobject]@{ Exit = $exit; Lines = $lines }
 }
 
+function Get-TaskXml {
+    # The task's XML as schtasks.exe gives it, or $null when the task is not there.
+    $text = & schtasks.exe /Query /TN "$TaskPath$TaskName" /XML 2>$null
+    if ($LASTEXITCODE -ne 0) { return $null }
+    return ($text -join "`n")
+}
+
 function Get-TrayProcesses {
     # Get-Process, not a WMI query: a WMI query held the step on the runner after the install.
     return @(Get-Process -Name 'wren' -ErrorAction SilentlyContinue |
@@ -223,19 +230,27 @@ if (Test-Path -LiteralPath $ShortcutPath) {
 }
 
 Write-Output '== Scheduled task'
-$task = $null
-try { $task = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction Stop } catch { $task = $null }
-Add-Result 'task exists' ($null -ne $task) "$TaskPath$TaskName"
-if ($task) {
-    $xml = Export-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
-    Add-Result 'task principal is the group Users, least privilege' (($task.Principal.GroupId -match 'Users|S-1-5-32-545') -and ($task.Principal.RunLevel -eq 'Limited')) "principal GroupId $($task.Principal.GroupId); LogonType $($task.Principal.LogonType); RunLevel $($task.Principal.RunLevel)"
-    $logon = @($task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' })
-    Add-Result 'task trigger: log on of any user' ($logon.Count -eq 1 -and [string]::IsNullOrEmpty($logon[0].UserId)) "logon triggers $($logon.Count); user '$($logon[0].UserId)'"
-    Add-Result 'task action is the installed program' (@($task.Actions | Where-Object { $_.Execute -eq $Program }).Count -eq 1) "actions: $(@($task.Actions | ForEach-Object { $_.Execute }) -join ' | ')"
-    $s = $task.Settings
-    Add-Result 'task settings: battery, time limit' ((-not $s.DisallowStartIfOnBatteries) -and (-not $s.StopIfGoingOnBatteries) -and ($s.ExecutionTimeLimit -eq 'PT0S')) "DisallowStartIfOnBatteries $($s.DisallowStartIfOnBatteries); StopIfGoingOnBatteries $($s.StopIfGoingOnBatteries); ExecutionTimeLimit $($s.ExecutionTimeLimit)"
-    $info = Get-ScheduledTaskInfo -TaskPath $TaskPath -TaskName $TaskName
-    Add-Result 'task was started by the installer' ($info.LastRunTime -gt (Get-Date).AddHours(-1)) "LastRunTime $($info.LastRunTime); LastTaskResult $($info.LastTaskResult)"
+# The task is read through schtasks.exe, not through CIM: the CIM queries of the Task Scheduler
+# held the step on the runner.
+$xml = Get-TaskXml
+Add-Result 'task exists' ($null -ne $xml) "$TaskPath$TaskName"
+if ($xml) {
+    $group = [regex]::Match($xml, '<GroupId>([^<]*)</GroupId>').Groups[1].Value
+    $runLevel = [regex]::Match($xml, '<RunLevel>([^<]*)</RunLevel>').Groups[1].Value
+    $logonType = [regex]::Match($xml, '<LogonType>([^<]*)</LogonType>').Groups[1].Value
+    Add-Result 'task principal is the group Users, least privilege' (($group -match 'S-1-5-32-545|Users') -and ($runLevel -eq 'LeastPrivilege')) "principal GroupId $group; LogonType $logonType; RunLevel $runLevel"
+    $logonTriggers = [regex]::Matches($xml, '<LogonTrigger>').Count
+    $triggerUser = [regex]::Match($xml, '<LogonTrigger>.*?<UserId>([^<]*)</UserId>', 'Singleline').Success
+    Add-Result 'task trigger: log on of any user' (($logonTriggers -eq 1) -and (-not $triggerUser)) "logon triggers $logonTriggers; a user named in the trigger: $triggerUser"
+    $command = [regex]::Match($xml, '<Command>([^<]*)</Command>').Groups[1].Value
+    Add-Result 'task action is the installed program' ($command -eq $Program) "action: $command"
+    $noBattery = ([regex]::Match($xml, '<DisallowStartIfOnBatteries>([^<]*)<').Groups[1].Value -eq 'false') -and ([regex]::Match($xml, '<StopIfGoingOnBatteries>([^<]*)<').Groups[1].Value -eq 'false')
+    $noLimit = [regex]::Match($xml, '<ExecutionTimeLimit>([^<]*)<').Groups[1].Value -eq 'PT0S'
+    Add-Result 'task settings: battery, time limit' ($noBattery -and $noLimit) "on batteries allowed $noBattery; no time limit $noLimit"
+    $list = & schtasks.exe /Query /TN "$TaskPath$TaskName" /V /FO LIST 2>$null
+    $lastRun = ($list | Where-Object { $_ -match 'Last Run Time' }) -join ' '
+    $lastResult = ($list | Where-Object { $_ -match 'Last Result' }) -join ' '
+    Add-Result 'task was started by the installer' (($lastRun -notmatch 'N/A') -and ($lastRun.Length -gt 0)) "$lastRun; $lastResult"
 }
 
 Write-Output '== Throwaway standard account (created on the runner only)'
@@ -281,7 +296,7 @@ Add-Result 'program bytes match the build after upgrade' ($hashB -eq $ProgramSha
 $logB = Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue
 $doing = @($logB | Select-String -Pattern 'Doing action: Wren' | ForEach-Object { $_.Line.Trim() })
 Add-Result 'upgrade ran the custom actions' ($doing.Count -ge 3) ($doing -join ' || ')
-Add-Result 'task still registered after upgrade' ($null -ne (Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue)) "$TaskPath$TaskName"
+Add-Result 'task still registered after upgrade' ($null -ne (Get-TaskXml)) "$TaskPath$TaskName"
 $arp = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'Wren' }
 Add-Result 'one uninstall entry after upgrade' (@($arp).Count -eq 1) "entries $(@($arp).Count)"
 if (@($arp).Count -ge 1) {
@@ -344,7 +359,7 @@ Add-Result 'repair as administrator' ($r.Code -eq 0) "exit code $($r.Code) (log 
 $repairLog = Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue
 $ranInRepair = @($repairLog | Select-String -Pattern 'Doing action: Wren' | ForEach-Object { $_.Line.Trim() })
 Add-Result 'repair ran no Wren custom action' ($ranInRepair.Count -eq 0) "lines $($ranInRepair.Count) $($ranInRepair -join ' || ')"
-Add-Result 'task unchanged by repair' ($null -ne (Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue)) 'task present'
+Add-Result 'task unchanged by repair' ($null -ne (Get-TaskXml)) 'task present'
 
 Write-Output '== Tables of the MSI'
 $tables = @{}
@@ -372,7 +387,7 @@ Add-Result 'silent uninstall' ($r.Code -eq 0) "exit code $($r.Code) (log $($r.Lo
 Add-Result 'program folder removed' (-not (Test-Path -LiteralPath $ProgramDir)) $ProgramDir
 Add-Result 'shortcut removed' (-not (Test-Path -LiteralPath $ShortcutPath)) $ShortcutPath
 $gone = $true
-try { $t = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction Stop; $gone = $false } catch { $gone = $true }
+$gone = ($null -eq (Get-TaskXml))
 Add-Result 'task removed' $gone "$TaskPath$TaskName"
 $folderGone = -not (Test-Path -LiteralPath 'C:\Windows\System32\Tasks\Wren')
 Add-Result 'task folder removed' $folderGone 'C:\Windows\System32\Tasks\Wren'
