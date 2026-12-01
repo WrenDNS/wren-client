@@ -61,3 +61,12 @@ the rpm tests pass `--nogpgcheck` because the packages are unsigned.
   The rpm tests install docs as a desktop does. Whether the licence should move to
   `%license` (`/usr/share/licenses/wren/`) is a decision for the lead.
 - Lintian and rpmlint messages that remain are listed in the report of a run (`dist/linux/reports`).
+
+The tests also run the pre-removal script with every argument that is not a real removal (dpkg's
+`upgrade`, `failed-upgrade`, `deconfigure`; rpm's `1`) with one tray started by root and one by an
+ordinary user, and check that an upgrade puts back an autostart entry that an administrator edited
+or deleted. The containers get `--cap-add=SYS_PTRACE`: the script reads `/proc/<pid>/exe` of other
+users' processes, which root on a real computer may do and root in a default container may not.
+
+The rpm marks `/usr/share/doc/wren/copyright` as `%license`, so a system that installs with
+`tsflags=nodocs` (the Fedora container image does) still gets the file at the path of design 7.3.

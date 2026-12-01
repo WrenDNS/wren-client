@@ -37,13 +37,27 @@ pkg_reinstall() { rpm -i --replacepkgs --nosignature "$1" >>"$LOG" 2>&1; }
 pkg_purge() { dnf remove -y -q wren >>"$LOG" 2>&1; }
 pkg_version() { rpm -q --qf '%{VERSION}' wren; }
 pkg_files() { rpm -ql wren; }
+pkg_prerm_script() { rpm -q --qf '%{PREUN}' wren >/tmp/prerm.sh; }
+REMOVE_ARG=0
+# rpm passes 1 to %preun on an upgrade (the count of copies left); 2 stands for a second copy.
+UPGRADE_ARGS="1 2"
 
 . /src/packaging/linux/test/common.sh
 
 OLD=/dist/$V_OLD/wren-${V_OLD}-1.x86_64.unsigned.rpm
 NEW=/dist/$V_NEW/wren-${V_NEW}-1.x86_64.unsigned.rpm
 
+# The image's own setting (tsflags=nodocs) must not drop the licence file either: a system that
+# installs without documentation still gets /usr/share/doc/wren/copyright.
+say "== install with the image's default setting (nodocs)"
+check "install $V_OLD with nodocs" command dnf install -y -q --nogpgcheck "$OLD"
+check "the copyright file is there with nodocs" test -s /usr/share/doc/wren/copyright
+check "every file is there with nodocs" check_manifest_modes
+check "remove after the nodocs install" pkg_remove
+
 run_suite "$V_OLD" "$V_NEW" "$OLD" "$NEW"
+run_script_matrix "$NEW"
+run_tamper_suite "$OLD" "$NEW"
 
 # rpmlint on the rpm; the messages are kept in the report, none are hidden.
 say "== rpmlint on $V_NEW"

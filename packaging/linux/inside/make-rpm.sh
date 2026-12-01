@@ -89,7 +89,7 @@ EOF
   done
   cat <<EOF
 %dir %attr(0755,root,root) /usr/share/doc/wren
-%attr(0644,root,root) /usr/share/doc/wren/copyright
+%license %attr(0644,root,root) /usr/share/doc/wren/copyright
 
 %changelog
 * ${CHANGE_DATE} ${MAINTAINER} - ${VERSION}-1

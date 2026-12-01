@@ -62,7 +62,9 @@ run_in() {
   script=$2
   note "test in $image"
   tag=$(printf '%s' "$image" | tr ':/' '--')
-  MSYS_NO_PATHCONV=1 docker run --rm \
+  # SYS_PTRACE: the pre-removal step reads /proc/<pid>/exe of processes of other users. root on a
+  # real computer may; root in a container has no such right by default, so the tests give it.
+  MSYS_NO_PATHCONV=1 docker run --rm --cap-add=SYS_PTRACE \
     -e "V_OLD=$V_OLD" -e "V_NEW=$V_NEW" -e "TAG=$tag" \
     -v "$(dpath "$ROOT"):/src:ro" \
     -v "$(dpath "$OUT"):/dist:ro" \

@@ -11,6 +11,9 @@
 #   pkg_purge           the last removal (deb: purge; rpm has no purge, so this is a removal)
 #   pkg_version         print the installed version, failing when none is installed
 #   pkg_files           print every path the package installs
+#   pkg_prerm_script    write the installed pre-removal script to /tmp/prerm.sh
+#   REMOVE_ARG          the first argument that script gets on a real removal ("remove" or "0")
+#   UPGRADE_ARGS        arguments of an upgrade, and the other calls that must do nothing
 
 # The manifest without its comment lines, read by every check below.
 grep -v '^#' "$MANIFEST" >/tmp/manifest.list
@@ -264,4 +267,79 @@ run_suite() {
   check "no process has the program /usr/bin/wren after purge" check_no_wren_program_left
 
   kill_unrelated
+}
+
+# A watcher that runs as an ordinary user (the real trays run as the signed-in user, not as root).
+start_user_watcher() {
+  setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/nonexistent /usr/bin/wren >/dev/null 2>>"$LOG" &
+  WU=$!
+}
+
+check_pid_alive() { pid_alive "$1"; }
+
+# Runs the installed pre-removal script with every argument that is not a real removal: the watchers
+# (one as root, one as an ordinary user) must live, and the script must exit 0 (design 7.3).
+script_does_nothing_with() {
+  # shellcheck disable=SC2086
+  sh /tmp/prerm.sh $1 >>"$LOG" 2>&1 || return 1
+  pid_alive "$W" && pid_alive "$WU"
+}
+
+# The script's arguments on every path of dpkg (deb-prerm: upgrade, failed-upgrade, deconfigure,
+# the abort cases never reach prerm) and of rpm (1 on an upgrade): none of them may stop a tray.
+run_script_matrix() {
+  NEW=$1
+  say "== the pre-removal script with every argument that is not a real removal"
+  check "install $NEW" pkg_install "$NEW"
+  check "the installed script is the same code as the source" check_script_is_source
+  start_watcher
+  start_user_watcher
+  sleep 2
+  check "both watchers run /usr/bin/wren" check_two_watchers
+  for args in $UPGRADE_ARGS; do
+    # an argument list is written with commas inside UPGRADE_ARGS: "upgrade,0.0.2"
+    list=$(echo "$args" | tr ',' ' ')
+    check "script with '$list' stops nothing and exits 0" script_does_nothing_with "$list"
+  done
+  check "script with no argument stops nothing and exits 0" script_does_nothing_with ""
+  check "remove (real removal): both watchers get SIGTERM, root's and the user's" pkg_remove
+  check "the root watcher ended with status 0" exit_status_of "$W"
+  check "the user's watcher ended with status 0" exit_status_of "$WU"
+  check "no process has the program /usr/bin/wren" check_no_wren_program_left
+}
+
+check_two_watchers() {
+  [ "$(exe_of "$W")" = /usr/bin/wren ] && [ "$(exe_of "$WU")" = /usr/bin/wren ]
+}
+
+# The installed script and the source script are the same code (the rpm copy has no shebang line).
+check_script_is_source() {
+  pkg_prerm_script
+  if head -n 1 /tmp/prerm.sh | grep -q '^#!'; then
+    cmp /tmp/prerm.sh /src/packaging/linux/payload/pre-removal.sh
+  else
+    # rpm keeps the script without its last newline
+    sed '1d' /src/packaging/linux/payload/pre-removal.sh >/tmp/prerm.want
+    { cat /tmp/prerm.sh; echo; } >/tmp/prerm.got
+    cmp /tmp/prerm.got /tmp/prerm.want
+  fi
+}
+
+# What an administrator's change to the autostart entry means at the next upgrade (design 5.1, V19;
+# the design is silent): the entry is not a configuration file of the package, so an upgrade puts
+# the packaged file back, an edited one and a deleted one alike.
+run_tamper_suite() {
+  OLD=$1
+  NEW=$2
+  say "== an edited and a deleted autostart entry, then an upgrade"
+  check "install" pkg_install "$OLD"
+  echo 'Hidden=true' >>/etc/xdg/autostart/wren.desktop
+  check "upgrade puts the packaged autostart entry back over an edited one" pkg_upgrade "$NEW"
+  check "the entry equals the packaged one (edit gone)" cmp /etc/xdg/autostart/wren.desktop /src/packaging/linux/payload/autostart-wren.desktop
+  rm -f /etc/xdg/autostart/wren.desktop
+  check "reinstall puts the packaged autostart entry back after a deletion" pkg_reinstall "$NEW"
+  check "the entry equals the packaged one (deletion undone)" cmp /etc/xdg/autostart/wren.desktop /src/packaging/linux/payload/autostart-wren.desktop
+  check "remove" pkg_remove
+  check "no file of the package is left after the removal" check_manifest_absent
+  check "the package left no autostart entry behind" test ! -e /etc/xdg/autostart/wren.desktop
 }

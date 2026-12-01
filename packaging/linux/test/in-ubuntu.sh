@@ -14,7 +14,7 @@ LOG=/reports/ubuntu-$TAG-test.log
 MANIFEST=/src/packaging/linux/test/expected-files.txt
 : >"$LOG"
 . /etc/os-release
-say "system: $PRETTY_NAME"
+echo "system: $PRETTY_NAME" >>"$LOG"
 
 # The tools of the checks: desktop-file-validate, strace, lintian (design 11.3 and the packaging
 # checks). Ubuntu's base image has none of them.
@@ -31,6 +31,11 @@ pkg_version() {
     dpkg-query -W -f='${Version}' wren
 }
 pkg_files() { dpkg -L wren; }
+pkg_prerm_script() { cp /var/lib/dpkg/info/wren.prerm /tmp/prerm.sh; }
+REMOVE_ARG=remove
+# dpkg's calls of prerm that are not a removal: upgrade, failed-upgrade, deconfigure (the abort
+# cases call postrm, not prerm); arguments joined with commas.
+UPGRADE_ARGS="upgrade,0.0.2 failed-upgrade,0.0.2 deconfigure,in-favour,other,1.0 abort-upgrade,0.0.2"
 
 . /src/packaging/linux/test/common.sh
 
@@ -38,6 +43,8 @@ OLD=/dist/$V_OLD/wren_${V_OLD}_amd64.unsigned.deb
 NEW=/dist/$V_NEW/wren_${V_NEW}_amd64.unsigned.deb
 
 run_suite "$V_OLD" "$V_NEW" "$OLD" "$NEW"
+run_script_matrix "$NEW"
+run_tamper_suite "$OLD" "$NEW"
 
 # lintian on the deb (design 12 step 9; the messages are kept in the report, none are hidden).
 say "== lintian on $V_NEW"
