@@ -3,11 +3,11 @@
 //! the native layer carries out (design sections 3.4, 4.4 and 5.2). It owns the notice part and
 //! asks for the reader, the icon, the balloon and the log; it makes no call to the system itself.
 //!
-//! The native layer runs three threads: the user interface thread (the window, the icon, the
-//! menu), the reader (one status read at a time) and this driver's thread, which owns the notice
-//! part and the presence file. The reader's result, the user interface's answers and the stop come
-//! to the driver as [`Msg`]s. The timer is the driver's own wait ([`Driver::wait_for`]), so the poll
-//! and the notification timers never run on the user interface thread.
+//! The native layer runs three threads: the user interface thread (the window, the icon, the menu),
+//! the reader (one status read at a time) and this driver's thread, which owns the notice part and
+//! the presence file. The reader's result, the user interface's answers and the stop come to the
+//! driver as [`Msg`]s. The timer is the driver's own wait ([`Driver::wait_for`]), so the poll and
+//! the notification timers never run on the user interface thread.
 
 #![deny(
     clippy::indexing_slicing,
@@ -38,10 +38,12 @@ pub enum Msg {
     Answer(Answer),
     /// The user interface added (`true`) or could not add (`false`) the icon.
     IconAdded(bool),
-    /// The Linux item is on the bus and its host reports this state (design 4.2: `shown` only with a
-    /// registered host). The sign-in balloon may follow when the state is not `shown` (design 2.4).
+    /// The Linux item is on the bus and its host reports this state (design 4.2: `shown` only with
+    /// a registered host). The sign-in balloon may follow when the state is not `shown` (design
+    /// 2.4).
     ItemState(IconState),
-    /// The icon's state as the system reports it now (macOS: the placement of the status item, V13).
+    /// The icon's state as the system reports it now (macOS: the placement of the status item,
+    /// V13).
     IconSeen(IconState),
     /// The machine woke from sleep (design 4.4).
     Wake,
@@ -51,8 +53,8 @@ pub enum Msg {
     Note(Event),
     /// The program stops cleanly (design 5.3).
     Stop,
-    /// The user's session ends: logout, restart or shut down (macOS, design 5.3). It stops the
-    /// tray the same way as [`Msg::Stop`], and is logged as a session end.
+    /// The user's session ends: logout, restart or shut down (macOS, design 5.3). It stops the tray
+    /// the same way as [`Msg::Stop`], and is logged as a session end.
     SessionEnd,
     /// A quit request that carries no logout reason (macOS, design 5.3 and 10.6). It stops the tray
     /// the same way as [`Msg::Stop`], and is logged as a quit request.
@@ -62,7 +64,8 @@ pub enum Msg {
 }
 
 /// How long the presence file may be written after the user interface thread last answered a ping
-/// (design 3.4: a hung user interface thread lets the presence file go stale, and the agent reports it).
+/// (design 3.4: a hung user interface thread lets the presence file go stale, and the agent reports
+/// it).
 pub const UI_ANSWER_WITHIN: Duration = Duration::from_secs(60);
 /// How often the driver pings the user interface thread.
 const PING_EVERY: Duration = Duration::from_secs(10);
@@ -76,8 +79,8 @@ pub enum Cmd {
     StartRead,
     /// Show the sign-in balloon on the icon now. The answer comes back as [`Msg::Answer`].
     Balloon,
-    /// The icon is wanted with these panel rows (`Some`), or not wanted (`None`). Sent at each step;
-    /// the user interface changes the icon only when this differs from what it shows.
+    /// The icon is wanted with these panel rows (`Some`), or not wanted (`None`). Sent at each
+    /// step; the user interface changes the icon only when this differs from what it shows.
     Icon(Option<Vec<Row>>),
     /// Write one log line.
     Log(Event),
@@ -87,8 +90,8 @@ pub enum Cmd {
     PingUi,
 }
 
-/// The notice files with the ping rule applied: while the user interface thread has been silent for too
-/// long, no presence write is made. Reads and deletes pass through.
+/// The notice files with the ping rule applied: while the user interface thread has been silent for
+/// too long, no presence write is made. Reads and deletes pass through.
 struct Gated<'a> {
     inner: &'a dyn NoticeFiles,
     ui_alive: bool,
@@ -149,8 +152,8 @@ impl Driver {
         Self::with_balloon_needs_icon(me, true)
     }
 
-    /// The driver for the tray process `me`. `balloon_needs_icon` is true on Windows (design 2.4) and
-    /// false where a notification needs no icon (macOS and Linux).
+    /// The driver for the tray process `me`. `balloon_needs_icon` is true on Windows (design 2.4)
+    /// and false where a notification needs no icon (macOS and Linux).
     pub fn with_balloon_needs_icon(me: ProcessId, balloon_needs_icon: bool) -> Self {
         Self {
             part: NoticePart::new(me),
@@ -167,14 +170,14 @@ impl Driver {
         }
     }
 
-    /// The commands after a panic in this driver's step (design 3.2, 10.2): the safe answer of the step is
-    /// the fixed sentence alone, which claims monitoring and hides nothing.
+    /// The commands after a panic in this driver's step (design 3.2, 10.2): the safe answer of the
+    /// step is the fixed sentence alone, which claims monitoring and hides nothing.
     pub fn after_panic(&self, version: &str) -> Vec<Cmd> {
         vec![Cmd::Icon(Some(fixed_alone(version)))]
     }
 
-    /// Whether the user interface thread has answered within [`UI_ANSWER_WITHIN`] of `now`. Before its
-    /// first answer, the time since the driver's first message counts.
+    /// Whether the user interface thread has answered within [`UI_ANSWER_WITHIN`] of `now`. Before
+    /// its first answer, the time since the driver's first message counts.
     fn ui_alive(&self, now: Duration) -> bool {
         let last = self.ui_answered.or(self.ui_since).unwrap_or(now);
         now.saturating_sub(last) <= UI_ANSWER_WITHIN
@@ -256,8 +259,8 @@ impl Driver {
         cmds
     }
 
-    /// The stop of design 5.3: the presence file is deleted when it is this process's own. `event` is
-    /// the log line: a stop signal or a session end.
+    /// The stop of design 5.3: the presence file is deleted when it is this process's own. `event`
+    /// is the log line: a stop signal or a session end.
     fn stop(&mut self, env: &Env<'_>, event: Event) -> Vec<Cmd> {
         // A failed delete is not a reason to keep running: the file then goes stale, and the agent
         // reports it (design 5.3). The result is not logged, so no error text is written.
@@ -316,7 +319,8 @@ impl Driver {
     }
 }
 
-/// The log lines for a change of role (design 4.3): yielding, becoming the writer, ceasing to be it.
+/// The log lines for a change of role (design 4.3): yielding, becoming the writer, ceasing to be
+/// it.
 fn role_events(before: Option<Role>, after: Option<Role>) -> Vec<Event> {
     let mut events = Vec::new();
     if after == Some(Role::Yield) && before != Some(Role::Yield) {

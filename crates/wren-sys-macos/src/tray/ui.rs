@@ -4,8 +4,8 @@
 //! [`UiSender`], which only queues a command and wakes the main thread.
 //!
 //! The single target object is made on the main thread and kept for the process's life. Other
-//! threads reach it only with `performSelectorOnMainThread:` on the selector `drain:`, so no
-//! Rust state is touched from another thread.
+//! threads reach it only with `performSelectorOnMainThread:` on the selector `drain:`, so no Rust
+//! state is touched from another thread.
 
 use std::cell::{Cell, RefCell};
 use std::io::Write;
@@ -28,7 +28,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSAppleEventDescriptor, NSAppleEventManager, NSInteger, NSNotification, NSObject,
-    NSObjectProtocol, NSPoint, NSSize, NSString, NSTimer, NSURL,
+    NSObjectProtocol, NSPoint, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer, NSURL,
 };
 use wren_core::art::{Style, mark};
 use wren_core::driver::Msg;
@@ -44,27 +44,32 @@ use super::notify;
 
 /// The exit code of a start that cannot run (the main thread is not the one AppKit needs).
 const EXIT_FAILED: i32 = 1;
-/// How long the timer waits between two looks at the stop flag, the driver's acknowledgement and the
-/// icon's placement.
+/// How long the timer waits between two looks at the stop flag, the driver's acknowledgement and
+/// the icon's placement.
 const TIMER_EVERY: f64 = 2.0;
-/// How long a stop waits for the driver's acknowledgement before the process ends anyway (design 5.3).
+/// How long a stop waits for the driver's acknowledgement before the process ends anyway (design
+/// 5.3).
 const STOP_WAIT: Duration = Duration::from_secs(5);
-/// How long a quit (a session end or a quit request) waits for the driver's acknowledgement (design 5.3).
-/// The driver deletes the presence file at once, so the wait is short, and a logout or a shut down is
-/// never held for longer.
+/// How long a quit (a session end or a quit request) waits for the driver's acknowledgement (design
+/// 5.3). The bound is this time, measured from the quit: a one-shot timer set at the quit, in the
+/// run loop's common modes, ends the run when it is due (see `quitDeadline:`), so a stuck driver
+/// never holds a sign-out for longer. The driver deletes the presence file at once, so the wait is
+/// short.
 const QUIT_WAIT: Duration = Duration::from_secs(3);
-/// The keyword of the quit reason, an attribute of the quit Apple event (`kAEQuitReason`, `'why?'`).
+/// The keyword of the quit reason, an attribute of the quit Apple event (`kAEQuitReason`,
+/// `'why?'`).
 const QUIT_REASON_KEYWORD: u32 = u32::from_be_bytes(*b"why?");
 
-/// The quit reason of the Apple event being handled, as its four-character code, or `None` when there
-/// is no current event or the event gives no reason (design 5.3, 10.6). AppKit calls the application's
-/// terminate request while the quit event is the current one, on the main thread.
+/// The quit reason of the Apple event being handled, as its four-character code, or `None` when
+/// there is no current event or the event gives no reason (design 5.3, 10.6). AppKit calls the
+/// application's terminate request while the quit event is the current one, on the main thread.
 fn current_quit_reason() -> Option<u32> {
     let event = NSAppleEventManager::sharedAppleEventManager().currentAppleEvent()?;
     // SAFETY: `attributeDescriptorForKeyword:` takes one keyword (a four-character code, a 32-bit
     // integer) and returns the attribute's descriptor, or nil. The descriptor is retained by the
     // return value, and the event is a live object of this call. The method is not in the typed
-    // bindings of objc2-foundation 0.3.2 without the objc2-core-services crate, so it is sent directly.
+    // bindings of objc2-foundation 0.3.2 without the objc2-core-services crate, so it is sent
+    // directly.
     let reason: Option<Retained<NSAppleEventDescriptor>> =
         unsafe { msg_send![&*event, attributeDescriptorForKeyword: QUIT_REASON_KEYWORD] };
     Some(reason?.enumCodeValue())
@@ -117,8 +122,8 @@ pub enum UiCmd {
     Ping,
 }
 
-/// The process's target object, as an address. It is leaked at start, so the address stays valid for
-/// the process's life, and any thread may send it the `drain:` selector.
+/// The process's target object, as an address. It is leaked at start, so the address stays valid
+/// for the process's life, and any thread may send it the `drain:` selector.
 static TARGET: OnceLock<usize> = OnceLock::new();
 
 /// The commands the worker queues for the main thread, in the order posted.
@@ -151,7 +156,8 @@ impl UiSender {
         true
     }
 
-    /// Wakes the main thread so it looks at its queues now (used after the driver's acknowledgement).
+    /// Wakes the main thread so it looks at its queues now (used after the driver's
+    /// acknowledgement).
     pub fn wake(&self) {
         wake_main();
     }
@@ -163,8 +169,9 @@ fn wake_main() {
     let Some(address) = TARGET.get().copied() else {
         return;
     };
-    // SAFETY: `address` is the target object, leaked by `run` for the process's life, so the pointer
-    // is valid for as long as the process runs, and the reference is only used to send a message.
+    // SAFETY: `address` is the target object, leaked by `run` for the process's life, so the
+    // pointer is valid for as long as the process runs, and the reference is only used to send a
+    // message.
     let target = unsafe { &*(address as *const AnyObject) };
     // SAFETY: `performSelectorOnMainThread:` may be sent from any thread. The selector `drain:` is
     // one the target implements with one object argument, and it runs on the main thread, where the
@@ -176,8 +183,8 @@ fn wake_main() {
 
 /// What [`run`] needs from the program.
 pub struct RunArgs {
-    /// Where the main thread reports: the notification's answer, the ping's answer, the icon's state,
-    /// and the stop.
+    /// Where the main thread reports: the notification's answer, the ping's answer, the icon's
+    /// state, and the stop.
     pub to_driver: Sender<Msg>,
     /// The commands from the worker (see [`command_channel`]).
     pub commands: Commands,
@@ -263,14 +270,26 @@ define_class!(
             self.workspace(WorkspaceNote::Wake);
         }
 
+        // SAFETY: the timer passes its own object; the signature matches the selector.
+        #[unsafe(method(quitDeadline:))]
+        fn quit_deadline(&self, _timer: Option<&AnyObject>) {
+            // The quit waits no longer than QUIT_WAIT. An acknowledgement that has come is the
+            // answer, and a driver that ended without one gives a failure, as in `check_driver`.
+            // `finish` removes the status item, which a quit does anyway.
+            let code = match self.ivars().acks.try_recv() {
+                Err(TryRecvError::Disconnected) => EXIT_FAILED,
+                Ok(()) | Err(TryRecvError::Empty) => 0,
+            };
+            self.finish(code);
+        }
     }
 
     // SAFETY: the protocol's methods are optional, and the one implemented below has the signature
     // AppKit calls it with.
     unsafe impl NSApplicationDelegate for Target {
-        // SAFETY: AppKit passes the application object; the signature matches the selector. A quit is
-        // never refused (design 5.3): the answer is "later" only while the driver's acknowledgement is
-        // awaited, and `finish` gives the answer "now" then.
+        // SAFETY: AppKit passes the application object; the signature matches the selector. A quit
+        // is never refused (design 5.3): the answer is "later" only while the driver's
+        // acknowledgement is awaited, and `finish` gives the answer "now" then.
         #[unsafe(method(applicationShouldTerminate:))]
         fn application_should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
             self.start_quit(quit_reaction(quit_kind(current_quit_reason())));
@@ -394,7 +413,8 @@ impl Target {
                 MenuAction::None => (None, 0),
                 MenuAction::Choose(index) => (Some(sel!(menuChosen:)), index),
             };
-            // SAFETY: the title is a string object and the action, when given, is the target's selector.
+            // SAFETY: the title is a string object and the action, when given, is the target's
+            // selector.
             let entry = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
                     NSMenuItem::alloc(mtm),
@@ -404,8 +424,8 @@ impl Target {
                 )
             };
             if action.is_some() {
-                // SAFETY: the target is this object, which the process keeps for its whole life (see
-                // `run`), so the menu item's weak reference to it stays valid.
+                // SAFETY: the target is this object, which the process keeps for its whole life
+                // (see `run`), so the menu item's weak reference to it stays valid.
                 unsafe { entry.setTarget(Some(self.as_object())) };
                 entry.setTag(NSInteger::try_from(tag).unwrap_or(0));
             }
@@ -508,10 +528,10 @@ impl Target {
         }
     }
 
-    /// Starts the quit (design 5.3): `msg` is the session end or the quit request. The driver deletes
-    /// the presence file, as at a stop, and then acknowledges, which ends the run in
-    /// [`Target::check_driver`]. It runs at most once, and it never waits here, so the main thread stays
-    /// free while the driver works (the hand-over wakes it when the acknowledgement comes).
+    /// Starts the quit (design 5.3): `msg` is the session end or the quit request. The driver
+    /// deletes the presence file, as at a stop, and then acknowledges, which ends the run in
+    /// [`Target::check_driver`]. It runs at most once, and it never waits here, so the main thread
+    /// stays free while the driver works (the hand-over wakes it when the acknowledgement comes).
     fn start_quit(&self, msg: Msg) {
         let ivars = self.ivars();
         if ivars.quit_started.replace(true) {
@@ -519,6 +539,20 @@ impl Target {
         }
         let _ = ivars.to_driver.send(msg);
         ivars.quit_sent_at.set(Some(Instant::now()));
+        // The wait's end is a timer in the common modes: AppKit waits for the answer in the modal
+        // panel mode, where the tick timer (default mode only) does not fire. SAFETY: the selector
+        // is `quitDeadline:`, which the target implements with one object argument. The timer is
+        // added to this thread's run loop, which keeps it until it fires once.
+        unsafe {
+            let deadline = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                QUIT_WAIT.as_secs_f64(),
+                self.as_object(),
+                sel!(quitDeadline:),
+                None,
+                false,
+            );
+            NSRunLoop::currentRunLoop().addTimer_forMode(&deadline, NSRunLoopCommonModes);
+        }
     }
 
     /// Ends the run with `code`: the status item goes, and the run loop stops.
@@ -533,7 +567,15 @@ impl Target {
         }
         let app = NSApplication::sharedApplication(self.mtm());
         if ivars.terminate_waiting.replace(false) {
-            // The system's terminate request waits for this answer, given once the quit is done.
+            // The system's terminate request waits for this answer. A yes reply makes AppKit end
+            // the process itself with status 0, which is the clean stop's code (design 5.3). A
+            // failure is ended here with its own code instead. Nothing after `run` is needed on
+            // this path: the log is written line by line, the instance lock is a `flock` that the
+            // process exit releases, and the presence file is left as the driver left it, as with
+            // the yes reply.
+            if code != 0 {
+                std::process::exit(code);
+            }
             app.replyToApplicationShouldTerminate(true);
         }
         app.stop(None);
@@ -574,8 +616,8 @@ fn picture(side: u32) -> Option<Retained<NSImage>> {
     let pixels = NSInteger::try_from(side).ok()?;
     let row_bytes = NSInteger::try_from(side.checked_mul(4)?).ok()?;
     let points = f64::from(side) / 2.0;
-    // SAFETY: NULL planes ask the representation to allocate its own buffer. The colour space name is
-    // a constant of AppKit, and the other values describe 8-bit RGBA rows of `row_bytes` bytes.
+    // SAFETY: NULL planes ask the representation to allocate its own buffer. The colour space name
+    // is a constant of AppKit, and the other values describe 8-bit RGBA rows of `row_bytes` bytes.
     let rep: Retained<NSBitmapImageRep> = unsafe {
         NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
             NSBitmapImageRep::alloc(),
@@ -597,8 +639,9 @@ fn picture(side: u32) -> Option<Retained<NSImage>> {
     if data.is_null() || bytes.len() != expected {
         return None;
     }
-    // SAFETY: the representation allocated `side * side * 4` bytes at `data` (its rows are `row_bytes`
-    // long, which is `side * 4`), and `bytes` holds exactly that many, so the copy stays inside both.
+    // SAFETY: the representation allocated `side * side * 4` bytes at `data` (its rows are
+    // `row_bytes` long, which is `side * 4`), and `bytes` holds exactly that many, so the copy
+    // stays inside both.
     unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
     rep.setSize(NSSize::new(points, points));
     let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(points, points));
@@ -607,10 +650,10 @@ fn picture(side: u32) -> Option<Retained<NSImage>> {
     Some(image)
 }
 
-/// Starts the run loop on the main thread: the status item's target, the wake observer and the timer,
-/// then the worker threads through `start`, then the application loop until a stop. Returns the exit
-/// code: 0 for a clean stop (design 5.3), 1 when the thread is not the main one or the run ends
-/// without a stop.
+/// Starts the run loop on the main thread: the status item's target, the wake observer and the
+/// timer, then the worker threads through `start`, then the application loop until a stop. Returns
+/// the exit code: 0 for a clean stop (design 5.3), 1 when the thread is not the main one or the run
+/// ends without a stop.
 pub fn run(args: RunArgs) -> i32 {
     let Some(mtm) = MainThreadMarker::new() else {
         return EXIT_FAILED;
@@ -646,8 +689,8 @@ pub fn run(args: RunArgs) -> i32 {
     let address = Retained::into_raw(target.clone()) as usize;
     let _ = TARGET.set(address);
     app.setDelegate(Some(ProtocolObject::from_ref(&*target)));
-    // SAFETY: the selector is `wake:`, which the target implements with the notification's signature.
-    // The observer is removed by nothing: the process ends with the run loop.
+    // SAFETY: the selector is `wake:`, which the target implements with the notification's
+    // signature. The observer is removed by nothing: the process ends with the run loop.
     unsafe {
         NSWorkspace::sharedWorkspace()
             .notificationCenter()
@@ -693,7 +736,8 @@ mod tests {
     #[test]
     fn a_command_is_queued_for_the_main_thread_in_order() {
         let (sender, queue) = command_channel();
-        // No target exists in a unit test, so the wake does nothing; the queue still holds the commands.
+        // No target exists in a unit test, so the wake does nothing; the queue still holds the
+        // commands.
         assert!(sender.send(UiCmd::Ping));
         assert!(sender.send(UiCmd::Balloon));
         assert_eq!(queue.take_all(), vec![UiCmd::Ping, UiCmd::Balloon]);

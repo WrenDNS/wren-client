@@ -40,8 +40,8 @@ pub struct MenuItem {
     pub action: MenuAction,
 }
 
-/// The menu for the panel rows, top to bottom: one item per row, one sentence each (design 2.3).
-/// A text row has no action; the link row chooses its own index.
+/// The menu for the panel rows, top to bottom: one item per row, one sentence each (design 2.3). A
+/// text row has no action; the link row chooses its own index.
 pub fn menu_items(rows: &[Row]) -> Vec<MenuItem> {
     rows.iter()
         .enumerate()
@@ -219,9 +219,10 @@ pub enum QuitKind {
 }
 
 /// The `kAEQuitReason` values that mean the user's session ends (AppleEvents headers): log out
-/// (`kAELogOut`), really log out (`kAEReallyLogOut`), show the restart dialog (`kAEShowRestartDialog`),
-/// show the shut down dialog (`kAEShowShutdownDialog`), restart (`kAERestart`) and shut down
-/// (`kAEShutDown`). Each is a four-character code read as a big-endian 32-bit number.
+/// (`kAELogOut`), really log out (`kAEReallyLogOut`), show the restart dialog
+/// (`kAEShowRestartDialog`), show the shut down dialog (`kAEShowShutdownDialog`), restart
+/// (`kAERestart`) and shut down (`kAEShutDown`). Each is a four-character code read as a big-endian
+/// 32-bit number.
 const SESSION_END_REASONS: [u32; 6] = [
     u32::from_be_bytes(*b"logo"),
     u32::from_be_bytes(*b"rlgo"),
@@ -251,8 +252,8 @@ pub fn quit_reaction(kind: QuitKind) -> Msg {
 
 /// The exit code of the tray's clean stop (design 5.3).
 pub const EXIT_CLEAN: i32 = 0;
-/// The exit code of a panic outside a guarded step (design 3.2): the process ends and launchd starts
-/// it again.
+/// The exit code of a panic outside a guarded step (design 3.2): the process ends and launchd
+/// starts it again.
 pub const EXIT_PANIC: i32 = 3;
 
 /// A queue for work that other threads hand to the main thread. `post` says whether the main thread
@@ -305,8 +306,8 @@ pub fn test_root_name_ok(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-/// The folder a test run may use (the test hooks only): a folder directly under `/private/tmp` with a
-/// test folder's name. The path is taken as written: a path that reaches such a name through `..`
+/// The folder a test run may use (the test hooks only): a folder directly under `/private/tmp` with
+/// a test folder's name. The path is taken as written: a path that reaches such a name through `..`
 /// or through any other folder is refused, so a test run never leaves the test folders.
 pub fn test_root_ok(root: &Path) -> bool {
     root.parent() == Some(Path::new("/private/tmp"))

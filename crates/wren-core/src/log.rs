@@ -17,8 +17,8 @@ use crate::time::utc_text;
 /// The most bytes the log file holds before it is rotated (design section 6: 256 KiB).
 pub const LOG_MAX_BYTES: u64 = 256 * 1024;
 
-/// The most bytes one line may hold. A line is built from fixed words and short codes, so this is
-/// a check, not a limit a caller has to think about.
+/// The most bytes one line may hold. A line is built from fixed words and short codes, so this is a
+/// check, not a limit a caller has to think about.
 pub const LINE_MAX_BYTES: usize = 160;
 
 /// The events the log holds (design section 10.5). Each carries a fixed word or a reason code that
@@ -27,7 +27,8 @@ pub const LINE_MAX_BYTES: usize = 160;
 pub enum Event {
     /// The program started: its version and the system it runs on.
     Start {
-        /// The program's version, as the build gives it (a short string of letters, digits, dots, dashes).
+        /// The program's version, as the build gives it (a short string of letters, digits, dots,
+        /// dashes).
         version: &'static str,
         /// The system word: `windows`, `macos` or `linux`.
         system: &'static str,
@@ -42,7 +43,8 @@ pub enum Event {
     NoticeOn,
     /// The notice part turned off (the status file said not found).
     NoticeOff,
-    /// A status file read was untrusted; the reason code of design section 10.5, for example `status.owner`.
+    /// A status file read was untrusted; the reason code of design section 10.5, for example
+    /// `status.owner`.
     Untrusted(&'static str),
     /// A presence write failed; its error code.
     PresenceFailed(&'static str),
@@ -54,7 +56,8 @@ pub enum Event {
     BecameWriter,
     /// This tray ceased to be the writer of the presence file.
     CeasedWriter,
-    /// Another program holds the stop event's name; this program does not use it. The installer falls back to ending the process.
+    /// Another program holds the stop event's name; this program does not use it. The installer
+    /// falls back to ending the process.
     StopNameNotOurs,
     /// A panic: the source file's name and the line, never the panic's message (design 10.2, 10.5).
     Panic {
@@ -69,8 +72,8 @@ pub enum Event {
 const WORD_MAX_BYTES: usize = 40;
 
 /// Whether `word` is a plain code: 1 to `WORD_MAX_BYTES` of ASCII letters, digits, dots, dashes and
-/// underscores. No space, control character, separator or non-ASCII byte, so a word can never end the
-/// line, forge another, or carry a path.
+/// underscores. No space, control character, separator or non-ASCII byte, so a word can never end
+/// the line, forge another, or carry a path.
 fn plain_word(word: &str) -> bool {
     (1..=WORD_MAX_BYTES).contains(&word.len())
         && word
@@ -79,8 +82,8 @@ fn plain_word(word: &str) -> bool {
 }
 
 impl Event {
-    /// Whether every code or word the event carries is a plain code. The set of events is closed, but
-    /// a code is a `&'static str` that a caller names, so the rule is checked and not assumed.
+    /// Whether every code or word the event carries is a plain code. The set of events is closed,
+    /// but a code is a `&'static str` that a caller names, so the rule is checked and not assumed.
     fn words_are_plain(self) -> bool {
         match self {
             Self::Start { version, system } => plain_word(version) && plain_word(system),
@@ -111,9 +114,9 @@ impl Event {
     }
 }
 
-/// The event for a panic at `path` and `line`, as the panic's location gives them (design 10.2). Only
-/// the last part of the path is kept, cut from the front to fit a word, so no folder of the build
-/// computer reaches the log. A name that is still not a plain word gives no line.
+/// The event for a panic at `path` and `line`, as the panic's location gives them (design 10.2).
+/// Only the last part of the path is kept, cut from the front to fit a word, so no folder of the
+/// build computer reaches the log. A name that is still not a plain word gives no line.
 pub fn panic_site(path: &'static str, line: u32) -> Event {
     let name = path.rsplit(['/', '\\']).next().unwrap_or("");
     let name = name

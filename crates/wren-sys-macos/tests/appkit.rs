@@ -1,37 +1,41 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The AppKit layer run for real (design 11.2): the status item, the menu, the main-thread hand-over,
-//! the ping, the no-bundle notification answer and the stop. It runs on the main thread (the test
-//! harness is off, so `main` is the main thread), and it shows the status item for a few seconds only.
-//! It never asks for a permission: the test binary is not in an app bundle.
+//! The AppKit layer run for real (design 11.2): the status item, the menu, the main-thread
+//! hand-over, the ping, the no-bundle notification answer and the stop. It runs on the main thread
+//! (the test harness is off, so `main` is the main thread), and it shows the status item for a few
+//! seconds only. It never asks for a permission: the test binary is not in an app bundle.
 //!
 //! Two attempts of design 10.6 run here too. Rows that no status file could give (very long, with
 //! control, direction and format characters) go to the real menu, and the main thread must still
-//! answer. And a default that tells AppKit to make the status item invisible (a person can store one
-//! for their own programs, or give it on a command line) must not hide the item: where the window
-//! server shows the item without that default, it must show it with it. The default is set in this
-//! process's own argument domain only, so no stored setting is changed.
+//! answer. And a default that tells AppKit to make the status item invisible (a person can store
+//! one for their own programs, or give it on a command line) must not hide the item: where the
+//! window server shows the item without that default, it must show it with it. The default is set
+//! in this process's own argument domain only, so no stored setting is changed.
 //!
-//! The placement the window server gives is printed, not judged: a session with no screen reports the
-//! item as hidden, and the test still passes, because the layer's job is to report what the system
-//! says. Last, the quit (design 5.3): the stand-in driver deletes this process's presence file when the
-//! tray hands it the quit, and the run ends with 0. The terminate request (the application's delegate, `applicationShouldTerminate:`) is
-//! tested in a child process of the same program, because the first quit ends the run: the main thread
-//! must still answer a ping while the driver holds its acknowledgement. The test has no Apple event, so
-//! the request is a quit request (no logout reason), and the log's session end is not driven here. A
-//! posted will-power-off note is tested too: it must neither delete the presence file nor end the run
-//! (design 5.3: a logout can still be cancelled after that note). Outside macOS the file has only an
-//! empty `main`.
+//! The placement the window server gives is printed, not judged: a session with no screen reports
+//! the item as hidden, and the test still passes, because the layer's job is to report what the
+//! system says.
+//!
+//! The quit (design 5.3) is tested last, in child processes of the same program, because a quit
+//! ends the process. Each child sends a real terminate request (`terminate:`, on the main thread),
+//! which reaches the application's delegate as `applicationShouldTerminate:`. The test has no Apple
+//! event, so the request is a quit request (no logout reason), and the log's session end is not
+//! driven here. The main thread must answer a ping while the quit waits. Two children run it. In
+//! the first, the stand-in driver deletes the presence file and acknowledges: the process must end
+//! with 0, and the file must be gone. In the second, the stand-in driver never acknowledges: the
+//! process must end by itself within [`QUIT_LIMIT`], without being killed. Each child leaves marks
+//! in its test folder, which the parent checks, so a step that did not run is a failure. A posted
+//! will-power-off note is tested too: it must neither delete the presence file nor end the run
+//! (design 5.3: a logout can still be cancelled after that note). Outside macOS the file has only
+//! an empty `main`.
 
 #[cfg(target_os = "macos")]
 mod on_macos {
+    use std::fs::{self, File};
+    use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode, Stdio};
-    use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
     use std::thread;
     use std::time::{Duration, Instant};
-
-    use std::fs;
-    use std::path::PathBuf;
-    use std::sync::mpsc::Sender;
 
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
@@ -53,8 +57,8 @@ mod on_macos {
     /// How long each step may wait for the main thread's answer.
     const WAIT: Duration = Duration::from_secs(8);
 
-    /// Waits for the next message of the main thread that is not a placement report. The timer sends
-    /// placement reports at its own pace, so each one seen on the way is kept in `placed`.
+    /// Waits for the next message of the main thread that is not a placement report. The timer
+    /// sends placement reports at its own pace, so each one seen on the way is kept in `placed`.
     fn expect(
         from_ui: &Receiver<Msg>,
         what: &str,
@@ -110,8 +114,9 @@ mod on_macos {
         Ok(true)
     }
 
-    /// Posts the workspace's will-power-off note on the main thread, as the system does at a logout, a
-    /// restart or a shut down. The note goes to this process's own notification centre only.
+    /// Posts the workspace's will-power-off note on the main thread, as the system does at a
+    /// logout, a restart or a shut down. The note goes to this process's own notification centre
+    /// only.
     fn post_power_off_on_main() {
         // SAFETY: the name is AppKit's constant, and the note carries no object.
         let note = unsafe {
@@ -134,12 +139,27 @@ mod on_macos {
         Ok(dir)
     }
 
-    /// This process's presence file, written as the tray writes it in a fresh test home. Returns the
-    /// folder to remove at the end, the notice files, this process's identity and the file's path.
+    /// This process's presence file, written as the tray writes it in a fresh test home. Returns
+    /// the folder to remove at the end, the notice files, this process's identity and the file's
+    /// path.
     fn write_test_presence(
         name: &str,
     ) -> Result<(PathBuf, MacosNoticeFiles, ProcessId, PathBuf), String> {
         let dir = test_folder(name)?;
+        let (files, me, presence) = write_test_presence_in(&dir)?;
+        Ok((dir, files, me, presence))
+    }
+
+    /// The presence file of the test home under `dir`, where the tray writes it.
+    fn presence_path(dir: &Path) -> PathBuf {
+        dir.join("home/Library/Application Support/Wren/xdr-presence.json")
+    }
+
+    /// Writes this process's presence file under the test folder `dir`, as `write_test_presence`
+    /// does.
+    fn write_test_presence_in(
+        dir: &Path,
+    ) -> Result<(MacosNoticeFiles, ProcessId, PathBuf), String> {
         let home = dir.join("home");
         let support = home.join("Library/Application Support");
         fs::create_dir_all(&support).map_err(|e| format!("the support folder: {e}"))?;
@@ -161,70 +181,114 @@ mod on_macos {
         files
             .write_presence(&bytes)
             .map_err(|e| format!("the presence write: {e}"))?;
-        let presence = support.join("Wren/xdr-presence.json");
+        let presence = presence_path(dir);
         if !presence.exists() {
             return Err("the test's presence file was not written".to_owned());
         }
-        Ok((dir, files, me, presence))
+        Ok((files, me, presence))
     }
 
-    /// Asks the application's delegate for `applicationShouldTerminate:` on the main thread, as AppKit
-    /// does for a terminate request (a logout, or a quit from another program). The delegate is read
-    /// from the application, so a missing delegate sends nothing, and the step then fails.
-    fn ask_terminate_on_main() -> Result<(), String> {
-        // SAFETY: `sharedApplication` is a class method without arguments that returns the application.
+    /// Asks AppKit for a real terminate request on the main thread (`[NSApp terminate:nil]`), as it
+    /// gets one from a logout or from a quit by another program. AppKit then calls the
+    /// application's delegate (`applicationShouldTerminate:`), and the request has no Apple event,
+    /// so no logout reason.
+    fn request_terminate_on_main() {
+        // SAFETY: `sharedApplication` is a class method without arguments that returns the
+        // application.
         let app: Retained<AnyObject> =
             unsafe { msg_send![class!(NSApplication), sharedApplication] };
-        // SAFETY: `delegate` is a getter without arguments that returns the delegate or nil.
-        let delegate: Option<Retained<AnyObject>> = unsafe { msg_send![&*app, delegate] };
-        let delegate = delegate.ok_or_else(|| "the application has no delegate".to_owned())?;
-        // SAFETY: `performSelectorOnMainThread:withObject:waitUntilDone:` takes a selector and one object;
-        // the delegate implements `applicationShouldTerminate:` with the application as its one argument.
+        // SAFETY: `performSelectorOnMainThread:withObject:waitUntilDone:` takes a selector, one
+        // object (nil here, the sender of `terminate:`) and a flag. `terminate:` is the
+        // application's own action.
         let _: () = unsafe {
-            msg_send![&*delegate, performSelectorOnMainThread: sel!(applicationShouldTerminate:), withObject: &*app, waitUntilDone: false]
+            msg_send![&*app, performSelectorOnMainThread: sel!(terminate:), withObject: None::<&AnyObject>, waitUntilDone: false]
         };
-        Ok(())
     }
 
-    /// The terminate step (design 5.3), run in a process of its own, because the first quit ends the run.
-    /// The application's delegate gets the terminate request. The test has no Apple event, so there is
-    /// no logout reason, and the tray must hand a quit request to the driver. The stand-in driver holds
-    /// its acknowledgement, and meanwhile the main thread still answers a ping: a quit never blocks it.
-    /// Then the driver deletes the file and acknowledges, and the run ends with 0.
-    fn terminate_step(
+    /// Writes one empty file in the test folder: a mark of the stand-in driver, which the parent
+    /// looks for after the child has ended.
+    fn mark(dir: &Path, name: &str) -> Result<(), String> {
+        fs::write(dir.join(name), b"").map_err(|e| format!("the mark {name}: {e}"))
+    }
+
+    /// How the stand-in driver of a quit child answers the quit.
+    #[derive(Clone, Copy)]
+    enum Stand {
+        /// It deletes the presence file and acknowledges, as the driver does at a quit.
+        Acknowledges,
+        /// It holds its acknowledgement, so only the tray's own wait can end the run.
+        Stuck,
+    }
+
+    impl Stand {
+        /// The child's name, which the parent passes in the environment.
+        fn name(self) -> &'static str {
+            match self {
+                Self::Acknowledges => "quit-ack",
+                Self::Stuck => "quit-stuck",
+            }
+        }
+    }
+
+    /// The marks a quit child leaves in its folder: the stand-in driver got the quit request, and
+    /// the main thread answered a ping while the quit waited.
+    const MARK_QUIT_REQUEST: &str = "quit-request-seen";
+    const MARK_MAIN_ALIVE: &str = "main-answered-in-quit";
+    /// Left by the acknowledging stand-in once the presence file is gone.
+    const MARK_PRESENCE_GONE: &str = "presence-gone";
+
+    /// The quit step (design 5.3), run in a process of its own. A real terminate request must reach
+    /// the tray as a quit request, the main thread must answer a ping while the quit waits, and
+    /// then the stand-in driver either deletes the presence file and acknowledges, or holds its
+    /// acknowledgement.
+    fn quit_step(
         ui: &UiSender,
         from_ui: &Receiver<Msg>,
         acks: &Sender<()>,
+        dir: &Path,
+        stand: Stand,
     ) -> Result<String, String> {
-        let (dir, files, me, presence) = write_test_presence("terminate")?;
+        let (files, me, presence) = write_test_presence_in(dir)?;
         let mut placed = None;
-        ask_terminate_on_main()?;
+        request_terminate_on_main();
         match expect(from_ui, "the terminate request's quit", &mut placed)? {
             Msg::QuitRequest => {}
             other => return Err(format!("the terminate request gave {other:?}")),
         }
+        mark(dir, MARK_QUIT_REQUEST)?;
         ui.send(UiCmd::Ping);
         match expect(from_ui, "the ping answer during the quit", &mut placed)? {
             Msg::UiAlive => {}
             other => return Err(format!("the answer to the ping was {other:?}")),
         }
-        // The stand-in driver: the same delete the driver makes at a stop.
-        files
-            .delete_own_presence(me)
-            .map_err(|e| format!("the delete: {e}"))?;
-        if presence.exists() {
-            return Err("the presence file is still there after the quit".to_owned());
+        mark(dir, MARK_MAIN_ALIVE)?;
+        match stand {
+            Stand::Acknowledges => {
+                // The stand-in driver: the same delete the driver makes at a stop.
+                files
+                    .delete_own_presence(me)
+                    .map_err(|e| format!("the delete: {e}"))?;
+                if presence.exists() {
+                    return Err("the presence file is still there after the quit".to_owned());
+                }
+                mark(dir, MARK_PRESENCE_GONE)?;
+                let _ = acks.send(());
+                ui.wake();
+                Ok("the quit request reached the driver, the main thread answered a ping during the quit, and the presence file went".to_owned())
+            }
+            Stand::Stuck => {
+                // The process must end by itself before this sleep ends (the parent kills it
+                // otherwise).
+                thread::sleep(STUCK_HOLD);
+                Err("the stuck driver's hold ended before the process did".to_owned())
+            }
         }
-        let _ = acks.send(());
-        ui.wake();
-        let _ = fs::remove_dir_all(&dir);
-        Ok("the terminate request reached the driver as a quit request, the main thread answered a ping while the driver held its acknowledgement, and the presence file went".to_owned())
     }
 
-    /// The will-power-off step (design 5.3): a posted will-power-off note must not end the tray. A logout
-    /// can still be cancelled after that note, so the tray sends the driver nothing: the presence file
-    /// stays, and the main thread goes on answering (a ping is answered, and no stop comes first). The
-    /// file goes only at a quit request, which the terminate step checks.
+    /// The will-power-off step (design 5.3): a posted will-power-off note must not end the tray. A
+    /// logout can still be cancelled after that note, so the tray sends the driver nothing: the
+    /// presence file stays, and the main thread goes on answering (a ping is answered, and no stop
+    /// comes first). The file goes only at a quit request, which the terminate step checks.
     fn power_off_note_step(
         ui: &UiSender,
         from_ui: &Receiver<Msg>,
@@ -232,8 +296,8 @@ mod on_macos {
     ) -> Result<String, String> {
         let (dir, _files, _me, presence) = write_test_presence("power-off")?;
         post_power_off_on_main();
-        // The note is taken by the main thread in its own time: a stop the note would send comes before
-        // the ping's answer, and `expect` reports it.
+        // The note is taken by the main thread in its own time: a stop the note would send comes
+        // before the ping's answer, and `expect` reports it.
         thread::sleep(Duration::from_millis(500));
         ui.send(UiCmd::Ping);
         match expect(
@@ -290,8 +354,8 @@ mod on_macos {
         let _: () = unsafe { msg_send![&*defaults, setVolatileDomain: &*domain, forName: &*name] };
     }
 
-    /// Rows that no status file could give: `wren-core` cleans and cuts every string before it makes
-    /// a row. The menu must take them all the same.
+    /// Rows that no status file could give: `wren-core` cleans and cuts every string before it
+    /// makes a row. The menu must take them all the same.
     fn hostile_rows() -> Vec<Row> {
         let mut rows: Vec<Row> = [
             "A".repeat(200_000),
@@ -346,8 +410,8 @@ mod on_macos {
             Msg::Wake => {}
             other => return Err(format!("the wake note gave {other:?}")),
         }
-        // The placement comes from the timer: once seen, or waited for now. A window server may say hidden
-        // where it has no screen, but it says.
+        // The placement comes from the timer: once seen, or waited for now. A window server may say
+        // hidden where it has no screen, but it says.
         wait_placed(from_ui, &mut placed)?;
         let placed_word = placed.map_or("none", IconState::word);
         // Whether this window server shows the item at all, for the judgement of the second part.
@@ -405,61 +469,166 @@ mod on_macos {
         ))
     }
 
-    /// Which steps a process runs: all of them, or only the terminate step (run in a child process).
-    #[derive(Clone, Copy)]
+    /// Which steps a process runs: all of them, or one quit step (run in a child process, which the
+    /// quit ends).
     enum Part {
         Main,
-        Terminate,
+        Quit(Stand, PathBuf),
     }
 
-    /// Set in the child process, which runs the terminate step only.
+    /// Set in a quit child, with the child's name (`quit-ack` or `quit-stuck`).
     const PART_VAR: &str = "WREN_APPKIT_PART";
+    /// Set in a quit child, with the test folder the parent made for it.
+    const DIR_VAR: &str = "WREN_APPKIT_DIR";
+    /// How long a quit child may take to end by itself. The tray's own wait is 3 s (`QUIT_WAIT`),
+    /// so the margin is about 2 s.
+    const QUIT_LIMIT: Duration = Duration::from_secs(5);
+    /// How often the parent looks at a child that has not ended.
+    const POLL: Duration = Duration::from_millis(50);
+    /// How long a stuck stand-in holds its acknowledgement: longer than `QUIT_LIMIT`.
+    const STUCK_HOLD: Duration = Duration::from_secs(30);
 
     pub fn run_test() -> ExitCode {
-        if std::env::var(PART_VAR).is_ok_and(|v| v == "terminate") {
-            return if run_part(Part::Terminate) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(1)
-            };
+        if let Ok(name) = std::env::var(PART_VAR) {
+            return run_child(&name);
         }
         if !run_part(Part::Main) {
             return ExitCode::from(1);
         }
-        // The first session end ends the run, so the terminate request runs in a process of its own.
-        run_terminate_in_child()
+        // A quit ends the process, so each quit runs in a child of its own.
+        let acknowledged = run_quit_child(Stand::Acknowledges);
+        let stuck = run_quit_child(Stand::Stuck);
+        if acknowledged && stuck {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        }
     }
 
-    /// Runs the terminate step in this program again, with its part set, and passes its output on.
-    fn run_terminate_in_child() -> ExitCode {
+    /// The quit child: the program with its part and folder set by the parent.
+    fn run_child(name: &str) -> ExitCode {
+        let stand = match name {
+            "quit-ack" => Stand::Acknowledges,
+            "quit-stuck" => Stand::Stuck,
+            other => {
+                println!("appkit: FAILED: no quit child named {other}");
+                return ExitCode::from(1);
+            }
+        };
+        let Some(dir) = std::env::var_os(DIR_VAR).map(PathBuf::from) else {
+            println!("appkit: FAILED: the quit child has no folder");
+            return ExitCode::from(1);
+        };
+        if run_part(Part::Quit(stand, dir)) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        }
+    }
+
+    /// Runs one quit child of this program and checks what it left. The child's output goes to a
+    /// file in its folder, and the child is killed when it has not ended within `QUIT_LIMIT`, which
+    /// is a failure. Each mark must be there, so a step that did not run fails the check. `true`
+    /// when all checks pass.
+    fn run_quit_child(stand: Stand) -> bool {
+        let name = stand.name();
+        let dir =
+            std::env::temp_dir().join(format!("wren-test-appkit-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        if let Err(e) = fs::create_dir_all(&dir) {
+            println!("appkit: FAILED: {name}: a folder for the child: {e}");
+            return false;
+        }
+        let out_path = dir.join("child-output.txt");
+        let stdout = match File::create(&out_path) {
+            Ok(file) => file,
+            Err(e) => {
+                println!("appkit: FAILED: {name}: the child's output file: {e}");
+                return false;
+            }
+        };
+        let stderr = match stdout.try_clone() {
+            Ok(file) => file,
+            Err(e) => {
+                println!("appkit: FAILED: {name}: the child's output file: {e}");
+                return false;
+            }
+        };
         let exe = match std::env::current_exe() {
             Ok(exe) => exe,
             Err(e) => {
                 println!("appkit: FAILED: the test program's path: {e}");
-                return ExitCode::from(1);
+                return false;
             }
         };
-        let output = Command::new(exe)
-            .env(PART_VAR, "terminate")
+        let started = Instant::now();
+        let spawned = Command::new(exe)
+            .env(PART_VAR, name)
+            .env(DIR_VAR, &dir)
             .stdin(Stdio::null())
-            .output();
-        match output {
-            Ok(output) => {
-                print!("{}", String::from_utf8_lossy(&output.stdout));
-                if output.status.success() {
-                    ExitCode::SUCCESS
-                } else {
-                    println!(
-                        "appkit: FAILED: the terminate part ended with {}",
-                        output.status
-                    );
-                    ExitCode::from(1)
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr))
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(e) => {
+                println!("appkit: FAILED: {name}: the child did not start: {e}");
+                return false;
+            }
+        };
+        // `None` when the child had to be killed.
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if started.elapsed() < QUIT_LIMIT => thread::sleep(POLL),
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                Err(e) => {
+                    println!("appkit: FAILED: {name}: waiting for the child: {e}");
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
                 }
             }
-            Err(e) => {
-                println!("appkit: FAILED: the terminate part did not start: {e}");
-                ExitCode::from(1)
+        };
+        let elapsed = started.elapsed();
+        print!("{}", fs::read_to_string(&out_path).unwrap_or_default());
+        let mut problems = Vec::new();
+        match status {
+            None => problems.push(format!(
+                "the process did not end within {QUIT_LIMIT:?} and was killed"
+            )),
+            Some(status) if !status.success() => {
+                problems.push(format!("the process ended with {status}"));
             }
+            Some(_) => {}
+        }
+        let mut marks = vec![MARK_QUIT_REQUEST, MARK_MAIN_ALIVE];
+        if matches!(stand, Stand::Acknowledges) {
+            marks.push(MARK_PRESENCE_GONE);
+            if presence_path(&dir).exists() {
+                problems.push("the presence file is still there".to_owned());
+            }
+        }
+        for mark in marks {
+            if !dir.join(mark).exists() {
+                problems.push(format!("the mark {mark} is missing"));
+            }
+        }
+        if problems.is_empty() {
+            println!(
+                "appkit: ok: {name}: the process ended by itself with 0 after {:.2} s (limit {QUIT_LIMIT:?}), with every mark",
+                elapsed.as_secs_f64()
+            );
+            true
+        } else {
+            for problem in problems {
+                println!("appkit: FAILED: {name}: {problem}");
+            }
+            false
         }
     }
 
@@ -485,12 +654,18 @@ mod on_macos {
                     let _ = watchdog_acks.send(());
                     watchdog_ui.wake();
                 });
-                // The worker starts on its own thread; the main thread goes on into the run loop. It always
-                // ends the run, with the stop it sends after its last step, even when a step failed.
+                // The worker starts on its own thread; the main thread goes on into the run loop.
+                // It always ends the run, with the stop it sends after its last step, even when a
+                // step failed.
                 thread::spawn(move || {
                     let outcome = match part {
                         Part::Main => steps(&worker_ui, &from_ui),
-                        Part::Terminate => terminate_step(&worker_ui, &from_ui, &acks_tx),
+                        // A quit child ends in AppKit's exit, so a failure is printed here, before
+                        // it.
+                        Part::Quit(stand, dir) => {
+                            quit_step(&worker_ui, &from_ui, &acks_tx, &dir, stand)
+                                .inspect_err(|why| println!("appkit: FAILED: {why}"))
+                        }
                     };
                     let _ = acks_tx.send(());
                     worker_ui.wake();

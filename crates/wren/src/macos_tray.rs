@@ -2,18 +2,19 @@
 //! The macOS tray of the program (design sections 2, 3.2, 3.4, 4.4, 5.1 to 5.3): `wren --tray`.
 //!
 //! The threads (design 3.4): the main thread runs the application loop and everything AppKit (in
-//! `wren-sys-macos`); the reader runs one status read at a time, with the 5-second deadline; the driver
-//! owns the notice part and the presence file (`wren-core`'s decisions). The driver tells the main
-//! thread what to show through a command channel, and the main thread reports back through the same
-//! message channel the driver reads.
+//! `wren-sys-macos`); the reader runs one status read at a time, with the 5-second deadline; the
+//! driver owns the notice part and the presence file (`wren-core`'s decisions). The driver tells
+//! the main thread what to show through a command channel, and the main thread reports back through
+//! the same message channel the driver reads.
 //!
 //! There is no watcher on macOS: launchd starts this process at each sign-in and starts it again
-//! after any end (design 5.1). A second instance changes no file, holds no icon, and offers the notice
-//! once more (design 5.2).
+//! after any end (design 5.1). A second instance changes no file, holds no icon, and offers the
+//! notice once more (design 5.2).
 
-// The test hooks (the `test-hooks` feature: the test folders from the environment, the recorded link,
-// the test panic) are for debug builds only. A release build with the feature does not compile on
-// macOS, as on Windows, so no released program can have them, whatever its build asked for.
+// The test hooks (the `test-hooks` feature: the test folders from the environment, the recorded
+// link, the test panic) are for debug builds only. A release build with the feature does not
+// compile on macOS, as on Windows, so no released program can have them, whatever its build asked
+// for.
 #[cfg(all(feature = "test-hooks", not(debug_assertions)))]
 compile_error!(
     "the test-hooks feature is for debug builds only: a release build must not have the test hooks"
@@ -43,7 +44,8 @@ use wren_sys_macos::{
     effective_uid, home_dir, stop,
 };
 
-/// The exit code of a start that cannot run: no process identity, or a test folder the checks refused.
+/// The exit code of a start that cannot run: no process identity, or a test folder the checks
+/// refused.
 const EXIT_FAILED: u8 = 1;
 const EXIT_REFUSED: u8 = 2;
 /// How long a second instance waits for the system's answer before it ends (design 5.2).
@@ -86,7 +88,8 @@ pub struct Config {
 }
 
 impl Config {
-    /// The product's configuration: the fixed status folder and the user's own folders (design 4.1, 6).
+    /// The product's configuration: the fixed status folder and the user's own folders (design 4.1,
+    /// 6).
     fn product() -> Self {
         Self {
             home: home_dir(),
@@ -109,8 +112,8 @@ impl Config {
     }
 }
 
-/// The test configuration: a folder named `wren-test-*` directly under `/private/tmp`, with a status
-/// folder, a home folder and a file for the links that are opened. Anything else is refused.
+/// The test configuration: a folder named `wren-test-*` directly under `/private/tmp`, with a
+/// status folder, a home folder and a file for the links that are opened. Anything else is refused.
 #[cfg(feature = "test-hooks")]
 fn test_config(root: PathBuf) -> Result<Config, &'static str> {
     if !wren_core::macos_tray::test_root_ok(&root) {
@@ -151,15 +154,15 @@ fn stop_asked() -> bool {
     stop::stop_requested()
 }
 
-/// `wren --tray` on macOS: the tray of this session. Returns the exit code: 0 for a clean stop (design
-/// 5.3), 3 for a panic outside a guarded step (design 3.2).
+/// `wren --tray` on macOS: the tray of this session. Returns the exit code: 0 for a clean stop
+/// (design 5.3), 3 for a panic outside a guarded step (design 3.2).
 pub fn run() -> ExitCode {
     let config = match Config::for_run() {
         Ok(config) => config,
         Err(_) => return ExitCode::from(EXIT_REFUSED),
     };
-    // Before the second-instance step: a panic in any step of this process logs one line and ends it
-    // (design 10.2), not with the default hook's message.
+    // Before the second-instance step: a panic in any step of this process logs one line and ends
+    // it (design 10.2), not with the default hook's message.
     install_panic_hook(config.log.clone());
     let Some(me) = MacosProcessInfo.own_id() else {
         return ExitCode::from(EXIT_FAILED);
@@ -169,8 +172,8 @@ pub fn run() -> ExitCode {
         second_instance(&config);
         return ExitCode::SUCCESS;
     }
-    // Without the stop signals a stop is not clean, and the presence file goes stale (design 5.3). The
-    // tray runs anyway: an error never ends it.
+    // Without the stop signals a stop is not clean, and the presence file goes stale (design 5.3).
+    // The tray runs anyway: an error never ends it.
     let _ = stop::install();
     let (ui, commands) = command_channel();
     let (to_driver, inbox) = channel::<Msg>();
@@ -196,6 +199,10 @@ pub fn run() -> ExitCode {
         stop_requested: stop_asked,
         start: Box::new(move || start_threads(context)),
     };
+    // On a quit the process ends inside `run`: AppKit exits with status 0 after its yes reply, and
+    // a failure during a quit exits with its own code there. Nothing after this line is needed on
+    // that path (see `tray::run`), so `run` returns only for a stop signal or a failure outside a
+    // quit.
     let code = wren_sys_macos::tray::run(args);
     ExitCode::from(u8::try_from(code).unwrap_or(EXIT_FAILED))
 }
@@ -210,8 +217,8 @@ fn take_lock(config: &Config, me: ProcessId) -> (LockResult, Option<InstanceLock
     }
 }
 
-/// The second instance (design 5.2): it changes no file, holds no icon, and offers the notice once more
-/// when the running tray's rule says so. It reads the status file once and never writes.
+/// The second instance (design 5.2): it changes no file, holds no icon, and offers the notice once
+/// more when the running tray's rule says so. It reads the status file once and never writes.
 fn second_instance(config: &Config) {
     let outcome = check(
         config.files.read_status_within(READ_DEADLINE),
@@ -340,8 +347,8 @@ fn guarded<R>(step: impl FnOnce() -> R) -> Option<R> {
     result
 }
 
-/// Installs the panic hook (design 3.2, 10.2). It logs the source file and the line only, and a panic
-/// outside a guarded step ends the process with the panic's code (design 3.2).
+/// Installs the panic hook (design 3.2, 10.2). It logs the source file and the line only, and a
+/// panic outside a guarded step ends the process with the panic's code (design 3.2).
 fn install_panic_hook(log: LogSite) {
     let _ = PANIC_LOG.set(log);
     set_hook(Box::new(|info| {
