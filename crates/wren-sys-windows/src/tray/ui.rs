@@ -35,12 +35,12 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, HICON,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW, GetCursorPos, GetMessageW, HICON,
     HMENU, ICONINFO, IDI_APPLICATION, LoadIconW, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC,
     PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
     SM_CXSMICON, SPI_GETHIGHCONTRAST, SW_SHOWNORMAL, SetForegroundWindow, SystemParametersInfoW,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP,
-    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_NULL, WM_POWERBROADCAST,
+    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_NULL, WM_POWERBROADCAST,
     WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_USER, WNDCLASSEXW,
 };
 use wren_core::art::{self, Style};
@@ -250,25 +250,43 @@ fn register_message(name: &str) -> u32 {
     unsafe { RegisterWindowMessageW(text.as_ptr()) }
 }
 
+/// The most windows of the tray's class a second instance posts to.
+const SHOW_WINDOWS_MAX: usize = 32;
+
 /// Posts the sign-in-style notice request to the running tray of this session, found by its window
-/// class (design 5.2). `false` when no such window is found: nothing is shown.
+/// class (design 5.2). `false` when no such window is found or none takes the message: nothing is shown.
+///
+/// Any program can make a window with the tray's class name, and a search by class gives only the
+/// first one. So the message goes to every top-level window of the class (up to a fixed count): a
+/// look-alike window cannot take it away from the running tray. The message carries nothing.
 pub fn post_show_notice(class: &str, show_name: &str) -> bool {
-    let class_text = wide(class);
-    // SAFETY: the class name is NUL-terminated and lives for the call; no window name is given.
-    let window = unsafe { FindWindowW(class_text.as_ptr(), null()) };
-    if window.is_null() {
-        return false;
-    }
     let message = register_message(show_name);
     if message == 0 {
         return false;
     }
-    // SAFETY: `window` came from `FindWindowW` for this call; a window that has gone fails the post.
-    unsafe { PostMessageW(window, message, 0, 0) != 0 }
+    let class_text = wide(class);
+    let mut posted = false;
+    let mut after: HWND = null_mut();
+    for _ in 0..SHOW_WINDOWS_MAX {
+        // SAFETY: the class name is NUL-terminated and lives for the call; no window name is given. A
+        // null parent searches the top-level windows, after the window found last.
+        let window = unsafe { FindWindowExW(null_mut(), after, class_text.as_ptr(), null()) };
+        if window.is_null() {
+            break;
+        }
+        // SAFETY: `window` came from the search above; a window that has gone fails the post.
+        posted |= unsafe { PostMessageW(window, message, 0, 0) } != 0;
+        after = window;
+    }
+    posted
 }
 
-/// The message loop of the window's thread: runs until the window posts its quit message, and returns
-/// the value it gives (0 for a clean stop).
+/// The message loop of the window's thread: runs until the stop posts its quit message, and returns 0
+/// for that clean stop (design 5.3).
+///
+/// A quit message that no stop of this tray asked for is dropped and the loop goes on. Another program
+/// of the same user can post one, and it would end the tray with code 0, which the watcher reads as a
+/// clean stop and does not start the tray again (design 5.1). The stop event is the way to stop.
 pub fn message_loop() -> i32 {
     // SAFETY: `MSG` is plain data, and the loop fills it before reading it.
     let mut message: MSG = unsafe { zeroed() };
@@ -276,7 +294,10 @@ pub fn message_loop() -> i32 {
         // SAFETY: `message` is a valid output for the call; a null window takes every message of the thread.
         let got = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
         if got == 0 {
-            return i32::try_from(message.wParam).unwrap_or(0);
+            if with_ui(|ui| ui.stopping).unwrap_or(false) {
+                return 0;
+            }
+            continue;
         }
         if got < 0 {
             return 1;
@@ -357,9 +378,16 @@ unsafe extern "system" fn window_procedure(
             refresh_icon();
             0
         }
+        // The tray has no close: nothing closes the hidden window but the stop (design 2.3, 5.3). The
+        // default would destroy the window and end the tray with code 0 and no stop.
+        WM_CLOSE => 0,
         WM_DESTROY => {
-            // SAFETY: a plain call; it posts the quit message to this thread's queue.
-            unsafe { PostQuitMessage(0) };
+            // Only the stop destroys the window. A destroy message that another program posted is not
+            // one, and ends nothing.
+            if with_ui(|ui| ui.stopping).unwrap_or(false) {
+                // SAFETY: a plain call; it posts the quit message to this thread's queue.
+                unsafe { PostQuitMessage(0) };
+            }
             0
         }
         #[cfg(feature = "test-hooks")]
@@ -1008,6 +1036,171 @@ mod tests {
             unsafe { DestroyMenu(menu) };
         }
         assert_eq!(gui_objects(1), user, "menus left behind");
+    }
+
+    /// A tray window on a thread of its own, with the test in the driver's place. No icon is asked
+    /// for, so nothing shows in the notification area.
+    struct Rig {
+        window: usize,
+        class: String,
+        show: String,
+        inbound: Receiver<Inbound>,
+        acks: Sender<()>,
+        _commands: Sender<UiCmd>,
+        thread: std::thread::JoinHandle<i32>,
+    }
+
+    /// A name no other test and no product uses.
+    fn test_name(what: &str) -> String {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        format!(
+            "Wren.Test.{what}.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        )
+    }
+
+    fn start_rig() -> Rig {
+        let class = test_name("Window");
+        let show = test_name("Show");
+        let (to_driver, inbound) = std::sync::mpsc::channel::<Inbound>();
+        let (commands_tx, commands) = std::sync::mpsc::channel::<UiCmd>();
+        let (acks_tx, acks) = std::sync::mpsc::channel::<()>();
+        let (made_tx, made) = std::sync::mpsc::channel::<usize>();
+        let (class_name, show_name) = (class.clone(), show.clone());
+        let thread = std::thread::spawn(move || {
+            let channels = Channels {
+                inbound: to_driver,
+                commands,
+                acks,
+            };
+            let window = create(&class_name, &show_name, Opener::Shell, channels)
+                .expect("the test window is made");
+            made_tx.send(window as usize).expect("the test waits");
+            message_loop()
+        });
+        let window = made
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the window exists");
+        Rig {
+            window,
+            class,
+            show,
+            inbound,
+            acks: acks_tx,
+            _commands: commands_tx,
+            thread,
+        }
+    }
+
+    impl Rig {
+        fn post(&self, message: u32, wparam: usize, lparam: isize) {
+            // SAFETY: the window is this process's; a failed post fails the test on what it expects.
+            unsafe { PostMessageW(self.window as HWND, message, wparam, lparam) };
+        }
+
+        /// Waits for `wanted` from the user interface thread, for up to two seconds.
+        fn gets(&self, wanted: &Msg) -> bool {
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
+                match self.inbound.recv_timeout(left) {
+                    Ok(Inbound::Msg(msg)) if msg == *wanted => return true,
+                    Ok(_) => {}
+                    Err(_) => return false,
+                }
+            }
+            false
+        }
+
+        /// Stops the tray as the stop event does, answering for the driver, and gives the loop's value.
+        fn stop(self) -> i32 {
+            self.post(WM_APP_STOP, 0, 0);
+            assert!(self.gets(&Msg::Stop), "the driver is asked to stop");
+            self.acks.send(()).expect("the window waits for the answer");
+            self.thread.join().expect("the loop ends")
+        }
+    }
+
+    #[test]
+    fn a_close_a_destroy_or_a_quit_that_the_tray_did_not_ask_for_does_not_end_it() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowThreadProcessId, IsWindow, PostThreadMessageW, WM_QUIT,
+        };
+        let _lock = gui_lock();
+        let rig = start_rig();
+        let mut process = 0_u32;
+        // SAFETY: the window is this process's; `process` is a valid output.
+        let thread = unsafe { GetWindowThreadProcessId(rig.window as HWND, &mut process) };
+        // SAFETY: a plain query.
+        assert_eq!(process, unsafe { GetCurrentProcessId() });
+        // What another program of the same user can post (design 10.6): each would have ended the tray
+        // with code 0 and no stop, so the watcher would not start it again.
+        rig.post(WM_CLOSE, 0, 0);
+        rig.post(WM_DESTROY, 0, 0);
+        // SAFETY: the thread is this process's window thread.
+        unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) };
+        rig.post(WM_QUIT, 0, 0);
+        // The loop still answers after all four.
+        rig.post(WM_APP_PING, 0, 0);
+        assert!(rig.gets(&Msg::UiAlive), "the tray still runs");
+        // SAFETY: a plain query on a window number.
+        assert_ne!(
+            unsafe { IsWindow(rig.window as HWND) },
+            0,
+            "the window is still there"
+        );
+        let window = rig.window;
+        assert_eq!(rig.stop(), 0, "a real stop is still clean");
+        // SAFETY: a plain query on a window number.
+        assert_eq!(
+            unsafe { IsWindow(window as HWND) },
+            0,
+            "the stop took the window down"
+        );
+    }
+
+    #[test]
+    fn the_second_instance_reaches_the_tray_when_a_look_alike_window_was_made_after_it() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+        let _lock = gui_lock();
+        let rig = start_rig();
+        // A window of the same class, made later: it is the first one a search by class finds. In a
+        // real attack it belongs to another program, which registers the class name for itself.
+        let class_text = wide(&rig.class);
+        // SAFETY: the class is registered by the tray's thread for this module; the pointers are null
+        // or live wide strings. The window belongs to this thread and is destroyed below.
+        let decoy = unsafe {
+            CreateWindowExW(
+                0,
+                class_text.as_ptr(),
+                class_text.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        // SAFETY: a plain query on a window number.
+        assert_ne!(
+            unsafe { IsWindow(decoy) },
+            0,
+            "the look-alike window is made"
+        );
+        assert!(post_show_notice(&rig.class, &rig.show));
+        assert!(
+            rig.gets(&Msg::SecondInstance),
+            "the running tray is asked, not only the look-alike window"
+        );
+        // SAFETY: the decoy is this thread's window, destroyed once.
+        unsafe { DestroyWindow(decoy) };
+        assert_eq!(rig.stop(), 0);
     }
 
     #[test]
