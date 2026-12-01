@@ -15,8 +15,20 @@ const IFACE: &str = "org.freedesktop.Notifications";
 /// The action key of the explain link.
 pub const OPEN_ACTION: &str = "open";
 
-/// Sends the notification. The id it returns, or `None` when there is no service or it refused.
-pub fn notify(bus: &mut Bus, balloon: &Balloon, action_label: &str) -> Option<u32> {
+/// A notification the service took: the id it gave, and the bus name of the connection that
+/// answered. An `ActionInvoked` signal counts only from that connection
+/// (`wren_core::linux_tray::action_is_ours`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    /// The id the service returned.
+    pub id: u32,
+    /// The unique bus name of the service's connection. Empty when the reply named none.
+    pub by: String,
+}
+
+/// Sends the notification. What the service answered, or `None` when there is no service or it
+/// refused.
+pub fn notify(bus: &mut Bus, balloon: &Balloon, action_label: &str) -> Option<Shown> {
     let actions: Vec<String> = if balloon.link.is_some() {
         vec![OPEN_ACTION.to_owned(), action_label.to_owned()]
     } else {
@@ -42,5 +54,7 @@ pub fn notify(bus: &mut Bus, balloon: &Balloon, action_label: &str) -> Option<u3
             ],
         )
         .ok()?;
-    reply.body.parser().get::<u32>().ok()
+    let id = reply.body.parser().get::<u32>().ok()?;
+    let by = reply.dynheader.sender.clone().unwrap_or_default();
+    Some(Shown { id, by })
 }

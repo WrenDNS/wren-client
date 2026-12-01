@@ -19,7 +19,7 @@ use wren_core::clock::Clock;
 use wren_core::driver::{Cmd, Driver, Msg};
 use wren_core::ifaces::{IconState, NoticeFiles, ProcessId};
 use wren_core::instance::{Start, start_for};
-use wren_core::linux_tray::{balloon, icon_state_for_host};
+use wren_core::linux_tray::{action_is_ours, balloon, from_the_bus, icon_state_for_host};
 use wren_core::log::Event;
 use wren_core::panel::Row;
 #[cfg(test)]
@@ -31,7 +31,7 @@ use wren_core::status::{Outcome, Status, check};
 use crate::bus::Bus;
 use crate::item::{Item, Served};
 use crate::log::LinuxLog;
-use crate::notification::{OPEN_ACTION, notify};
+use crate::notification::{OPEN_ACTION, Shown, notify};
 use crate::open::open;
 use crate::panic::guarded;
 use crate::procs::LinuxProcessInfo;
@@ -165,10 +165,14 @@ fn serve_session(mut bus: Bus, me: ProcessId, options: &Options) -> u8 {
     let mut ui = Ui::new(to_driver.clone());
     ui.start(&mut bus);
     loop {
-        if options.stop.load(Ordering::SeqCst) {
+        let stopped = options.stop.load(Ordering::SeqCst);
+        // A tray whose session bus is gone has no icon and can send no notification, so it must not
+        // run on and keep its presence file fresh. It ends as for a stop, with the code a watcher
+        // restarts on: a bus that comes back gets a new tray (design 5.1, 5.3).
+        if stopped || bus.is_lost() {
             let _ = to_driver.send(Msg::Stop);
             let _ = done.recv_timeout(STOP_WAIT);
-            return EXIT_OK;
+            return if stopped { EXIT_OK } else { EXIT_FAILED };
         }
         while let Ok(command) = commands.try_recv() {
             ui.command(&mut bus, command);
@@ -181,6 +185,10 @@ fn serve_session(mut bus: Bus, me: ProcessId, options: &Options) -> u8 {
         }
         while let Some(signal) = bus.next_signal() {
             ui.signal(&mut bus, &signal);
+        }
+        if ui.system.as_ref().is_some_and(Bus::is_lost) {
+            // The sleep signal is an extra: the tray goes on without the system bus.
+            ui.system = None;
         }
         if let Some(system) = ui.system.as_mut() {
             system.pump(Duration::ZERO);
@@ -212,8 +220,8 @@ struct Ui {
     name: String,
     /// Whether a host is registered and the icon is shown (design 2.4: the balloon when not).
     shown: bool,
-    /// The id of the last notification and the address its action opens.
-    last_notice: Option<(u32, String)>,
+    /// The last notification the service took, and the address its action opens.
+    last_notice: Option<(Shown, String)>,
     /// The system bus, when it can be reached, for the sleep signal (design 4.4).
     system: Option<Bus>,
 }
@@ -270,8 +278,9 @@ impl Ui {
             ToUi::Balloon(status) => {
                 let words = balloon(status.as_deref(), self.shown);
                 let link = words.link.clone();
-                let id = notify(bus, &words, &wren_core::linux_tray::action_label());
-                self.last_notice = id.zip(link);
+                let shown = notify(bus, &words, &wren_core::linux_tray::action_label());
+                let id = shown.as_ref().map(|shown| shown.id);
+                self.last_notice = shown.zip(link);
                 let _ = self.to_driver.send(Msg::Answer(answer_linux(id)));
             }
             ToUi::Ping => {
@@ -286,7 +295,8 @@ impl Ui {
         let member = signal.dynheader.member.clone().unwrap_or_default();
         match member.as_str() {
             "NameOwnerChanged" => {
-                if let Some((name, new_owner)) = name_owner_changed(signal)
+                if from_the_bus(signal.dynheader.sender.as_deref())
+                    && let Some((name, new_owner)) = name_owner_changed(signal)
                     && name == crate::watcher::WATCHER_NAME
                 {
                     if new_owner.is_empty() {
@@ -303,9 +313,13 @@ impl Ui {
                 let id = parser.get::<u32>().ok();
                 let key = parser.get::<String>().ok();
                 if let (Some(id), Some(key)) = (id, key)
-                    && key == OPEN_ACTION
-                    && let Some((last, url)) = self.last_notice.clone()
-                    && last == id
+                    && let Some((shown, url)) = self.last_notice.clone()
+                    && action_is_ours(
+                        (shown.id, &shown.by),
+                        (id, &key),
+                        OPEN_ACTION,
+                        signal.dynheader.sender.as_deref(),
+                    )
                 {
                     let _ = open(bus, &url);
                 }

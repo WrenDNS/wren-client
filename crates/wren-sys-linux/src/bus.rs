@@ -7,14 +7,24 @@
 //! The values that cross the bus are built here with the `Param` types: the helpers below make the
 //! variants and dictionaries the standard interfaces use.
 
+use std::ffi::OsStr;
+use std::io;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use nix::sys::socket::UnixAddr;
+use rustbus::connection::Error as ConnError;
 use rustbus::connection::Timeout;
 use rustbus::connection::rpc_conn::RpcConn;
 use rustbus::message_builder::{MarshalledMessage, MessageBuilder, MessageType};
 use rustbus::params::{Base, Container, Param};
+use wren_core::linux_tray::{BusAddress, bus_peer_ok, session_bus_address};
+
+use crate::system::effective_uid;
 
 /// A value that crosses the bus.
 pub type Value = Param<'static, 'static>;
@@ -30,9 +40,17 @@ pub type CallResult = Result<MarshalledMessage, BusError>;
 /// How long one blocking step may wait for the bus, in milliseconds.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long the whole connection to a bus may take: the socket, the authentication and the hello.
+/// The authentication of `rustbus` reads with no deadline of its own, so the connection is made on
+/// a thread and this is the longest the caller waits for it.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A connection to one bus.
 pub struct Bus {
     conn: RpcConn,
+    /// Set when the connection can carry no more messages: the bus closed it, sent bytes that are
+    /// no message, or took only a part of a message within the deadline.
+    lost: bool,
 }
 
 impl std::fmt::Debug for Bus {
@@ -45,22 +63,81 @@ impl Bus {
     /// Connects to the bus at `path`, or to the session bus named by `DBUS_SESSION_BUS_ADDRESS`
     /// when `path` is `None`.
     pub fn connect(path: Option<&Path>) -> Result<Self, BusError> {
-        let addr = match path {
-            Some(path) => UnixAddr::new(path).map_err(|_| BusError("bus-address"))?,
-            None => {
-                rustbus::connection::get_session_bus_path().map_err(|_| BusError("bus-address"))?
+        match path {
+            Some(path) => {
+                let addr = UnixAddr::new(path).map_err(|_| BusError("bus-address"))?;
+                Self::open(addr, true)
             }
+            None => {
+                let value = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+                    .map_err(|_| BusError("bus-address"))?;
+                Self::connect_address(&value)
+            }
+        }
+    }
+
+    /// Connects to the session bus that `value` names, in the form of `DBUS_SESSION_BUS_ADDRESS`.
+    /// Only a unix socket is an address here (`wren_core::linux_tray::session_bus_address`): a
+    /// value that names a network socket or a program to start is refused before anything is
+    /// opened (design 10.1).
+    pub fn connect_address(value: &str) -> Result<Self, BusError> {
+        let addr = match session_bus_address(value) {
+            Some(BusAddress::Path(bytes)) => UnixAddr::new(Path::new(OsStr::from_bytes(&bytes))),
+            Some(BusAddress::Abstract(bytes)) => UnixAddr::new_abstract(&bytes),
+            None => return Err(BusError("bus-address")),
         };
-        let conn = RpcConn::connect_to_path(addr, Timeout::Duration(CALL_TIMEOUT))
-            .map_err(|_| BusError("bus-connect"))?;
-        Ok(Self { conn })
+        Self::open(addr.map_err(|_| BusError("bus-address"))?, true)
     }
 
     /// Connects to the system bus, or fails when there is none.
     pub fn system() -> Result<Self, BusError> {
-        let conn = RpcConn::system_conn(Timeout::Duration(CALL_TIMEOUT))
-            .map_err(|_| BusError("system-bus"))?;
-        Ok(Self { conn })
+        let addr =
+            rustbus::connection::get_system_bus_path().map_err(|_| BusError("system-bus"))?;
+        // The system bus is not this user's: its socket has a fixed path that only root can make.
+        Self::open(addr, false).map_err(|_| BusError("system-bus"))
+    }
+
+    /// Connects to the bus at `addr` within [`CONNECT_TIMEOUT`]. The sockets are then closed in any
+    /// program the tray starts, and with `own_user` the bus must be a process of this user.
+    fn open(addr: UnixAddr, own_user: bool) -> Result<Self, BusError> {
+        let (done, wait) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(RpcConn::connect_to_path(
+                addr,
+                Timeout::Duration(CALL_TIMEOUT),
+            ));
+        });
+        // A peer that takes the connection and never answers leaves that thread in its read. This
+        // caller goes on without it; a connection that comes later is dropped with the channel.
+        let conn = wait
+            .recv_timeout(CONNECT_TIMEOUT)
+            .map_err(|_| BusError("bus-connect"))?
+            .map_err(|_| BusError("bus-connect"))?;
+        let bus = Self { conn, lost: false };
+        for fd in bus.fds() {
+            close_on_exec(fd).map_err(|_| BusError("bus-socket"))?;
+        }
+        if own_user
+            && !bus_peer_ok(
+                bus.fds().first().and_then(|fd| peer_uid(*fd)),
+                effective_uid(),
+            )
+        {
+            return Err(BusError("bus-owner"));
+        }
+        Ok(bus)
+    }
+
+    /// The sockets of the connection: the one it reads and the copy it writes.
+    fn fds(&self) -> [RawFd; 2] {
+        let conn = self.conn.conn();
+        [conn.recv.as_raw_fd(), conn.send.as_raw_fd()]
+    }
+
+    /// Whether the connection is of no more use (see the field). The tray then ends: without its
+    /// bus it has no icon and can send no notification (design 5.3).
+    pub fn is_lost(&self) -> bool {
+        self.lost
     }
 
     /// Subscribes to the signals that match `rule` (`org.freedesktop.DBus.AddMatch`).
@@ -160,7 +237,12 @@ impl Bus {
         }
     }
 
-    /// Sends an error reply to a method call.
+    /// Answers a method call the tray does not serve.
+    ///
+    /// The caller gets an empty normal reply, not a D-Bus error: `rustbus` 0.19.3 gives this
+    /// message the type of a normal reply and never writes the error's name into the header, and a
+    /// message of the error type without that name makes the bus close the connection. `name` is
+    /// kept for a client that can send it.
     pub fn reply_error(&mut self, call: &MarshalledMessage, name: &str) {
         let mut reply = call.dynheader.make_error_response(name, None);
         self.send(&mut reply);
@@ -176,8 +258,20 @@ impl Bus {
 
     /// Reads whatever the bus has for this connection, for at most `wait`. Messages are then taken
     /// with [`Bus::next_call`] and [`Bus::next_signal`].
+    ///
+    /// A wait of zero reads only what is already there. Any failure but "nothing came in time"
+    /// means the connection is lost ([`Bus::is_lost`]).
     pub fn pump(&mut self, wait: Duration) {
-        let _ = self.conn.try_refill_once(Timeout::Duration(wait));
+        // A deadline of zero would end the read before it starts, so that case does not block.
+        let timeout = if wait.is_zero() {
+            Timeout::Nonblock
+        } else {
+            Timeout::Duration(wait)
+        };
+        match self.conn.try_refill_once(timeout) {
+            Ok(_) | Err(ConnError::TimedOut) => {}
+            Err(_) => self.lost = true,
+        }
     }
 
     /// The next method call addressed to this connection, if one has arrived.
@@ -192,20 +286,28 @@ impl Bus {
 
     /// Sends a message and waits for its reply (a method call), within [`CALL_TIMEOUT`].
     fn call_message(&mut self, call: &mut MarshalledMessage) -> CallResult {
-        let serial = {
-            let context = self.conn.send_message(call).map_err(|_| BusError("send"))?;
-            // A bounded write: a peer that stops reading must not hold the bus thread (design 3.4).
-            context
-                .write(Timeout::Duration(CALL_TIMEOUT))
-                .map_err(|(context, _)| {
-                    context.force_finish();
-                    BusError("send")
-                })?
+        let context = self.conn.send_message(call).map_err(|_| BusError("send"))?;
+        // A bounded write: a peer that stops reading must not hold the bus thread (design 3.4).
+        let serial = match context.write(Timeout::Duration(CALL_TIMEOUT)) {
+            Ok(serial) => serial,
+            Err((context, _)) => {
+                // A part of the message may be on the wire, so nothing more can follow it.
+                context.force_finish();
+                self.lost = true;
+                return Err(BusError("send"));
+            }
         };
-        let reply = self
+        let reply = match self
             .conn
             .wait_response(serial, Timeout::Duration(CALL_TIMEOUT))
-            .map_err(|_| BusError("no-reply"))?;
+        {
+            Ok(reply) => reply,
+            Err(ConnError::TimedOut) => return Err(BusError("no-reply")),
+            Err(_) => {
+                self.lost = true;
+                return Err(BusError("no-reply"));
+            }
+        };
         match reply.typ {
             MessageType::Error => Err(BusError("error-reply")),
             _ => Ok(reply),
@@ -218,8 +320,48 @@ impl Bus {
             && let Err((context, _)) = context.write(Timeout::Duration(CALL_TIMEOUT))
         {
             context.force_finish();
+            self.lost = true;
         }
     }
+}
+
+/// Marks a socket to be closed in a program this process starts. `rustbus` opens the bus socket
+/// without that mark, so the program that opens the explain link, and the browser it starts, would
+/// hold the tray's connection to the session bus.
+fn close_on_exec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `fcntl` with `F_GETFD` takes a descriptor number and touches no memory.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fcntl` with `F_SETFD` takes a descriptor number and an integer of flags.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The user of the process at the other end of a unix socket (`SO_PEERCRED`: the one that made the
+/// listening socket). `None` when the system gives no answer.
+fn peer_uid(fd: RawFd) -> Option<u32> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: libc::uid_t::MAX,
+        gid: libc::gid_t::MAX,
+    };
+    let mut len = libc::socklen_t::try_from(size_of::<libc::ucred>()).ok()?;
+    // SAFETY: `cred` is valid for a write of `len` bytes, which is its size, and `len` is valid for
+    // a read and a write. Both live for the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &raw mut len,
+        )
+    };
+    (rc == 0 && usize::try_from(len).ok() == Some(size_of::<libc::ucred>())).then_some(cred.uid)
 }
 
 /// A string value.
@@ -290,7 +432,10 @@ mod tests {
 
     impl Daemon {
         fn start() -> Option<Self> {
-            let dir = std::env::temp_dir().join(format!("wren-bus-{}", std::process::id()));
+            // The tests of this module run at the same time: each bus has a folder of its own.
+            static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!("wren-bus-{}-{n}", std::process::id()));
             std::fs::create_dir_all(&dir).ok()?;
             let socket = dir.join("bus");
             let child = Command::new("dbus-daemon")
@@ -323,6 +468,109 @@ mod tests {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
+    }
+
+    #[test]
+    fn an_address_that_is_no_unix_socket_is_refused_and_nothing_is_started() {
+        let dir = std::env::temp_dir().join(format!("wren-bus-exec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder for the test");
+        let marker = dir.join("started");
+        let script = dir.join("run.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display()))
+            .expect("the script");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("the script can be run");
+        }
+        let started = Instant::now();
+        for address in [
+            format!("unixexec:path={}", script.display()),
+            format!(
+                "unixexec:path=/bin/sh,argv1=-c,argv2=touch {}",
+                marker.display()
+            ),
+            "autolaunch:".to_owned(),
+            "launchd:env=DBUS_LAUNCHD_SESSION_BUS_SOCKET".to_owned(),
+            "systemd:".to_owned(),
+            "tcp:host=127.0.0.1,port=1".to_owned(),
+            "nonce-tcp:host=127.0.0.1,port=1,noncefile=/nonexistent".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(
+                Bus::connect_address(&address).err(),
+                Some(BusError("bus-address")),
+                "{address:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!marker.exists(), "no program was started for an address");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_address_of_the_usual_form_reaches_the_bus_and_its_sockets_close_on_exec() {
+        let Some(daemon) = Daemon::start() else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let address = format!("unix:path={},guid=00", daemon.socket.display());
+        let bus = Bus::connect_address(&address).expect("connects by the address text");
+        for fd in bus.fds() {
+            // SAFETY: `fcntl` with `F_GETFD` takes a descriptor number and touches no memory.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(
+                flags >= 0 && flags & libc::FD_CLOEXEC != 0,
+                "the bus socket {fd} would stay open in a program the tray starts"
+            );
+        }
+        assert!(!bus.is_lost());
+    }
+
+    #[test]
+    fn a_wait_of_zero_still_reads_what_has_arrived() {
+        let Some(daemon) = Daemon::start() else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let mut reader = Bus::connect(Some(&daemon.socket)).expect("connects to the private bus");
+        reader
+            .add_match("type='signal',interface='test.Wren'")
+            .expect("the rule is taken");
+        let mut sender = Bus::connect(Some(&daemon.socket)).expect("connects to the private bus");
+        sender.signal("/test", "test.Wren", "Hello", &[]);
+        let limit = Instant::now() + Duration::from_secs(5);
+        let mut heard = false;
+        while !heard && Instant::now() < limit {
+            reader.pump(Duration::ZERO);
+            while let Some(signal) = reader.next_signal() {
+                heard |= signal.dynheader.member.as_deref() == Some("Hello");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(heard, "a signal is read with a wait of zero");
+        assert!(
+            !reader.is_lost(),
+            "nothing to read is not a lost connection"
+        );
+    }
+
+    #[test]
+    fn a_bus_that_goes_away_is_a_lost_connection() {
+        let Some(daemon) = Daemon::start() else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let mut bus = Bus::connect(Some(&daemon.socket)).expect("connects to the private bus");
+        bus.pump(Duration::from_millis(50));
+        assert!(!bus.is_lost());
+        drop(daemon);
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !bus.is_lost() && Instant::now() < limit {
+            bus.pump(Duration::from_millis(20));
+        }
+        assert!(bus.is_lost(), "a closed bus is seen as lost");
     }
 
     #[test]

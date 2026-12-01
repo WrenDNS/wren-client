@@ -806,3 +806,289 @@ fn a_watcher_that_never_answers_holds_neither_the_notice_nor_the_stop() {
         started.elapsed()
     );
 }
+
+/// Waits for a tray's thread to end by itself and gives its exit code. A tray that still runs after
+/// `limit` is stopped by the test's flag, and `None` is the answer.
+fn ends_by_itself(tray: JoinHandle<u8>, stop: &AtomicBool, limit: Duration) -> Option<u8> {
+    if wait_for(limit, || tray.is_finished()) {
+        return tray.join().ok();
+    }
+    stop.store(true, Ordering::SeqCst);
+    // A tray that hangs in its connection cannot see the flag: its thread is left behind.
+    if wait_for(Duration::from_secs(5), || tray.is_finished()) {
+        let _ = tray.join();
+    }
+    None
+}
+
+#[test]
+fn a_session_bus_that_closes_ends_the_tray_with_the_code_a_watcher_restarts_on() {
+    let _guard = serial();
+    let scratch = Scratch::new("tray-bus-closes");
+    let bus = Bus::start(scratch.path());
+    let (options, stop) = options(scratch.join("homexdr"), bus.socket.clone());
+    let tray = thread::spawn(move || run(options));
+    let mut client = connect(&bus.socket);
+    assert!(
+        wait_for(Duration::from_secs(10), || item_text(&mut client, "Id")
+            .is_some()),
+        "the tray is on the bus"
+    );
+    drop(client);
+    drop(bus);
+    assert_eq!(
+        ends_by_itself(tray, stop, Duration::from_secs(10)),
+        Some(1),
+        "a tray with no bus has no icon and no notification: it must end, not run on (design 5.3)"
+    );
+}
+
+#[test]
+fn a_socket_that_is_no_bus_and_never_answers_ends_the_tray_with_code_one() {
+    let _guard = serial();
+    let scratch = Scratch::new("tray-mute-socket");
+    let socket = scratch.join("mute");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("a unix socket");
+    let held = thread::spawn(move || {
+        // Accepts and holds each connection open without a byte.
+        let mut open = Vec::new();
+        for stream in listener.incoming().take(1).flatten() {
+            open.push(stream);
+        }
+        thread::sleep(Duration::from_secs(25));
+        drop(open);
+    });
+    let (options, stop) = options(scratch.join("homexdr"), socket);
+    let tray = thread::spawn(move || run(options));
+    assert_eq!(
+        ends_by_itself(tray, stop, Duration::from_secs(15)),
+        Some(1),
+        "a peer that never answers the authentication must not hold the tray"
+    );
+    drop(held);
+}
+
+/// A bus that lets every user connect, as a bus of another user would have to be set up to take
+/// this user's tray at all. It runs as `uid` and listens in `dir`.
+fn bus_of_user(dir: &Path, uid: u32) -> Bus {
+    use std::os::unix::process::CommandExt;
+    let socket = dir.join("bus");
+    let config = dir.join("bus.conf");
+    std::fs::write(
+        &config,
+        format!(
+            "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \
+             \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\
+             <busconfig><type>session</type><listen>unix:path={}</listen><auth>EXTERNAL</auth>\
+             <policy context=\"default\"><allow user=\"*\"/><allow send_destination=\"*\"/>\
+             <allow receive_sender=\"*\"/><allow own=\"*\"/></policy></busconfig>",
+            socket.display()
+        ),
+    )
+    .expect("the bus configuration");
+    std::os::unix::fs::chown(dir, Some(uid), Some(uid)).expect("the folder goes to the user");
+    let child = Command::new("dbus-daemon")
+        .arg(format!("--config-file={}", config.display()))
+        .args(["--nofork", "--nopidfile"])
+        .uid(uid)
+        .gid(uid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("dbus-daemon is installed in the test image");
+    let bus = Bus { child, socket };
+    assert!(
+        wait_for(Duration::from_secs(10), || bus.socket.exists()),
+        "the other user's bus did not start"
+    );
+    bus
+}
+
+#[test]
+fn a_bus_that_another_user_runs_is_refused_and_cannot_claim_the_icon_is_shown() {
+    let _guard = serial();
+    if !is_root() {
+        eprintln!("skipped: a bus of another user needs root to start it");
+        return;
+    }
+    let scratch = Scratch::new("tray-other-user-bus");
+    let bus = bus_of_user(scratch.path(), common::USER_UID);
+    // The other user's watcher says a host is registered, which would make the icon `shown` and
+    // hold the sign-in notice back (design 2.4, 4.2).
+    let registered: Log = Arc::default();
+    let _watch = watcher(bus.socket.clone(), true, registered.clone());
+    let (options, stop) = options(status_dir(&scratch, "icon_only"), bus.socket.clone());
+    let tray = thread::spawn(move || run(options));
+    assert_eq!(
+        ends_by_itself(tray, stop, Duration::from_secs(8)),
+        Some(1),
+        "the tray takes a session bus of its own user only"
+    );
+    assert!(
+        seen(&registered).is_empty(),
+        "nothing was registered with the other user's watcher: {:?}",
+        seen(&registered)
+    );
+}
+
+/// Sends a signal from `conn`, to every subscriber or to `dest` alone.
+fn emit(
+    conn: &mut RpcConn,
+    dest: Option<&str>,
+    path: &str,
+    iface: &str,
+    member: &str,
+    values: &[Param<'static, 'static>],
+) {
+    let mut msg = MessageBuilder::new().signal(iface, member, path).build();
+    msg.dynheader.destination = dest.map(str::to_owned);
+    if msg.body.push_old_params(values).is_ok()
+        && let Ok(context) = conn.send_message(&mut msg)
+    {
+        let _ = context.write_all();
+    }
+}
+
+/// A fake notification service that answers `Notify` with id 7 and, when a test asks with a `Poke`
+/// call, sends `ActionInvoked` for the id the test names, as the real service does when the person
+/// chooses the action.
+fn notifications_with_action(socket: PathBuf, log: Log) -> Service {
+    service(socket, NOTIFICATIONS, move |conn, message| {
+        match message.dynheader.member.as_deref() {
+            Some("Notify") => {
+                if let Ok(mut list) = log.lock() {
+                    list.push(Seen::Notified {
+                        app: String::new(),
+                        summary: String::new(),
+                        body: String::new(),
+                        actions: Vec::new(),
+                        desktop_entry: None,
+                    });
+                }
+                reply(conn, message, &[u(7)]);
+            }
+            Some("Poke") => {
+                let id = message.body.parser().get::<u32>().unwrap_or(0);
+                emit(
+                    conn,
+                    None,
+                    "/org/freedesktop/Notifications",
+                    NOTIFICATIONS,
+                    "ActionInvoked",
+                    &[u(id), s("open")],
+                );
+                reply(conn, message, &[]);
+            }
+            _ => {}
+        }
+    })
+}
+
+/// Asks the fake notification service to send the action of notification `id`.
+fn poke(client: &mut RpcConn, id: u32) -> bool {
+    call(
+        client,
+        NOTIFICATIONS,
+        "/org/freedesktop/Notifications",
+        NOTIFICATIONS,
+        "Poke",
+        &[u(id)],
+    )
+    .is_ok()
+}
+
+#[test]
+fn the_notice_action_opens_the_link_only_when_the_service_that_showed_it_sends_it() {
+    let _guard = serial();
+    if !is_root() {
+        eprintln!("skipped: the status file must be owned by root (design 4.1)");
+        return;
+    }
+    let scratch = Scratch::new("tray-action");
+    let bus = Bus::start(scratch.path());
+    let notified: Log = Arc::default();
+    let _notifier = notifications_with_action(bus.socket.clone(), notified.clone());
+    let opened: Log = Arc::default();
+    let _portal = portal(bus.socket.clone(), opened.clone());
+    let (options, stop) = options(
+        status_dir(&scratch, "notify_and_report"),
+        bus.socket.clone(),
+    );
+    let tray = thread::spawn(move || run(options));
+    assert!(
+        wait_for(Duration::from_secs(20), || !seen(&notified).is_empty()),
+        "the sign-in notice is sent"
+    );
+    let mut other = connect(&bus.socket);
+    // Another program of the session names the id the service gave (ids are small numbers), to
+    // every subscriber and to the tray alone.
+    for dest in [None, Some(item_name())] {
+        emit(
+            &mut other,
+            dest.as_deref(),
+            "/org/freedesktop/Notifications",
+            NOTIFICATIONS,
+            "ActionInvoked",
+            &[u(7), s("open")],
+        );
+    }
+    // The service itself, for a notification that is not the tray's.
+    assert!(poke(&mut other, 8));
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        seen(&opened).is_empty(),
+        "a forged action or another notification's action opens nothing: {:?}",
+        seen(&opened)
+    );
+    assert!(poke(&mut other, 7));
+    assert!(
+        wait_for(Duration::from_secs(5), || seen(&opened)
+            .contains(&Seen::Opened(LINK.to_owned()))),
+        "the action of the tray's own notice opens the link: {:?}",
+        seen(&opened)
+    );
+    assert_eq!(end(stop, tray), 0);
+}
+
+#[test]
+fn a_forged_loss_of_the_watcher_changes_nothing() {
+    let _guard = serial();
+    if !is_root() {
+        eprintln!("skipped: the status file must be owned by root (design 4.1)");
+        return;
+    }
+    let scratch = Scratch::new("tray-forged-loss");
+    let bus = Bus::start(scratch.path());
+    let registered: Log = Arc::default();
+    let _watch = watcher(bus.socket.clone(), true, registered.clone());
+    let notified: Log = Arc::default();
+    let _notifier = notifications(bus.socket.clone(), notified.clone());
+    let (options, stop) = options(
+        status_dir(&scratch, "notify_and_report"),
+        bus.socket.clone(),
+    );
+    let tray = thread::spawn(move || run(options));
+    assert!(
+        wait_for(Duration::from_secs(10), || !seen(&registered).is_empty()),
+        "the item registers with the watcher"
+    );
+    thread::sleep(Duration::from_secs(1));
+    // Only the bus itself says who owns a name. Another program sends the same words to the tray.
+    let mut other = connect(&bus.socket);
+    emit(
+        &mut other,
+        Some(&item_name()),
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "NameOwnerChanged",
+        &[s(WATCHER), s(":1.1"), s("")],
+    );
+    thread::sleep(Duration::from_secs(4));
+    assert!(
+        seen(&notified).is_empty(),
+        "the icon is still shown, so no notice is sent: {:?}",
+        seen(&notified)
+    );
+    assert_eq!(end(stop, tray), 0);
+}
