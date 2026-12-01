@@ -103,9 +103,15 @@ function Invoke-Msi([string[]]$Arguments, [string]$LogName) {
     $all = @($Arguments) + @('/qn', '/norestart', '/l*v', $log)
     $r = Invoke-Limited 'msiexec.exe' $all $MsiexecLimit ([System.IO.Path]::GetFileNameWithoutExtension($LogName))
     if ($r.TimedOut -or $r.Code -ne 0) {
-        Write-Output "   msiexec $($Arguments -join ' ') ended with $($r.Code) (time limit reached: $($r.TimedOut)); last 60 lines of $log"
+        # Write-Host, not Write-Output: the returned object must stay the only output of this function.
+        Write-Host "   msiexec $($Arguments -join ' ') ended with $($r.Code) (time limit reached: $($r.TimedOut)); log $log"
         if (Test-Path -LiteralPath $log) {
-            Get-Content -LiteralPath $log -Tail 60 | ForEach-Object { Write-Output "   | $_" }
+            $lines = @(Get-Content -LiteralPath $log -ErrorAction SilentlyContinue)
+            $key = @($lines | Select-String -Pattern 'Wren|Error|Return value|failed|rolled' | ForEach-Object { $_.Line })
+            Write-Host "   key lines of the log (last 80 of $($key.Count)):"
+            $key | Select-Object -Last 80 | ForEach-Object { Write-Host "   | $_" }
+            Write-Host '   last 30 lines of the log:'
+            $lines | Select-Object -Last 30 | ForEach-Object { Write-Host "   | $_" }
         }
     }
     return [pscustomobject]@{ Code = $r.Code; TimedOut = $r.TimedOut; Log = $log }
@@ -160,7 +166,7 @@ function Get-WriteViolations([string]$Path, [string]$Kind) {
         $rights = if ($Kind -eq 'key') { [int]$rule.RegistryRights } else { [int]$rule.FileSystemRights }
         if (($rights -band $mask) -ne 0) { $bad += ('{0} 0x{1:X}' -f $rule.IdentityReference.Value, $rights) }
     }
-    return , $bad
+    return $bad
 }
 
 # The same check for the discretionary list of a raw security descriptor (a task's or a folder's).
@@ -173,7 +179,7 @@ function Get-DaclViolations($Sd) {
         if (($sid -in $AdminSids) -or ($sid -eq $CreatorOwnerSid)) { continue }
         if (($ace.AccessMask -band $FileWriteMask) -ne 0) { $bad += ('{0} 0x{1:X}' -f $sid, $ace.AccessMask) }
     }
-    return , $bad
+    return $bad
 }
 
 function Add-ProtectionResult([string]$Label, [string]$Path, [string]$Kind) {
@@ -245,6 +251,15 @@ function Get-TaskCacheDescriptor([string]$Node) {
 
 function Test-TaskProtected([string]$When) {
     Write-Output "== Scheduled task after $When"
+    # The folder's descriptor as the Task Scheduler reports it (the text the installer reads).
+    try {
+        $schedule = New-Object -ComObject Schedule.Service
+        $schedule.Connect()
+        $folderSddl = $schedule.GetFolder('\').GetFolder($TaskFolder).GetSecurityDescriptor(7)
+        Write-Host "   folder $TaskFolder descriptor ($When): $folderSddl"
+    } catch {
+        Write-Host "   folder $TaskFolder descriptor ($When) could not be read: $($_.Exception.Message)"
+    }
     $xmlText = Get-TaskXml
     if ($null -eq $xmlText) { Add-Result "task present ($When)" $false "schtasks reports no task \$TaskFolder\$TaskName"; return }
     try {
