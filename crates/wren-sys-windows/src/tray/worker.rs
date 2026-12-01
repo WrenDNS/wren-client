@@ -7,6 +7,7 @@
 //! a message or for the driver's next wake, asks the driver what to do, and does it. The reader's
 //! result comes back to it as a message, so a status read that takes long delays nothing but itself.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 
@@ -23,6 +24,12 @@ use super::ui::{UiCmd, WM_APP_CMD, WM_APP_PING};
 use crate::log::WindowsLog;
 use crate::procs::WindowsProcessInfo;
 use crate::system::{SystemClock, WindowsLocalTime};
+
+/// Set by the user interface thread when a stop begins (design 5.3). The driver looks at it before
+/// each message, so a stop is not kept waiting behind a long queue: another program of the same user
+/// can fill the queue (wake messages, pings), and the stop waits only a few seconds for the driver
+/// before the process ends. Without this the presence file stayed behind after such a stop.
+pub static STOP_ASKED: AtomicBool = AtomicBool::new(false);
 
 /// What reaches the driver's thread: a message for wren-core's driver, or a test's probe line.
 #[derive(Debug)]
@@ -92,6 +99,12 @@ pub fn run_driver(mut ctx: DriverContext) {
             Ok(inbound) => inbound,
             Err(RecvTimeoutError::Timeout) => Inbound::Msg(Msg::Tick),
             Err(RecvTimeoutError::Disconnected) => return,
+        };
+        // A stop goes before whatever is queued.
+        let inbound = if STOP_ASKED.load(Ordering::SeqCst) {
+            Inbound::Msg(Msg::Stop)
+        } else {
+            inbound
         };
         #[cfg(not(feature = "test-hooks"))]
         let msg = {

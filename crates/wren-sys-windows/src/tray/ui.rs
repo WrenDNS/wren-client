@@ -15,7 +15,7 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -34,20 +34,24 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW, GetCursorPos, GetMessageW, HICON,
-    HMENU, ICONINFO, IDI_APPLICATION, LoadIconW, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SM_CXSMICON, SPI_GETHIGHCONTRAST, SW_SHOWNORMAL, SetForegroundWindow, SystemParametersInfoW,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP,
-    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_NULL, WM_POWERBROADCAST,
-    WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_USER, WNDCLASSEXW,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW,
+    GetCursorPos, GetMessageW, HICON, HMENU, ICONINFO, IDI_APPLICATION, LoadIconW, MF_STRING, MSG,
+    MSGFLT_DISALLOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SPI_GETHIGHCONTRAST, SW_SHOWNORMAL,
+    SetForegroundWindow, SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DPICHANGED, WM_ENDSESSION, WM_NULL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETTINGCHANGE,
+    WM_USER, WNDCLASSEXW,
 };
 use wren_core::art::{self, Style};
 use wren_core::driver::Msg;
 use wren_core::panel::Row;
 use wren_core::parts::notice::notify::Answer;
-use wren_core::tray::{Choice, balloon, choose, first_chars, tooltip, windows_menu_text};
+use wren_core::tray::{
+    Choice, TaskbarStep, after_taskbar_created, balloon, callback_is_for, choose, first_chars,
+    icon_check_due, shuts_out_lower_senders, tooltip, windows_menu_text,
+};
 
 use super::launch::Opener;
 use super::worker::Inbound;
@@ -128,6 +132,10 @@ struct Ui {
     style: Style,
     /// A stop has begun; a second one does nothing.
     stopping: bool,
+    /// Senders of a lower integrity level are shut out of the callback and the taskbar message.
+    shut_lower: bool,
+    /// When the taskbar last took the icon's record (an add or a check).
+    checked: Option<Instant>,
 }
 
 thread_local! {
@@ -237,6 +245,8 @@ pub fn create(
         side: 0,
         style: Style::Colour,
         stopping: false,
+        shut_lower: shuts_out_lower_senders(crate::security::is_elevated()),
+        checked: None,
     };
     UI.with(|cell| *cell.borrow_mut() = Some(ui));
     super::panic::WINDOW.store(window as usize, std::sync::atomic::Ordering::SeqCst);
@@ -441,9 +451,14 @@ fn anchor_of(wparam: WPARAM) -> (i32, i32) {
     (x, y)
 }
 
-/// The notification-area callback: the event is the low word of `lparam` under version 4 (design 3.4).
+/// The notification-area callback: under version 4 the event is the low word of `lparam` and the
+/// icon's id is its high word (design 3.4). A callback for another id is not this icon's.
 fn on_callback(wparam: WPARAM, lparam: LPARAM) {
     let event = u32::try_from(lparam & 0xffff).unwrap_or(0);
+    let id = u32::try_from((lparam >> 16) & 0xffff).unwrap_or(u32::MAX);
+    if !callback_is_for(ICON_ID, id) {
+        return;
+    }
     match callback_of(event) {
         Callback::BalloonShown => send(Msg::Answer(Answer::Shown)),
         Callback::OpenMenu => show_menu(Some(anchor_of(wparam))),
@@ -466,23 +481,48 @@ fn drain_commands() {
     }
 }
 
-/// The taskbar was made again, for example by a restart of Explorer (design 3.4): the icon is added
-/// again at once, when it is wanted.
+/// The taskbar says it was made again, for example after a restart of Explorer (design 3.4). wren-core
+/// decides from whether the taskbar still has the icon: a lost icon is added again at once, and an
+/// icon that is still there is kept (the message can come from any program of the same user).
 fn on_taskbar_created() {
     with_ui(|ui| {
-        ui.icon_present = false;
-        if ui.wanted.is_some() {
-            // An icon the system still holds (a broadcast with no restart) would make the add fail as a
-            // duplicate, so it is taken down first; a delete of an absent icon does nothing.
-            delete_icon(ui);
-            let added = add_icon(ui);
-            ui.icon_present = added;
-            report(ui, added);
+        let wanted = ui.wanted.is_some();
+        let still_there = wanted && modify_icon(ui);
+        match after_taskbar_created(wanted, still_there) {
+            TaskbarStep::Nothing => {}
+            TaskbarStep::Keep => {
+                ui.icon_present = true;
+                report(ui, true);
+            }
+            TaskbarStep::Add => {
+                // A record the system may still hold in part is cleared first; a delete of an absent
+                // icon does nothing.
+                delete_icon(ui);
+                let added = add_icon(ui);
+                ui.icon_present = added;
+                report(ui, added);
+            }
         }
     });
 }
 
+/// Gives the taskbar the icon's record again, without adding it. `false` when the taskbar does not
+/// have the icon.
+fn modify_icon(ui: &mut Ui) -> bool {
+    ensure_icon(ui);
+    let record = icon_record(ui, NIF_MESSAGE | NIF_ICON);
+    // SAFETY: `record` is a complete record of this process's icon, alive for the call.
+    let kept = unsafe { Shell_NotifyIconW(NIM_MODIFY, &record) } != 0;
+    ui.checked = Some(Instant::now());
+    if kept {
+        shut_out_lower_senders(ui);
+    }
+    kept
+}
+
 /// Brings the icon to what the driver wants: added (with a retry of an earlier failed add), or removed.
+/// An icon that is wanted and was added is checked with the taskbar from time to time, and added again
+/// when the taskbar no longer has it.
 fn apply_icon(ui: &mut Ui, rows: Option<Vec<Row>>) {
     let wanted = rows.is_some();
     ui.wanted = rows;
@@ -497,7 +537,15 @@ fn apply_icon(ui: &mut Ui, rows: Option<Vec<Row>>) {
             ui.icon_present = false;
             report(ui, false);
         }
-        (true, true) | (false, false) => {}
+        (true, true) => {
+            if icon_check_due(ui.checked.map(|at| at.elapsed())) && !modify_icon(ui) {
+                delete_icon(ui);
+                let added = add_icon(ui);
+                ui.icon_present = added;
+                report(ui, added);
+            }
+        }
+        (false, false) => {}
     }
 }
 
@@ -540,7 +588,26 @@ fn add_icon(ui: &mut Ui) -> bool {
         delete_icon(ui);
         return false;
     }
+    shut_out_lower_senders(ui);
+    ui.checked = Some(Instant::now());
     true
+}
+
+/// Shuts senders of a lower integrity level out of the icon's callback message and the taskbar's
+/// re-creation message, when wren-core says so (design 10.6). The notification area opens both to them
+/// when an icon is added, so that a taskbar below an elevated program can reach it; this is done again
+/// after each add. A failed call changes nothing: the messages then stay as the system left them.
+fn shut_out_lower_senders(ui: &Ui) {
+    if !ui.shut_lower {
+        return;
+    }
+    for message in [WM_APP_TRAY, ui.taskbar_created] {
+        if message == 0 {
+            continue;
+        }
+        // SAFETY: the window is this thread's; no result record is asked for.
+        unsafe { ChangeWindowMessageFilterEx(ui.window, message, MSGFLT_DISALLOW, null_mut()) };
+    }
 }
 
 /// Removes the icon from the notification area.
@@ -578,6 +645,7 @@ fn balloon_now(ui: &mut Ui) {
     record.dwInfoFlags = NIIF_INFO;
     // SAFETY: `record` is a complete record of this process's icon, alive for the call.
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &record) };
+    shut_out_lower_senders(ui);
 }
 
 /// The icon's picture for the system's small-icon size and the high-contrast setting, made again when
@@ -893,6 +961,7 @@ fn stop() {
         return;
     }
     let window = with_ui(|ui| {
+        super::worker::STOP_ASKED.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = ui.inbound.send(Inbound::Msg(Msg::Stop));
         let _ = ui.acks.recv_timeout(STOP_ACK_WAIT);
         if ui.icon_present {
