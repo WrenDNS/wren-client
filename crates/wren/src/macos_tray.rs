@@ -11,6 +11,14 @@
 //! after any end (design 5.1). A second instance changes no file, holds no icon, and offers the notice
 //! once more (design 5.2).
 
+// The test hooks (the `test-hooks` feature: the test folders from the environment, the recorded link,
+// the test panic) are for debug builds only. A release build with the feature does not compile on
+// macOS, as on Windows, so no released program can have them, whatever its build asked for.
+#[cfg(all(feature = "test-hooks", not(debug_assertions)))]
+compile_error!(
+    "the test-hooks feature is for debug builds only: a release build must not have the test hooks"
+);
+
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind, set_hook};
 use std::path::PathBuf;
@@ -101,18 +109,14 @@ impl Config {
     }
 }
 
-/// The test configuration: a folder named `wren-test-*` under `/private/tmp`, with a status folder, a
-/// home folder and a file for the links that are opened. Anything else is refused.
+/// The test configuration: a folder named `wren-test-*` directly under `/private/tmp`, with a status
+/// folder, a home folder and a file for the links that are opened. Anything else is refused.
 #[cfg(feature = "test-hooks")]
 fn test_config(root: PathBuf) -> Result<Config, &'static str> {
-    use wren_core::macos_tray::test_root_name_ok;
-    let name = root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or("test-root")?;
-    if !test_root_name_ok(name) || !root.starts_with("/private/tmp") {
+    if !wren_core::macos_tray::test_root_ok(&root) {
         return Err("test-root");
     }
+    let _ = TEST_ROOT.set(root.clone());
     let home = root.join("home");
     Ok(Config {
         home: Some(home.clone()),
@@ -120,6 +124,31 @@ fn test_config(root: PathBuf) -> Result<Config, &'static str> {
         log: LogSite::At(home),
         opener: Opener::Record(root.join("opened.txt")),
     })
+}
+
+/// The test folder of this run (the test hooks only), for the test panic.
+#[cfg(feature = "test-hooks")]
+static TEST_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// The stop question the main thread asks from inside its timer and hand-over callbacks. With the
+/// test hooks, a file named `panic-ui` in the test folder makes it panic there, so a live run sees
+/// what a panic inside a system callback does: one log line, then the panic's exit code, with no
+/// unwinding into the system's frames (design 3.2, 10.2).
+#[cfg(feature = "test-hooks")]
+fn stop_asked() -> bool {
+    if TEST_ROOT
+        .get()
+        .is_some_and(|root| root.join("panic-ui").exists())
+    {
+        panic!("test panic on the main thread");
+    }
+    stop::stop_requested()
+}
+
+/// The stop question the main thread asks: whether a stop signal has arrived.
+#[cfg(not(feature = "test-hooks"))]
+fn stop_asked() -> bool {
+    stop::stop_requested()
 }
 
 /// `wren --tray` on macOS: the tray of this session. Returns the exit code: 0 for a clean stop (design
@@ -162,7 +191,7 @@ pub fn run() -> ExitCode {
         commands,
         acks,
         opener: config.opener.clone(),
-        stop_requested: stop::stop_requested,
+        stop_requested: stop_asked,
         start: Box::new(move || start_threads(context)),
     };
     let code = wren_sys_macos::tray::run(args);

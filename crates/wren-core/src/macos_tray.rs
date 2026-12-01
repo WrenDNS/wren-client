@@ -9,6 +9,7 @@
 //! answers out.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use crate::driver::Msg;
@@ -263,6 +264,17 @@ pub fn test_root_name_ok(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
+/// The folder a test run may use (the test hooks only): a folder directly under `/private/tmp` with a
+/// test folder's name. The path is taken as written: a path that reaches such a name through `..`
+/// or through any other folder is refused, so a test run never leaves the test folders.
+pub fn test_root_ok(root: &Path) -> bool {
+    root.parent() == Some(Path::new("/private/tmp"))
+        && root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(test_root_name_ok)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,6 +467,26 @@ mod tests {
         assert!(!test_root_name_ok("wren-test-a/b"), "no separator");
         assert!(!test_root_name_ok("wren-test-x y"), "no space");
         assert!(!test_root_name_ok(&format!("wren-test-{}", "a".repeat(49))));
+    }
+
+    #[test]
+    fn a_test_root_is_a_test_folder_directly_under_the_temporary_folder() {
+        assert!(test_root_ok(Path::new("/private/tmp/wren-test-menu_1")));
+        assert!(test_root_ok(Path::new("/private/tmp/wren-test-menu_1/")));
+        for refused in [
+            "/private/tmp/../../Users/Shared/wren-test-a",
+            "/private/tmp/other/wren-test-a",
+            "/private/tmp/wren-test-a/../wren-test-b",
+            "/private/tmp/wren-test-a/..",
+            "/tmp/wren-test-a",
+            "/private/tmp",
+            "/private/tmp/wren-tray",
+            "wren-test-a",
+            "private/tmp/wren-test-a",
+            "",
+        ] {
+            assert!(!test_root_ok(Path::new(refused)), "{refused}");
+        }
     }
 
     #[test]
