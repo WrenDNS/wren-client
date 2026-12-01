@@ -9,9 +9,9 @@
 use rustbus::message_builder::MarshalledMessage;
 use wren_core::linux_tray::{menu_items, pixmaps, row_index};
 use wren_core::panel::Row;
-use wren_core::tray::{Choice, choose, tooltip};
+use wren_core::tray::{Choice, balloon, choose, tooltip};
 
-use crate::bus::{Bus, Value, array, b, byte, dict, i, s, structure, u, variant};
+use crate::bus::{Bus, Value, array, b, byte, dict, i, object_path, s, structure, u, variant};
 
 /// The object path of the StatusNotifierItem (the specification's fixed path).
 pub const ITEM_PATH: &str = "/StatusNotifierItem";
@@ -23,8 +23,6 @@ const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 const PEER_IFACE: &str = "org.freedesktop.DBus.Peer";
 /// The icon name a host looks up first. No icon theme ships it, so hosts use the pixmap.
 const ICON_NAME: &str = "wren-monitoring";
-/// The item's title, which the host shows to a screen reader (design 2.6).
-pub const TITLE: &str = "Wren";
 
 /// What the item holds, as the host reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,7 +147,7 @@ impl Item {
         vec![
             ("Category", s("ApplicationStatus")),
             ("Id", s("wren")),
-            ("Title", s(TITLE)),
+            ("Title", s(&tooltip())),
             ("Status", s(self.status_word())),
             ("WindowId", i(0)),
             ("IconName", s(ICON_NAME)),
@@ -157,7 +155,7 @@ impl Item {
             ("AttentionIconName", s("")),
             ("ToolTip", tooltip_value()),
             ("ItemIsMenu", b(true)),
-            ("Menu", s(MENU_PATH)),
+            ("Menu", object_path(MENU_PATH)),
             ("IconThemePath", s("")),
         ]
     }
@@ -307,12 +305,17 @@ impl Item {
     }
 }
 
-/// The tooltip value: no icon name, no pixmap, the item's title and the fixed sentence (design 2.2).
+/// The product's name as the text table has it (the title of the sign-in notification).
+fn product_name() -> String {
+    balloon().0
+}
+
+/// The tooltip value: no icon name, no pixmap, the product's name and the fixed sentence (design 2.2).
 fn tooltip_value() -> Value {
     structure(vec![
         s(""),
         array("(iiay)", Vec::new()).unwrap_or_else(|_| array_empty()),
-        s(TITLE),
+        s(&product_name()),
         s(&tooltip()),
     ])
 }

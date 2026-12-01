@@ -454,6 +454,47 @@ fn item_text(client: &mut RpcConn, name: &str) -> Option<String> {
     parser.get_param().ok().and_then(|value| text_of(&value))
 }
 
+/// The object path held by a property, or `None` when the property is not of type `o`.
+fn item_object_path(client: &mut RpcConn, name: &str) -> Option<String> {
+    let reply = call(
+        client,
+        &item_name(),
+        "/StatusNotifierItem",
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        &[s("org.kde.StatusNotifierItem"), s(name)],
+    )
+    .ok()?;
+    match reply.body.parser().get_param().ok()? {
+        Param::Container(Container::Variant(inner)) => match &inner.value {
+            Param::Base(Base::ObjectPath(path)) => Some(path.clone()),
+            Param::Base(Base::ObjectPathRef(path)) => Some((*path).to_owned()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The two strings of the `ToolTip` struct `(sa(iiay)ss)`: its title and its description.
+fn tooltip_texts(client: &mut RpcConn) -> Vec<String> {
+    let reply = call(
+        client,
+        &item_name(),
+        "/StatusNotifierItem",
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        &[s("org.kde.StatusNotifierItem"), s("ToolTip")],
+    )
+    .expect("the tooltip");
+    let mut found = Vec::new();
+    if let Ok(Param::Container(Container::Variant(inner))) = reply.body.parser().get_param()
+        && let Param::Container(Container::Struct(parts)) = &inner.value
+    {
+        found.extend(parts.iter().skip(2).filter_map(text_of));
+    }
+    found
+}
+
 #[test]
 fn the_item_registers_and_serves_its_properties_and_its_menu() {
     let _guard = serial();
@@ -485,16 +526,29 @@ fn the_item_registers_and_serves_its_properties_and_its_menu() {
         "the icon is wanted after the first good read"
     );
     assert_eq!(item_text(&mut client, "Id").as_deref(), Some("wren"));
-    assert_eq!(item_text(&mut client, "Title").as_deref(), Some("Wren"));
+    assert_eq!(
+        item_text(&mut client, "Title").as_deref(),
+        Some(FIXED),
+        "the accessible name is the fixed sentence (design 2.6)"
+    );
     assert_eq!(
         item_text(&mut client, "IconName").as_deref(),
         Some("wren-monitoring")
     );
-    assert_eq!(item_text(&mut client, "Menu").as_deref(), Some("/MenuBar"));
+    assert_eq!(
+        item_object_path(&mut client, "Menu").as_deref(),
+        Some("/MenuBar"),
+        "the Menu property is an object path (signature o), as hosts read it"
+    );
     assert_eq!(
         item_text(&mut client, "ToolTip").as_deref(),
         None,
         "a struct, not text"
+    );
+    assert_eq!(
+        tooltip_texts(&mut client),
+        vec!["Wren".to_owned(), FIXED.to_owned()],
+        "the tooltip holds the product name and the fixed sentence"
     );
 
     let labels = menu_labels(&mut client);
@@ -703,4 +757,52 @@ fn a_stop_ends_the_tray_with_code_zero() {
     let tray = thread::spawn(move || run(options));
     thread::sleep(Duration::from_millis(500));
     assert_eq!(end(stop, tray), 0);
+}
+
+#[test]
+fn no_session_bus_ends_the_tray_with_code_one_at_once() {
+    let _guard = serial();
+    let scratch = Scratch::new("tray-no-bus");
+    let (options, _stop) = options(scratch.join("homexdr"), scratch.join("no-such-bus"));
+    let started = Instant::now();
+    assert_eq!(
+        run(options),
+        1,
+        "no bus: the exit code a watcher restarts on"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_watcher_that_never_answers_holds_neither_the_notice_nor_the_stop() {
+    let _guard = serial();
+    if !is_root() {
+        eprintln!("skipped: the status file must be owned by root (design 4.1)");
+        return;
+    }
+    let scratch = Scratch::new("tray-silent-watcher");
+    let bus = Bus::start(scratch.path());
+    // The watcher owns its name and answers nothing, as a hung tray host would.
+    let _silent = service(bus.socket.clone(), WATCHER, |_conn, _message| {});
+    let notified: Log = Arc::default();
+    let _notifier = notifications(bus.socket.clone(), notified.clone());
+    let (options, stop) = options(
+        status_dir(&scratch, "notify_and_report"),
+        bus.socket.clone(),
+    );
+    let tray = thread::spawn(move || run(options));
+    assert!(
+        wait_for(Duration::from_secs(20), || seen(&notified)
+            .iter()
+            .any(|item| matches!(item, Seen::Notified { .. }))),
+        "with no answer from the watcher the icon is not shown, so the sign-in notice is sent: {:?}",
+        seen(&notified)
+    );
+    let started = Instant::now();
+    assert_eq!(end(stop, tray), 0);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the stop took {:?}",
+        started.elapsed()
+    );
 }

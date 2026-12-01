@@ -194,7 +194,13 @@ impl Bus {
     fn call_message(&mut self, call: &mut MarshalledMessage) -> CallResult {
         let serial = {
             let context = self.conn.send_message(call).map_err(|_| BusError("send"))?;
-            context.write_all().map_err(|_| BusError("send"))?
+            // A bounded write: a peer that stops reading must not hold the bus thread (design 3.4).
+            context
+                .write(Timeout::Duration(CALL_TIMEOUT))
+                .map_err(|(context, _)| {
+                    context.force_finish();
+                    BusError("send")
+                })?
         };
         let reply = self
             .conn
@@ -208,8 +214,10 @@ impl Bus {
 
     /// Sends one message, best effort: a failed send is the same as a lost message.
     fn send(&mut self, msg: &mut MarshalledMessage) {
-        if let Ok(context) = self.conn.send_message(msg) {
-            let _ = context.write_all();
+        if let Ok(context) = self.conn.send_message(msg)
+            && let Err((context, _)) = context.write(Timeout::Duration(CALL_TIMEOUT))
+        {
+            context.force_finish();
         }
     }
 }
@@ -217,6 +225,11 @@ impl Bus {
 /// A string value.
 pub fn s(text: &str) -> Value {
     Param::Base(Base::String(text.to_owned()))
+}
+
+/// An object path value (`o`), which is not the same type as a string on the bus.
+pub fn object_path(path: &str) -> Value {
+    Param::Base(Base::ObjectPath(path.to_owned()))
 }
 
 /// A boolean value.
@@ -261,4 +274,92 @@ pub fn array(element_sig: &str, values: Vec<Value>) -> Result<Value, BusError> {
     Container::make_array(element_sig, values.into_iter())
         .map(Param::Container)
         .map_err(|_| BusError("marshal"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Instant;
+
+    /// A private session bus, ended when the test ends. `None` when `dbus-daemon` is not installed.
+    struct Daemon {
+        child: Child,
+        socket: std::path::PathBuf,
+    }
+
+    impl Daemon {
+        fn start() -> Option<Self> {
+            let dir = std::env::temp_dir().join(format!("wren-bus-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).ok()?;
+            let socket = dir.join("bus");
+            let child = Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--nopidfile"])
+                .arg(format!("--address=unix:path={}", socket.display()))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let daemon = Self { child, socket };
+            let limit = Instant::now() + Duration::from_secs(10);
+            while !daemon.socket.exists() && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Some(daemon)
+        }
+    }
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            if let Ok(pid) = i32::try_from(self.child.id()) {
+                // A stopped process cannot take SIGKILL's work until it is continued.
+                // SAFETY: `kill` takes two integers and touches no memory of this process.
+                unsafe { libc::kill(pid, libc::SIGCONT) };
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(dir) = self.socket.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn a_bus_that_stops_reading_cannot_hold_a_call_past_its_deadline() {
+        let Some(daemon) = Daemon::start() else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let mut bus = Bus::connect(Some(&daemon.socket)).expect("connects to the private bus");
+        let Ok(pid) = i32::try_from(daemon.child.id()) else {
+            return;
+        };
+        // SAFETY: `kill` takes two integers and touches no memory of this process.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        // More bytes than a unix socket buffers, so the write cannot finish while nobody reads.
+        let big = "x".repeat(8 * 1024 * 1024);
+        let worker = std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = bus.call(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                &[s(&big)],
+            );
+            (result.is_err(), started.elapsed())
+        });
+        let limit = Instant::now() + Duration::from_secs(20);
+        while !worker.is_finished() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            worker.is_finished(),
+            "the call is still blocked in its write after 20 s"
+        );
+        let (failed, took) = worker.join().expect("the worker ends");
+        assert!(failed, "a call to a bus that does not read fails");
+        assert!(took < Duration::from_secs(10), "it failed in {took:?}");
+    }
 }
