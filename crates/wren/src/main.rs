@@ -4,7 +4,8 @@
 //! - `wren --print` prints the panel the tray would show now, in the words of section 2.3.
 //! - `wren --check` runs the checks of section 4.1 once and prints what it found, in the words of
 //!   section 16.6, with the reason code of a failed check. It never prints anything from the file.
-//! - `wren --tray` runs the tray of this session (Windows): the icon, the menu, the notice.
+//! - `wren --tray` runs the tray of this session (Windows and macOS): the icon, the menu, the notice.
+//!   On macOS launchd starts it at each sign-in (design 5.1); there is no watcher there.
 //! - `wren` with no argument is the watcher (Windows): it starts `wren --tray` and restarts it.
 //!
 //! The terminal commands show no icon, take no lock, write or delete no file and open no socket.
@@ -15,6 +16,10 @@
 
 use std::io::Write;
 use std::process::ExitCode;
+
+/// The macOS tray (design sections 2 and 3.4): `wren --tray` on macOS only.
+#[cfg(target_os = "macos")]
+mod macos_tray;
 
 /// The exit code of a usage error, as `sysexits.h` gives it.
 const USAGE: u8 = 64;
@@ -58,8 +63,14 @@ fn run_watcher() -> ExitCode {
     }
 }
 
-/// The tray and the watcher exist on Windows only in this step.
-#[cfg(not(windows))]
+/// `wren --tray` on macOS (design 2 and 3.4): the tray, from the macOS module.
+#[cfg(target_os = "macos")]
+fn run_tray() -> ExitCode {
+    macos_tray::run()
+}
+
+/// The tray exists on Windows and macOS only in this build.
+#[cfg(not(any(windows, target_os = "macos")))]
 fn run_tray() -> ExitCode {
     complain("wren --tray needs the Windows tray, which this build does not have on this system");
     ExitCode::from(NO_NATIVE_LAYER)
@@ -273,8 +284,8 @@ mod native {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use native::{print_panel, run_check};
 
-/// The exit code of a command this system has no native layer for (the tray is Windows only so far).
-#[cfg(not(windows))]
+/// The exit code of a command this system has no native layer for (the tray is Windows and macOS only so far).
+#[cfg(not(any(windows, target_os = "macos")))]
 const NO_NATIVE_LAYER: u8 = 70;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
