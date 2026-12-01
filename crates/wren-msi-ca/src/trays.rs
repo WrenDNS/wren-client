@@ -104,6 +104,7 @@ fn trays(program: &str) -> Result<Vec<u32>, Failure> {
         return Err(Failure::at(line!(), 0));
     }
     let mut found = Vec::new();
+    // SAFETY: PROCESSENTRY32W is plain data for which all-zero bytes are a valid value.
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
     // SAFETY: the snapshot is live and the entry has its size set, as the API requires.
@@ -276,6 +277,7 @@ fn user_sid_matches_owner(token: HANDLE, event: HANDLE) -> bool {
             &mut descriptor,
         )
     };
+    // SAFETY: EqualSid reads two valid SIDs: the owner from the descriptor, the user from the token buffer.
     let same = status == 0 && !owner.is_null() && unsafe { EqualSid(owner, user_sid) } != 0;
     if !descriptor.is_null() {
         // SAFETY: GetSecurityInfo allocated the descriptor with LocalAlloc; freed once.

@@ -42,6 +42,12 @@ following a link and checked for its owner (`crates/wren-msi-ca/src/trays.rs`).
 | `WrenStopTraysRemove` (before `RemoveFiles`) | uninstall | none |
 | `WrenRemoveTask` (after `RemoveFiles`) | uninstall | `WrenRollbackRemoveTask` registers the task again |
 
+Each rollback action stands before the deferred action it undoes in the sequence, so it is recorded
+when that action fails half way. The install folder is a private property (`WrenInstallFolder`), so a
+command line cannot move it. The shortcut belongs to the program's component and writes no
+registry value. The stop of the trays is not undone on a failed uninstall (a reading: they come
+back at the next sign-in or with the task).
+
 All are skipped when `REINSTALL` is set (a repair). Each deferred action gets its program path
 from an immediate action of the same name.
 

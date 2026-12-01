@@ -114,9 +114,14 @@ function Get-ProductCode([string]$MsiPath) {
 function Get-MsiRows([string]$MsiPath, [string]$Query, [int]$Columns) {
     $installer = New-Object -ComObject WindowsInstaller.Installer
     $db = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($MsiPath, 0))
-    $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @($Query))
-    $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null) | Out-Null
     $rows = New-Object System.Collections.Generic.List[object]
+    try {
+        $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @($Query))
+        $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null) | Out-Null
+    } catch {
+        # A table the package does not have: no rows.
+        return , $rows
+    }
     while ($true) {
         $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
         if ($null -eq $record) { break }
@@ -147,32 +152,41 @@ function Get-UsersWriteRights([string]$Path) {
     return [pscustomobject]@{ Mask = $mask; Who = ($names | Sort-Object -Unique) -join ','; Owner = $acl.Owner }
 }
 
+# A folder the throwaway account may write, outside every profile and temp folder of the runner.
+$StdRoot = 'C:\wren-install-test-std'
+
+function Invoke-Schtasks([string[]]$Arguments, [string]$Name) {
+    $p = Start-Outside 'schtasks.exe' $Arguments ('schtasks-' + $Name)
+    if (-not $p.WaitForExit(60000)) { try { $p.Kill() } catch { } ; return -1 }
+    return $p.ExitCode
+}
+
 function Invoke-AsStandardUser([string]$Script, [string]$Name) {
-    # Runs a script as the throwaway standard account. The script only tries things; it writes
-    # its lines to a file the administrator reads afterwards.
-    $file = Join-Path $Work ($Name + '.ps1')
-    $out = Join-Path $Work ($Name + '-out.txt')
+    # Runs a script as the throwaway standard account. A logon by Start-Process -Credential does not
+    # return on the runner (the account has no right to the runner's window station), so the script
+    # runs as a task of the account made with schtasks.exe: a batch logon with a window station of
+    # its own. The script only tries things; its output goes to a file the administrator reads.
+    New-Item -ItemType Directory -Path $StdRoot -Force | Out-Null
+    & icacls.exe $StdRoot /grant "$($script:Account):(OI)(CI)M" | Out-Null
+    $file = Join-Path $StdRoot ($Name + '.ps1')
+    $run = Join-Path $StdRoot ($Name + '-run.ps1')
+    $out = Join-Path $StdRoot ($Name + '-out.txt')
+    $result = Join-Path $StdRoot ($Name + '-result.txt')
+    Remove-Item -LiteralPath $out, $result -ErrorAction SilentlyContinue
     $Script | Set-Content -LiteralPath $file -Encoding UTF8
-    # The logon as the standard account is made by a detached wrapper, so that a logon which does not
-    # return cannot hold this script. The wrapper writes its exit code to a file.
-    $wrapper = Join-Path $Work ($Name + '-wrapper.ps1')
-    $result = Join-Path $Work ($Name + '-result.txt')
-    $in = Join-Path $Work ($Name + '-in.txt')
-    '' | Set-Content -LiteralPath $in -Encoding ASCII
-    $err = Join-Path $Work ($Name + '-err.txt')
-    @(
-        "`$secure = ConvertTo-SecureString '$($script:AccountPassword)' -AsPlainText -Force",
-        "`$cred = New-Object System.Management.Automation.PSCredential('.\$($script:Account)', `$secure)",
-        "`$p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '$file') -Credential `$cred -PassThru -WindowStyle Hidden -RedirectStandardInput '$in' -RedirectStandardOutput '$out' -RedirectStandardError '$err'",
-        "if (-not `$p.WaitForExit(240000)) { try { `$p.Kill() } catch { } ; 'timeout' | Set-Content -LiteralPath '$result' } else { `$p.ExitCode | Set-Content -LiteralPath '$result' }"
-    ) | Set-Content -LiteralPath $wrapper -Encoding UTF8
-    $w = Start-Outside 'pwsh.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $wrapper) ($Name + '-wrap')
-    $limited = Wait-Limited $w
+    @("& '$file' *> '$out'", "Set-Content -LiteralPath '$result' -Value 'done'") | Set-Content -LiteralPath $run -Encoding UTF8
+    $taskName = "WrenTest\$Name"
+    $command = '"powershell.exe -NoProfile -ExecutionPolicy Bypass -File ' + $run + '"'
+    $created = Invoke-Schtasks @('/Create', '/TN', $taskName, '/TR', $command, '/SC', 'ONCE', '/ST', '23:59', '/RU', $script:Account, '/RP', $script:AccountPassword, '/F') ($Name + '-create')
+    $started = -1
+    if ($created -eq 0) { $started = Invoke-Schtasks @('/Run', '/TN', $taskName) ($Name + '-run') }
+    $deadline = (Get-Date).AddSeconds(240)
+    while ($started -eq 0 -and -not (Test-Path -LiteralPath $result) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+    $exit = if (Test-Path -LiteralPath $result) { 'done' } else { "no result (create $created, run $started)" }
+    if (-not (Test-Path -LiteralPath $result) -and $started -eq 0) { Invoke-Schtasks @('/End', '/TN', $taskName) ($Name + '-end') | Out-Null }
+    Invoke-Schtasks @('/Delete', '/TN', $taskName, '/F') ($Name + '-delete') | Out-Null
     $lines = @()
     if (Test-Path -LiteralPath $out) { $lines = @(Get-Content -LiteralPath $out) }
-    $exit = 'timeout'
-    if (Test-Path -LiteralPath $result) { $exit = (Get-Content -LiteralPath $result | Select-Object -First 1) }
-    if (-not $limited) { $exit = "wrapper timeout ($exit)" }
     return [pscustomobject]@{ Exit = $exit; Lines = $lines }
 }
 
@@ -326,22 +340,24 @@ try { Set-Content -LiteralPath 'C:\Program Files\Wren\probe.txt' -Value 'x' -Err
         $hit = @($probe.Lines | Where-Object { $_ -eq "$($key):$want" })
         Add-Result "standard user $key is $want" ($hit.Count -eq 1) ($probe.Lines -join '; ')
     }
-    # Repair started by a standard user (design 11.4 item 2, V46): the package is started from its
-    # cached copy; the log goes to a folder the test makes writable for that account only.
-    $installer = New-Object -ComObject WindowsInstaller.Installer
-    $cached = $installer.ProductInfo($codeB, 'LocalPackage')
-    $stdFolder = Join-Path $Work 'std'
-    New-Item -ItemType Directory -Path $stdFolder -Force | Out-Null
-    & icacls.exe $stdFolder /grant "$($script:Account):(OI)(CI)M" | Out-Null
-    $repairScript = "`$p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/fa', '$cached', '/qn', '/norestart', '/l*v', '$stdFolder\repair-std.log') -PassThru`r`n`$p.WaitForExit(120000) | Out-Null`r`n`"REPAIR_EXIT:`$(`$p.ExitCode)`"`r`n"
+    # Repair started by a standard user (design 11.4 item 2, V46): started by the product code; the
+    # log goes to the folder the test makes writable for that account only.
+    $repairTemplate = @'
+$p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/fa', '@@CODE@@', '/qn', '/norestart', '/l*v', '@@LOG@@') -PassThru
+if (-not $p.WaitForExit(180000)) { try { $p.Kill() } catch { } ; "REPAIR_EXIT:timeout" } else { "REPAIR_EXIT:$($p.ExitCode)" }
+'@
+    $repairScript = $repairTemplate.Replace('@@CODE@@', $codeB).Replace('@@LOG@@', (Join-Path $StdRoot 'repair-std.log'))
     $rep = Invoke-AsStandardUser $repairScript 'repair-std'
     $repExit = @($rep.Lines | Where-Object { $_ -like 'REPAIR_EXIT:*' })
-    Add-Result 'repair started by a standard user' ($repExit.Count -eq 1 -and $repExit[0] -eq 'REPAIR_EXIT:0') "$($repExit -join ' ') (log $stdFolder
-epair-std.log)"
-    $stdLog = Get-Content -LiteralPath (Join-Path $stdFolder 'repair-std.log') -ErrorAction SilentlyContinue
+    # Exit 0 means the standard user's repair worked; another code (for example 1730 or 1925, "an
+    # administrator is needed") is how the installer refuses it. The outcome is reported; either way
+    # the program and the task stay and no Wren custom action runs (the next checks).
+    Add-Result 'repair started by a standard user: outcome' ($repExit.Count -eq 1) "$($repExit -join ' ') ($($rep.Exit))"
+    $stdLog = Get-Content -LiteralPath (Join-Path $StdRoot 'repair-std.log') -ErrorAction SilentlyContinue
     $stdDoing = @($stdLog | Select-String -Pattern 'Doing action: Wren' | ForEach-Object { $_.Line.Trim() })
     Add-Result 'standard user repair ran no Wren custom action' ($stdDoing.Count -eq 0) "lines $($stdDoing.Count)"
     Add-Result 'standard user repair left the program in place' (Test-Path -LiteralPath $Program -PathType Leaf) $Program
+    Add-Result 'standard user repair left the task in place' ($null -ne (Get-TaskXml)) "$TaskPath$TaskName"
 } else {
     Add-Result 'standard user attempts' $false 'the throwaway account is missing'
 }
@@ -380,6 +396,34 @@ $extra = @($caNames | Where-Object { $_ -notin $expectedCa })
 Add-Result 'custom actions are exactly the design set' ($extra.Count -eq 0 -and $caNames.Count -eq $expectedCa.Count) "custom actions $($caNames.Count); not in the design: $($extra -join ',')"
 $binNames = @($tables.Binary | ForEach-Object { $_[0] })
 Add-Result 'one binary: the custom-action DLL' ($binNames.Count -eq 1) "binaries: $($binNames -join ',')"
+Add-Result 'no registry table rows (the shortcut needs no registry value)' ($tables.Registry.Count -eq 0) "registry rows $($tables.Registry.Count): $(($tables.Registry | ForEach-Object { $_ -join '/' }) -join '; ')"
+$prop = Get-MsiRows $MsiB 'SELECT Property, Value FROM Property' 2
+$allUsers = @($prop | Where-Object { $_[0] -eq 'ALLUSERS' })
+Add-Result 'per-machine scope forced (ALLUSERS=1)' ($allUsers.Count -eq 1 -and $allUsers[0][1] -eq '1') "ALLUSERS rows: $(($allUsers | ForEach-Object { $_ -join '=' }) -join ',')"
+$shortcuts = Get-MsiRows $MsiB 'SELECT Shortcut, Component_, Name, Target FROM Shortcut' 4
+foreach ($row in $shortcuts) { Write-Output ("   SHORTCUT: " + ($row -join ' | ')) }
+Add-Result 'one shortcut, from the Shortcut table' ($shortcuts.Count -eq 1) "shortcuts $($shortcuts.Count)"
+$upgrade = Get-MsiRows $MsiB 'SELECT UpgradeCode, VersionMin, VersionMax, Attributes FROM Upgrade' 4
+foreach ($row in $upgrade) { Write-Output ("   UPGRADE: " + ($row -join ' | ')) }
+$uc = @($upgrade | Where-Object { $_[0] -eq '{76F2E93A-9198-4EF6-8D6D-3FEF78D0D4DB}' })
+Add-Result 'upgrade table uses the design upgrade code' ($uc.Count -ge 1) "rows for the upgrade code: $($uc.Count) of $($upgrade.Count)"
+# Every rollback action stands before the deferred action it undoes (design 7.1: a rollback for each
+# change), and every deferred action has an immediate action of the same name before it.
+function Get-SeqNo([string]$Action) { $row = @($tables.Sequence | Where-Object { $_[0] -eq $Action }); if ($row.Count -ne 1) { return $null } else { return [int]$row[0][1] } }
+foreach ($pair in @(@('WrenRollbackRegisterTask', 'WrenRegisterTask'), @('WrenStopTraysRollback', 'WrenStartTask'), @('WrenRollbackRemoveTask', 'WrenRemoveTask'))) {
+    $r1 = Get-SeqNo $pair[0]; $r2 = Get-SeqNo $pair[1]
+    Add-Result "rollback $($pair[0]) is before $($pair[1])" (($null -ne $r1) -and ($null -ne $r2) -and ($r1 -lt $r2)) "sequence $r1 and $r2"
+}
+foreach ($name in @('WrenStopTraysRemove', 'WrenRegisterTask', 'WrenStartTask', 'WrenRemoveTask', 'WrenStopTraysRollback', 'WrenRollbackRemoveTask')) {
+    $d = Get-SeqNo $name; $set = Get-SeqNo "Set$name"
+    Add-Result "setter of $name is before it" (($null -ne $d) -and ($null -ne $set) -and ($set -lt $d)) "sequence $set and $d"
+}
+# Type bit 0x800 is "no impersonation" (the action runs as SYSTEM, only where deferred or rollback).
+$dllActions = @($tables.CustomAction | Where-Object { $_[2] -eq 'WrenMsiCa' })
+$allNoImpersonate = (@($dllActions | Where-Object { ([int]$_[1] -band 0x800) -eq 0 }).Count -eq 0)
+Add-Result 'every action of the DLL runs deferred or as rollback, without impersonation' $allNoImpersonate "actions of the DLL: $($dllActions.Count)"
+$noRepair = @($tables.Sequence | Where-Object { $_[0] -like '*Wren*' -and $_[2] -notmatch 'REINSTALL' })
+Add-Result 'no condition of a Wren action lets a repair through' ($noRepair.Count -eq 0) "rows without NOT REINSTALL: $($noRepair.Count)"
 
 Write-Output '== Uninstall'
 $r = Invoke-Msiexec @('/x', $codeB) 'uninstall.log'

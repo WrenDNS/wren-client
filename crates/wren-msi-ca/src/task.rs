@@ -232,6 +232,7 @@ fn get_folder(service: &Object, path: &str) -> Result<Option<Object>, Failure> {
     // SAFETY: slot 7 of ITaskService is GetFolder; the BSTR and out pointer are valid.
     let get: GetFolderFn =
         unsafe { std::mem::transmute::<usize, GetFolderFn>(slot(service.this(), 7)) };
+    // SAFETY: the service is live; the BSTR and the out pointer are valid for the call.
     let status = unsafe { get(service.this(), path.0, &mut raw) };
     match status {
         S_OK if !raw.is_null() => Ok(Some(Object(raw))),
@@ -252,6 +253,7 @@ fn wren_folder(service: &Object) -> Result<Object, Failure> {
     // SAFETY: slot 11 of ITaskFolder is CreateFolder; the arguments are valid for the call.
     let create: CreateFolderFn =
         unsafe { std::mem::transmute::<usize, CreateFolderFn>(slot(root.this(), 11)) };
+    // SAFETY: the root folder is live; the BSTRs, the variant and the out pointer outlive the call.
     let status = unsafe { create(root.this(), name.0, &bstr_variant(sddl.0), &mut raw) };
     if status != S_OK || raw.is_null() {
         return Err(Failure::at(line!(), i64::from(status)));
@@ -314,6 +316,7 @@ pub fn register(data: &str) -> Result<(), Failure> {
     // SAFETY: slot 16 of ITaskFolder is RegisterTask; every BSTR and VARIANT lives across the call.
     let register: RegisterTaskFn =
         unsafe { std::mem::transmute::<usize, RegisterTaskFn>(slot(folder.this(), 16)) };
+    // SAFETY: the folder is live; every BSTR and VARIANT lives across the call.
     let status = unsafe {
         register(
             folder.this(),
@@ -345,6 +348,7 @@ pub fn start(data: &str) -> Result<(), Failure> {
     // SAFETY: slot 13 of ITaskFolder is GetTask; the BSTR and out pointer are valid.
     let get_task: GetTaskFn =
         unsafe { std::mem::transmute::<usize, GetTaskFn>(slot(folder.this(), 13)) };
+    // SAFETY: the folder is live; the BSTR and the out pointer are valid for the call.
     if unsafe { get_task(folder.this(), path.0, &mut task) } != S_OK || task.is_null() {
         return Err(Failure::at(line!(), 0));
     }
@@ -352,6 +356,7 @@ pub fn start(data: &str) -> Result<(), Failure> {
     let mut running: *mut c_void = std::ptr::null_mut();
     // SAFETY: slot 12 of IRegisteredTask is Run; an empty VARIANT means no parameters.
     let run: RunFn = unsafe { std::mem::transmute::<usize, RunFn>(slot(task.this(), 12)) };
+    // SAFETY: the task object is live and the empty variant means no parameters.
     if unsafe { run(task.this(), &EMPTY, &mut running) } != S_OK {
         return Err(Failure::at(line!(), 0));
     }
@@ -374,6 +379,7 @@ pub fn remove_ignoring_path(_data: &str) -> Result<(), Failure> {
     // SAFETY: slot 15 of ITaskFolder is DeleteTask; the BSTR is valid for the call.
     let delete_task: DeleteFn =
         unsafe { std::mem::transmute::<usize, DeleteFn>(slot(folder.this(), 15)) };
+    // SAFETY: the task folder is live; the name BSTR lives across the call.
     let status = unsafe { delete_task(folder.this(), name.0, 0) };
     if status != S_OK && status != HRESULT_FILE_NOT_FOUND {
         return Err(Failure::at(line!(), 0));
@@ -382,9 +388,55 @@ pub fn remove_ignoring_path(_data: &str) -> Result<(), Failure> {
     // that still holds a task fails, which is the safe result, so the status is not checked.
     if let Some(root) = get_folder(&service, "\\")? {
         let folder_name = OwnedBstr::new(FOLDER)?;
+        // SAFETY: slot 12 of ITaskFolder is DeleteFolder, whose signature DeleteFn has.
         let delete_folder: DeleteFn =
             unsafe { std::mem::transmute::<usize, DeleteFn>(slot(root.this(), 12)) };
+        // SAFETY: the root folder is live; the slot cast above is DeleteFolder; the BSTR lives across the call.
         let _ = unsafe { delete_folder(root.this(), folder_name.0, 0) };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROGRAM: &str = r"C:\Program Files\Wren\wren.exe";
+
+    #[test]
+    fn the_task_follows_design_5_1() {
+        let xml = task_xml(PROGRAM);
+        assert!(xml.contains("<LogonTrigger><Enabled>true</Enabled></LogonTrigger>"));
+        assert!(!xml.contains("<UserId>"), "the trigger names no user");
+        assert!(xml.contains("<GroupId>S-1-5-32-545</GroupId>"));
+        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(!xml.contains("HighestAvailable"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains(&format!("<Command>{PROGRAM}</Command>")));
+        assert!(!xml.contains("<Arguments>"), "the action has no arguments");
+    }
+
+    #[test]
+    fn the_security_descriptor_lets_standard_users_only_read_and_run() {
+        // Full control for administrators and SYSTEM; read and execute for authenticated users.
+        assert_eq!(SDDL, "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;AU)");
+    }
+
+    #[test]
+    fn only_the_installed_program_path_is_accepted() {
+        assert!(checked_program(PROGRAM).is_ok());
+        for bad in [
+            "",
+            "wren.exe",
+            r"C:\Program Files\Wren\other.exe",
+            r#"C:\Program Files\Wren\wren.exe" /x"#,
+            r"C:\a<b>\Wren\wren.exe",
+            r"C:\a&b\Wren\wren.exe",
+            r"\server\Wren\wren.exe",
+        ] {
+            assert!(checked_program(bad).is_err(), "accepted {bad:?}");
+        }
+    }
 }

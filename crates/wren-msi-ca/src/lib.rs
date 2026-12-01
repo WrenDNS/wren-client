@@ -12,6 +12,7 @@
 //! checks run there.
 
 #![cfg(windows)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 mod msi;
 mod task;
