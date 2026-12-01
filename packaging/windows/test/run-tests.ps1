@@ -62,10 +62,24 @@ function Add-Result([string]$Name, [bool]$Pass, [string]$Detail) {
     Write-Output ("{0} {1}: {2}" -f $tag, $Name, $Detail)
 }
 
+# Every wait for an outside process has a limit: a process that waits for an answer nobody gives
+# (for example an elevation prompt) must fail the check, not hold the job until its timeout.
+$WaitLimitSeconds = 300
+
+function Wait-Limited($Process) {
+    if ($Process.WaitForExit($WaitLimitSeconds * 1000)) { return $true }
+    try { $Process.Kill() } catch { }
+    return $false
+}
+
 function Invoke-Msiexec([string[]]$Arguments, [string]$LogName) {
     $log = Join-Path $Work $LogName
     $all = @($Arguments) + @('/qn', '/norestart', '/l*v', $log)
-    $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList $all -Wait -PassThru
+    $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList $all -PassThru
+    if (-not (Wait-Limited $process)) {
+        Write-Host "   msiexec $($Arguments -join ' ') did not end within $WaitLimitSeconds seconds; killed"
+        return [pscustomobject]@{ Code = -1; Log = $log }
+    }
     if ($process.ExitCode -ne 0 -and (Test-Path -LiteralPath $log)) {
         # The lines that say which action failed and why (the Wren actions log their own steps).
         Write-Host "   msiexec $($Arguments -join ' ') exit $($process.ExitCode); log lines:"
@@ -129,11 +143,13 @@ function Invoke-AsStandardUser([string]$Script, [string]$Name) {
     $secure = ConvertTo-SecureString $script:AccountPassword -AsPlainText -Force
     $cred = New-Object System.Management.Automation.PSCredential(".\$($script:Account)", $secure)
     $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $file) `
-        -Credential $cred -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $out `
+        -Credential $cred -PassThru -WindowStyle Hidden -RedirectStandardOutput $out `
         -RedirectStandardError (Join-Path $Work ($Name + '-err.txt'))
+    $limited = Wait-Limited $p
     $lines = @()
     if (Test-Path -LiteralPath $out) { $lines = @(Get-Content -LiteralPath $out) }
-    return [pscustomobject]@{ Exit = $p.ExitCode; Lines = $lines }
+    $exit = if ($limited) { $p.ExitCode } else { 'timeout' }
+    return [pscustomobject]@{ Exit = $exit; Lines = $lines }
 }
 
 function Get-TrayProcesses {
@@ -267,8 +283,7 @@ try { Set-Content -LiteralPath 'C:\Program Files\Wren\probe.txt' -Value 'x' -Err
     $stdFolder = Join-Path $Work 'std'
     New-Item -ItemType Directory -Path $stdFolder -Force | Out-Null
     & icacls.exe $stdFolder /grant "$($script:Account):(OI)(CI)M" | Out-Null
-    $repairScript = "`$p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/fa', '$cached', '/qn', '/norestart', '/l*v', '$stdFolder
-epair-std.log') -Wait -PassThru`r`n`"REPAIR_EXIT:`$(`$p.ExitCode)`"`r`n"
+    $repairScript = "`$p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/fa', '$cached', '/qn', '/norestart', '/l*v', '$stdFolder\repair-std.log') -PassThru`r`n`$p.WaitForExit(120000) | Out-Null`r`n`"REPAIR_EXIT:`$(`$p.ExitCode)`"`r`n"
     $rep = Invoke-AsStandardUser $repairScript 'repair-std'
     $repExit = @($rep.Lines | Where-Object { $_ -like 'REPAIR_EXIT:*' })
     Add-Result 'repair started by a standard user' ($repExit.Count -eq 1 -and $repExit[0] -eq 'REPAIR_EXIT:0') "$($repExit -join ' ') (log $stdFolder

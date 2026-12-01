@@ -17,7 +17,7 @@ jobs:
   msi:
     name: Build the MSI and run the install tests
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 40
     env:
       # The test values of the build. The owner's publisher name and version policy are not
       # decided yet, so these are test values only, and the build takes them as parameters.
