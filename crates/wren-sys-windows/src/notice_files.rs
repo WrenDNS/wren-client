@@ -553,19 +553,31 @@ mod tests {
         parse_utc(NOW_TEXT).expect("the test time is valid")
     }
 
-    /// The owner test of a standard user's run: the owner of the handle is this user, and the real access
-    /// list of the handle is laid out as the parser reads it. Every holder in the list counts as trusted
-    /// (the list of a user's file on a managed computer holds groups the test cannot name), so what these
-    /// tests prove is the steps around the rule and the parser over real bytes, not the rule itself.
+    /// The owner a file made by this process gets: the user for a standard run, and the Administrators
+    /// group for an elevated run (the system's default owner of a file made with an administrator token).
+    /// It is read from a file made now, so the tests hold for either kind of run.
+    fn owner_of_new_files() -> Vec<u8> {
+        let scratch = Scratch::new("owner-probe");
+        let path = scratch.join("probe");
+        fs::write(&path, b"x").expect("the probe is made");
+        let file = fs::File::open(&path).expect("the probe opens");
+        owner_of(&file).expect("the owner of the probe is read")
+    }
+
+    /// The owner test of these tests' run: the owner of the handle is whoever owns a file this process
+    /// makes, and the real access list of the handle is laid out as the parser reads it. Every holder in
+    /// the list counts as trusted (the list of a user's file on a managed computer holds groups the test
+    /// cannot name), so what these tests prove is the steps around the rule and the parser over real
+    /// bytes, not the rule itself.
     fn user_counts_as_trusted(file: &std::fs::File) -> bool {
-        let me = current_user_sid().expect("this process has a token");
+        let made_here = owner_of_new_files();
         let Some(security) = security_of(file) else {
             return false;
         };
         let Some(entries) = security.dacl.as_deref().and_then(parse) else {
             return false;
         };
-        security.owner == me && list_passes(&entries, &|_| true)
+        security.owner == made_here && list_passes(&entries, &|_| true)
     }
 
     fn never(_: &std::fs::File) -> bool {
@@ -597,19 +609,28 @@ mod tests {
         let entries = parse(security.dacl.as_deref().expect("the file has a list"))
             .expect("the system's own list is laid out as the parser expects");
         assert!(!entries.is_empty());
-        let me = current_user_sid().expect("a token");
         assert_eq!(
-            security.owner, me,
-            "a file made by this user is owned by it"
+            security.owner,
+            owner_of_new_files(),
+            "a file made by this run is owned as the system owns the files of this run"
         );
+        if !is_elevated() {
+            assert_eq!(
+                security.owner,
+                current_user_sid().expect("a token"),
+                "a standard user's file is owned by the user"
+            );
+        }
         // Every entry is a well-formed allow entry with a SID, and the file gives write rights to some
         // holder (at least its owner), so a list that trusts nobody fails and one that trusts all passes.
         assert!(list_passes(&entries, &|_| true));
         assert!(!list_passes(&entries, &|_| false));
-        assert!(
-            !holder_passes(&security.owner, security.dacl.as_deref()),
-            "a standard user's file is never a good holder"
-        );
+        if !is_elevated() {
+            assert!(
+                !holder_passes(&security.owner, security.dacl.as_deref()),
+                "a standard user's file is never a good holder"
+            );
+        }
     }
 
     #[test]
