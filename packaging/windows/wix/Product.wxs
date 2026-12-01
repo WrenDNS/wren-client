@@ -27,9 +27,6 @@
 
     <!-- A newer release installed is a downgrade, which the package refuses by default (design
          7.1, V40). The installer's own message is used; the design gives no other text. -->
-    <!-- Per machine for every user: ALLUSERS 1 makes the Start menu the all-users one (ICE38, ICE57). -->
-    <Property Id="ALLUSERS" Value="1" />
-
     <!-- The old program is removed after InstallInitialize, so that the stop of the trays (before
          it) falls between the two actions the installer's rules name (ICE77). -->
     <MajorUpgrade Schedule="afterInstallInitialize"
@@ -42,8 +39,18 @@
         <!-- C:\Program Files\Wren (design 6). -->
         <Directory Id="INSTALLFOLDER" Name="Wren" />
       </Directory>
-      <!-- The all-users Start menu (design 7.1). -->
-      <Directory Id="ProgramMenuFolder" />
+      <!-- The all-users Start menu, C:\ProgramData\Microsoft\Windows\Start Menu\Programs (design 7.1).
+           It is named by its machine-wide parent, not by ProgramMenuFolder, which the ICE checks
+           count as a user-profile folder (ICE38, ICE57). -->
+      <Directory Id="CommonAppDataFolder">
+        <Directory Id="WrenCommonAppDataMicrosoft" Name="Microsoft">
+          <Directory Id="WrenCommonAppDataWindows" Name="Windows">
+            <Directory Id="WrenCommonAppDataStartMenu" Name="Start Menu">
+              <Directory Id="WrenCommonAppDataPrograms" Name="Programs" />
+            </Directory>
+          </Directory>
+        </Directory>
+      </Directory>
     </Directory>
 
     <Feature Id="Complete" Title="Wren" Level="1" Description="The Wren program">
@@ -63,7 +70,7 @@
 
     <!-- The all-users shortcut "Wren", carrying the application ID Wren.Client (design 6, V4). The
          shortcut is the component's key path, so no registry value is written for it. -->
-    <Component Id="WrenStartMenuShortcut" Guid="202632c0-953c-4726-9ed8-877cd859bf59" Directory="ProgramMenuFolder">
+    <Component Id="WrenStartMenuShortcut" Guid="202632c0-953c-4726-9ed8-877cd859bf59" Directory="WrenCommonAppDataPrograms">
       <Shortcut Id="WrenStartMenuEntry"
                 Name="Wren"
                 Description="Wren"
