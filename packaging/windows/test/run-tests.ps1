@@ -70,8 +70,9 @@ $AdminSids = @(
 )
 $CreatorOwnerSid = 'S-1-3-0'
 # Rights that change a file or folder: write data, append, write attributes, write extended
-# attributes, delete, write permissions, take ownership, generic write, generic all.
-$FileWriteMask = 0x2 -bor 0x4 -bor 0x100 -bor 0x200 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x40000000 -bor 0x10000000
+# attributes, delete, write permissions, take ownership, generic write, generic all, and delete
+# child (0x40: a right on a folder that removes the files in it).
+$FileWriteMask = 0x2 -bor 0x4 -bor 0x40 -bor 0x100 -bor 0x200 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x40000000 -bor 0x10000000
 # The same for a registry key: set value, create subkey, delete, write permissions, take ownership.
 $KeyWriteMask = 0x2 -bor 0x4 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x40000000 -bor 0x10000000
 
@@ -278,6 +279,24 @@ function Test-TaskPresent {
 Write-Output '== Clean start'
 Add-Result 'clean start' (-not (Test-Path -LiteralPath $ProgramDir)) 'the Wren folder is absent before the first install'
 
+Write-Output '== Refusal of a task folder that is not Wren (design 7.1: the folder must be this package''s own)'
+$foreignFolder = $false
+try {
+    $schedule = New-Object -ComObject Schedule.Service
+    $schedule.Connect()
+    $schedule.GetFolder('\').CreateFolder($TaskFolder, 'D:(A;;FA;;;WD)') | Out-Null
+    $foreignFolder = $true
+} catch {
+    Add-Result 'task folder that is not Wren made for the refusal test' $false $_.Exception.Message
+}
+if ($foreignFolder) {
+    $r = Invoke-Msi @('/i', $MsiA) 'install-foreign-folder.log'
+    $leftFiles = Test-Path -LiteralPath $ProgramDir
+    Add-Result 'install refuses a task folder that is not Wren' (($r.Code -ne 0) -and (-not $leftFiles)) "exit code $($r.Code); program folder left: $leftFiles (log $($r.Log))"
+    try { $schedule.GetFolder('\').DeleteFolder($TaskFolder, 0) } catch { }
+    Add-Result 'refusal test removed its task folder' (-not (Test-Path -LiteralPath $TaskFolderFile)) $TaskFolderFile
+}
+
 Write-Output '== Silent install of A'
 $r = Invoke-Msi @('/i', $MsiA) 'install-a.log'
 Add-Result 'silent install A' ($r.Code -eq 0) "exit code $($r.Code) (log $($r.Log))"
@@ -337,9 +356,19 @@ if ($keys.Count -ge 1) {
 Test-ProtectedItems 'upgrade to B'
 Test-TaskProtected 'upgrade to B'
 
+Write-Output '== Maintenance run of B without REINSTALL (design 7.1: no install-side custom action)'
+$r = Invoke-Msi @('/i', $MsiB) 'maintenance-b.log'
+Add-Result 'maintenance run of B exits 0' ($r.Code -eq 0) "exit code $($r.Code) (log $($r.Log))"
+$maintLog = Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue
+$ranInMaintenance = @($maintLog | Select-String -Pattern 'Doing action: Wren' | ForEach-Object { $_.Line.Trim() })
+Add-Result 'maintenance run ran no Wren custom action' ($ranInMaintenance.Count -eq 0) "Wren actions in the maintenance log: $($ranInMaintenance.Count)"
+Add-Result 'maintenance run left the task in place' (Test-TaskPresent) "\$TaskFolder\$TaskName"
+
 Write-Output '== Downgrade attempt (design 7.1: refused by default)'
 $r = Invoke-Msi @('/i', $MsiA) 'downgrade-b-to-a.log'
-Add-Result 'downgrade attempt is refused' ($r.Code -ne 0) "exit code $($r.Code) (log $($r.Log))"
+Add-Result 'downgrade attempt is refused' ($r.Code -eq 1603) "exit code $($r.Code) (log $($r.Log))"
+$downgradeLog = Get-Content -LiteralPath $r.Log -Raw -ErrorAction SilentlyContinue
+Add-Result 'downgrade refusal is the package message' ([bool]($downgradeLog -match [regex]::Escape('A newer version of Wren is already installed'))) 'the log holds the DowngradeErrorMessage of the package'
 $hashAfterDowngrade = if (Test-Path -LiteralPath $Program) { (Get-FileHash -LiteralPath $Program -Algorithm SHA256).Hash } else { '' }
 Add-Result 'downgrade left the B files' ($hashAfterDowngrade -eq $ProgramSha256) "installed $hashAfterDowngrade"
 Add-Result 'downgrade left the product as B' ((@(Get-WrenUninstallKeys)).Count -eq 1 -and (Test-TaskPresent)) 'one uninstall entry and the task'
@@ -387,6 +416,8 @@ foreach ($name in @('WrenStopTraysRemove', 'WrenRegisterTask', 'WrenStartTask', 
 }
 $noRepair = @($tables.Sequence | Where-Object { $_[0] -like '*Wren*' -and $_[2] -notmatch 'REINSTALL' })
 Add-Result 'no condition of a Wren action lets a repair through' ($noRepair.Count -eq 0) "rows without NOT REINSTALL: $($noRepair.Count)"
+$noMaintenance = @($tables.Sequence | Where-Object { $_[0] -like '*Wren*' -and $_[2] -match '^NOT REMOVE' -and $_[2] -notmatch 'NOT Installed' })
+Add-Result 'no install-side Wren action runs on a maintenance run' ($noMaintenance.Count -eq 0) "install-side rows without NOT Installed: $($noMaintenance.Count)"
 
 Write-Output '== Uninstall'
 $r = Invoke-Msi @('/x', $codeB) 'uninstall.log'

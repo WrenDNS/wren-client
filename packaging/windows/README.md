@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # Windows MSI of the wren program
 
 Design sections 7.1, 8.4 and 12 step 9. A per-machine MSI, **unsigned**: signing is step 11 and
@@ -38,7 +39,7 @@ following a link and checked for its owner (`crates/wren-msi-ca/src/trays.rs`).
 |---|---|---|
 | (none; an older release's own uninstall stops its trays in `RemoveExistingProducts`) | upgrade | none |
 | `WrenRegisterTask` (after `InstallFiles`) | install and upgrade | `WrenRollbackRegisterTask` removes the task on a fresh install |
-| `WrenStartTask` (after `WrenRegisterTask`) | install and upgrade | `WrenStopTraysRollback` stops what it started |
+| `WrenStartTask` (after `WrenRegisterTask`) | install and upgrade | not fatal: a failed start is logged and the install goes on; `WrenStopTraysRollback` stops the trays if a later step fails |
 | `WrenStopTraysRemove` (before `RemoveFiles`) | uninstall | none |
 | `WrenRemoveTask` (after `RemoveFiles`) | uninstall | `WrenRollbackRemoveTask` registers the task again |
 
@@ -48,7 +49,10 @@ command line cannot move it. The shortcut belongs to the program's component and
 registry value. The stop of the trays is not undone on a failed uninstall (a reading: they come
 back at the next sign-in or with the task).
 
-All are skipped when `REINSTALL` is set (a repair). Each deferred action gets its program path
+The install-side actions need `NOT Installed` as well as `NOT REINSTALL`, so a repair and a
+maintenance run of the same product (`msiexec /i` with no property) run none of them. An existing
+folder `\Wren` is used only when its owner is an administrator or SYSTEM and its descriptor is the
+one the package gives; otherwise the install fails. Each deferred action gets its program path
 from an immediate action of the same name.
 
 ## Tests

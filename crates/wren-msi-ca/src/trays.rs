@@ -22,6 +22,7 @@ use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJ
 use windows_sys::Win32::Security::{
     EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, TOKEN_USER, TokenUser,
 };
+use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -104,6 +105,9 @@ fn trays(program: &str) -> Result<Vec<u32>, Failure> {
         return Err(Failure::at(line!(), 0));
     }
     let mut found = Vec::new();
+    // A process named wren.exe whose image cannot be read is not known to be no tray. The stop then
+    // cannot be shown to have worked, so the action fails and the installer rolls back (design 5.3).
+    let mut unreadable = false;
     // SAFETY: PROCESSENTRY32W is plain data for which all-zero bytes are a valid value.
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -111,15 +115,33 @@ fn trays(program: &str) -> Result<Vec<u32>, Failure> {
     let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
     while more {
         let pid = entry.th32ProcessID;
-        if image_of(pid).is_some_and(|image| image == program) {
-            found.push(pid);
+        match image_of(pid) {
+            Some(image) => {
+                if image == program {
+                    found.push(pid);
+                }
+            }
+            None => unreadable |= exe_name(&entry) == "wren.exe",
         }
         // SAFETY: the same snapshot and entry as above.
         more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
     }
     // SAFETY: the snapshot came from CreateToolhelp32Snapshot and is closed once.
     unsafe { CloseHandle(snapshot) };
+    if unreadable {
+        return Err(Failure::at(line!(), 0));
+    }
     Ok(found)
+}
+
+/// The executable's file name of a snapshot entry, lower case.
+fn exe_name(entry: &PROCESSENTRY32W) -> String {
+    let end = entry
+        .szExeFile
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(entry.szExeFile.len());
+    String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase()
 }
 
 /// The image path of a process, lower case, when it can be read.
@@ -145,9 +167,22 @@ fn image_on(process: HANDLE) -> Option<String> {
         return None;
     }
     buffer.truncate(length as usize);
-    String::from_utf16(&buffer)
-        .ok()
-        .map(|text| text.to_lowercase())
+    let text = String::from_utf16(&buffer).ok()?;
+    // The kernel may report the 8.3 form of the path (PROGRA~1): both sides are compared in long form.
+    Some(long_path(&text).unwrap_or(text).to_lowercase())
+}
+
+/// The long form of a path, when Windows can give it.
+fn long_path(path: &str) -> Option<String> {
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buffer = vec![0u16; PATH_CHARS];
+    // SAFETY: the input is a NUL-terminated wide string and the buffer holds PATH_CHARS characters;
+    // both live for the call.
+    let n = unsafe { GetLongPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), PATH_CHARS as u32) };
+    if n == 0 || n as usize >= PATH_CHARS {
+        return None;
+    }
+    String::from_utf16(&buffer[..n as usize]).ok()
 }
 
 /// The session a process runs in.

@@ -4,7 +4,8 @@
 //! the order in the Windows SDK header `taskschd.h`:
 //!
 //! - ITaskService: GetFolder 7, Connect 10;
-//! - ITaskFolder: CreateFolder 11, DeleteFolder 12, GetTask 13, DeleteTask 15, RegisterTask 16;
+//! - ITaskFolder: CreateFolder 11, DeleteFolder 12, GetTask 13, DeleteTask 15, RegisterTask 16,
+//!   GetSecurityDescriptor 18;
 //! - IRegisteredTask: Run 12;
 //! - every object: Release 2.
 //!
@@ -14,7 +15,7 @@ use std::ffi::c_void;
 
 use crate::Failure;
 
-use windows_sys::Win32::Foundation::{SysAllocStringLen, SysFreeString};
+use windows_sys::Win32::Foundation::{SysAllocStringLen, SysFreeString, SysStringLen};
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoUninitialize,
@@ -112,6 +113,7 @@ type RegisterTaskFn = unsafe extern "system" fn(
     *mut *mut c_void,
 ) -> HRESULT;
 type RunFn = unsafe extern "system" fn(*mut c_void, *const Variant, *mut *mut c_void) -> HRESULT;
+type GetSddlFn = unsafe extern "system" fn(*mut c_void, i32, *mut Bstr) -> HRESULT;
 type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
 
 /// The function in `index` of the object's vtable.
@@ -183,7 +185,7 @@ impl ComApartment {
         match status {
             S_OK | S_FALSE => Ok(Self(true)),
             RPC_E_CHANGED_MODE => Ok(Self(false)),
-            _ => Err(Failure::at(line!(), 0)),
+            _ => Err(Failure::at(line!(), i64::from(status))),
         }
     }
 }
@@ -237,14 +239,19 @@ fn get_folder(service: &Object, path: &str) -> Result<Option<Object>, Failure> {
     match status {
         S_OK if !raw.is_null() => Ok(Some(Object(raw))),
         HRESULT_FILE_NOT_FOUND | HRESULT_PATH_NOT_FOUND => Ok(None),
-        _ => Err(Failure::at(line!(), 0)),
+        _ => Err(Failure::at(line!(), i64::from(status))),
     }
 }
 
-/// The folder `\Wren`, made under the root when it is not there yet.
+/// The folder `\Wren`, made under the root when it is not there yet (design 7.1). A folder that is
+/// there must be this program's (see [`is_ours`]): anything else fails the action, so no task is
+/// made in a folder that a standard user may own.
 fn wren_folder(service: &Object) -> Result<Object, Failure> {
     if let Some(folder) = get_folder(service, &format!("\\{FOLDER}"))? {
-        return Ok(folder);
+        if is_ours(&folder)? {
+            return Ok(folder);
+        }
+        return Err(Failure::at(line!(), 0));
     }
     let root = get_folder(service, "\\")?.ok_or(Failure::at(line!(), 0))?;
     let name = OwnedBstr::new(FOLDER)?;
@@ -259,6 +266,35 @@ fn wren_folder(service: &Object) -> Result<Object, Failure> {
         return Err(Failure::at(line!(), i64::from(status)));
     }
     Ok(Object(raw))
+}
+
+/// Whether the folder has the descriptor this program gives `\Wren`: an owner that is an
+/// administrator or SYSTEM, and the protected discretionary list of [`SDDL`] (design 7.1).
+fn is_ours(folder: &Object) -> Result<bool, Failure> {
+    let mut raw: Bstr = std::ptr::null();
+    // SAFETY: slot 18 of ITaskFolder is GetSecurityDescriptor, which takes the flags and an out BSTR.
+    let get: GetSddlFn =
+        unsafe { std::mem::transmute::<usize, GetSddlFn>(slot(folder.this(), 18)) };
+    // The owner, the group and the discretionary list (flags 1, 2 and 4).
+    // SAFETY: the folder is live; the out pointer is valid for one BSTR.
+    let status = unsafe { get(folder.this(), 7, &mut raw) };
+    if status != S_OK || raw.is_null() {
+        return Err(Failure::at(line!(), i64::from(status)));
+    }
+    let text = take_bstr(raw);
+    let owner_ok = text.starts_with("O:BA") || text.starts_with("O:SY");
+    Ok(owner_ok && text.contains(SDDL))
+}
+
+/// The text of a BSTR the service returned. The BSTR is freed here.
+fn take_bstr(raw: Bstr) -> String {
+    // SAFETY: the BSTR came from the service, is non-null, and is read and freed once, here.
+    unsafe {
+        let units = std::slice::from_raw_parts(raw, SysStringLen(raw) as usize);
+        let text = String::from_utf16_lossy(units);
+        SysFreeString(raw);
+        text
+    }
 }
 
 /// The task's program path, checked before it goes into a task: an absolute path to `wren.exe`
@@ -312,6 +348,16 @@ pub fn register(data: &str) -> Result<(), Failure> {
     let _com = ComApartment::enter()?;
     let service = service()?;
     let folder = wren_folder(&service)?;
+    // A task of that name that is already there is deleted first, so the task made here has the
+    // owner and the descriptor this call gives (design 7.1). A task that is not there is no error.
+    // SAFETY: slot 15 of ITaskFolder is DeleteTask, whose signature DeleteFn has.
+    let delete_task: DeleteFn =
+        unsafe { std::mem::transmute::<usize, DeleteFn>(slot(folder.this(), 15)) };
+    // SAFETY: the folder is live; the name BSTR lives across the call.
+    let status = unsafe { delete_task(folder.this(), path.0, 0) };
+    if status != S_OK && status != HRESULT_FILE_NOT_FOUND {
+        return Err(Failure::at(line!(), i64::from(status)));
+    }
     let mut raw: *mut c_void = std::ptr::null_mut();
     // SAFETY: slot 16 of ITaskFolder is RegisterTask; every BSTR and VARIANT lives across the call.
     let register: RegisterTaskFn =
@@ -337,7 +383,9 @@ pub fn register(data: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Runs `\Wren\Tray` once, so a tray starts in each signed-in session (design 7.1, V27).
+/// Runs `\Wren\Tray` once, so a tray starts in each signed-in session (design 7.1, V27). The
+/// action is not fatal to the install: the installer ignores its result, and the log keeps the line
+/// and the code of a failure.
 pub fn start(data: &str) -> Result<(), Failure> {
     checked_program(data)?;
     let path = OwnedBstr::new(TASK)?;
@@ -349,16 +397,18 @@ pub fn start(data: &str) -> Result<(), Failure> {
     let get_task: GetTaskFn =
         unsafe { std::mem::transmute::<usize, GetTaskFn>(slot(folder.this(), 13)) };
     // SAFETY: the folder is live; the BSTR and the out pointer are valid for the call.
-    if unsafe { get_task(folder.this(), path.0, &mut task) } != S_OK || task.is_null() {
-        return Err(Failure::at(line!(), 0));
+    let status = unsafe { get_task(folder.this(), path.0, &mut task) };
+    if status != S_OK || task.is_null() {
+        return Err(Failure::at(line!(), i64::from(status)));
     }
     let task = Object(task);
     let mut running: *mut c_void = std::ptr::null_mut();
     // SAFETY: slot 12 of IRegisteredTask is Run; an empty VARIANT means no parameters.
     let run: RunFn = unsafe { std::mem::transmute::<usize, RunFn>(slot(task.this(), 12)) };
     // SAFETY: the task object is live and the empty variant means no parameters.
-    if unsafe { run(task.this(), &EMPTY, &mut running) } != S_OK {
-        return Err(Failure::at(line!(), 0));
+    let status = unsafe { run(task.this(), &EMPTY, &mut running) };
+    if status != S_OK {
+        return Err(Failure::at(line!(), i64::from(status)));
     }
     drop(Object(running));
     Ok(())
@@ -375,6 +425,10 @@ pub fn remove_ignoring_path(_data: &str) -> Result<(), Failure> {
     let Some(folder) = get_folder(&service, &format!("\\{FOLDER}"))? else {
         return Ok(());
     };
+    // A folder that is not this program's is left as it is: the installer never changes it.
+    if !is_ours(&folder)? {
+        return Ok(());
+    }
     let name = OwnedBstr::new(TASK)?;
     // SAFETY: slot 15 of ITaskFolder is DeleteTask; the BSTR is valid for the call.
     let delete_task: DeleteFn =
@@ -382,7 +436,7 @@ pub fn remove_ignoring_path(_data: &str) -> Result<(), Failure> {
     // SAFETY: the task folder is live; the name BSTR lives across the call.
     let status = unsafe { delete_task(folder.this(), name.0, 0) };
     if status != S_OK && status != HRESULT_FILE_NOT_FOUND {
-        return Err(Failure::at(line!(), 0));
+        return Err(Failure::at(line!(), i64::from(status)));
     }
     // SAFETY: slot 12 of ITaskFolder is DeleteFolder, called on the root for `\Wren`. A folder
     // that still holds a task fails, which is the safe result, so the status is not checked.

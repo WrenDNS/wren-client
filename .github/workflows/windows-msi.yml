@@ -52,10 +52,19 @@ jobs:
         run: |
           cargo build -p wren --release --locked
           if ($LASTEXITCODE -ne 0) { throw 'program build failed' }
+          # The DLL links the C runtime statically: a clean Windows install does not ship
+          # VCRUNTIME140.dll, and Windows Installer could not load the DLL there.
+          $env:RUSTFLAGS = '-C target-feature=+crt-static'
           cargo build -p wren-msi-ca --release --locked
-          if ($LASTEXITCODE -ne 0) { throw 'custom-action build failed' }
+          $caExit = $LASTEXITCODE
+          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+          if ($caExit -ne 0) { throw 'custom-action build failed' }
           $program = Resolve-Path 'target\release\wren.exe'
           $ca = Resolve-Path 'target\release\wren_msi_ca.dll'
+          $caPath = (Resolve-Path 'target\release\wren_msi_ca.dll').Path
+          $caText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($caPath))
+          if ($caText -match '(?i)vcruntime140|msvcp140') { throw 'custom-action DLL imports the Visual C++ runtime' }
+          Write-Output 'custom-action DLL has no Visual C++ runtime import'
           Write-Output "program $program"
           Write-Output "custom action $ca"
           Write-Output "program SHA-256 $((Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash)"
