@@ -92,7 +92,7 @@ fn a_usage_error_with_an_error_stream_that_cannot_be_written_is_not_a_panic() {
         return;
     };
     let status = Command::new(env!("CARGO_BIN_EXE_wren"))
-        .arg("--tray")
+        .arg("--bogus")
         .stderr(full)
         .status()
         .expect("the program runs");

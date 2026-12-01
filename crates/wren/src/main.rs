@@ -273,8 +273,7 @@ mod native {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use native::{print_panel, run_check};
 
-/// The exit code of a command this build cannot run on this system.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+/// The exit code of a command this system has no native layer for (the tray is Windows only so far).
 const NO_NATIVE_LAYER: u8 = 70;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
