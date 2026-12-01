@@ -143,9 +143,11 @@ fn wake_main() {
         return;
     };
     // SAFETY: `address` is the target object, leaked by `run` for the process's life, so the pointer
-    // is valid. `performSelectorOnMainThread:` is safe to send from any thread, and the selector runs
-    // on the main thread, where the object is used.
+    // is valid for as long as the process runs, and the reference is only used to send a message.
     let target = unsafe { &*(address as *const AnyObject) };
+    // SAFETY: `performSelectorOnMainThread:` may be sent from any thread. The selector `drain:` is
+    // one the target implements with one object argument, and it runs on the main thread, where the
+    // object's state is used. No argument object is passed.
     let _: () = unsafe {
         msg_send![target, performSelectorOnMainThread: sel!(drain:), withObject: None::<&AnyObject>, waitUntilDone: false]
     };
@@ -311,6 +313,7 @@ impl Target {
                         }
                         return;
                     }
+                    keep_visible(&item);
                     if let (Some(button), Some(picture)) = (button, picture) {
                         button.setImage(Some(&picture));
                         button.setToolTip(Some(&NSString::from_str(&tooltip)));
@@ -375,8 +378,10 @@ impl Target {
             return;
         };
         let ivars = self.ivars();
-        let state = ivars.state.borrow();
-        if let Choice::Open(url) = choose(&state.rows, index) {
+        // The state is let go before the address is handed on: the system's opener may run this
+        // thread's loop, and a command that arrives then must find the state free.
+        let choice = choose(&ivars.state.borrow().rows, index);
+        if let Choice::Open(url) = choice {
             ivars.opener.open(&url);
         }
     }
@@ -427,6 +432,7 @@ impl Target {
         let Some(item) = state.item.as_ref() else {
             return;
         };
+        keep_visible(item);
         let placement = item.button(mtm).map(|button| {
             let window = button.window();
             let has_window = window.is_some();
@@ -475,6 +481,17 @@ impl Target {
         if let Some(event) = wake {
             app.postEvent_atStart(&event, true);
         }
+    }
+}
+
+/// Makes the status item visible when AppKit holds it as not visible. AppKit takes the item's
+/// visibility from the program's defaults when it makes the item, and a person can store such a
+/// default for their own programs. Wren offers no way to hide the notice (design 5.3, 10.6), so the
+/// item is set visible when it is made and at every look at its placement. An item the system
+/// itself keeps out of view is not changed by this, and is reported as hidden (design 4.2).
+fn keep_visible(item: &NSStatusItem) {
+    if !item.isVisible() {
+        item.setVisible(true);
     }
 }
 

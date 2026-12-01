@@ -112,7 +112,8 @@ fn add_request(
         UNNotificationRequest::requestWithIdentifier_content_trigger(&identifier, &content, None);
     let added_block = RcBlock::new(move |error: *mut NSError| {
         let added = error.is_null();
-        // The settings are read again for the answer: only "authorized" counts (design 2.4).
+        // This point is reached only after the settings said "authorized", or after the person
+        // allowed the notifications at the system's question; only "authorized" counts (design 2.4).
         answer(
             &to_driver,
             answer_macos(added, MacAuthorization::Authorized),
