@@ -247,9 +247,24 @@ $pidsBefore = @()
 try {
     # The tray keeps running after this script ends. Its output goes to files, not to this step's
     # pipes: a child that holds the step's pipes keeps the job's step from ever ending.
-    $started = Start-Outside $Program @('--tray') 'tray'
+    Write-Output '  tray: starting the program with --tray'
+    $trayIn = Join-Path $Work 'tray-in.txt'
+    '' | Set-Content -LiteralPath $trayIn -Encoding ASCII
+    $trayJob = Start-Job -ScriptBlock {
+        param($exe, $dir)
+        $p = Start-Process -FilePath $exe -ArgumentList '--tray' -PassThru -WindowStyle Hidden `
+            -RedirectStandardInput (Join-Path $dir 'tray-in.txt') `
+            -RedirectStandardOutput (Join-Path $dir 'tray-out.txt') `
+            -RedirectStandardError (Join-Path $dir 'tray-err.txt')
+        $p.Id
+    } -ArgumentList $Program, $Work
+    if (-not (Wait-Job $trayJob -Timeout 60)) { throw 'starting the tray did not finish within 60 seconds' }
+    Write-Output "  tray: start returned: $(Receive-Job $trayJob)"
+    Remove-Job $trayJob -Force
     Start-Sleep -Seconds 3
+    Write-Output '  tray: listing the processes'
     $pidsBefore = @(Get-TrayProcesses | ForEach-Object { $_.ProcessId })
+    Write-Output "  tray: listed $($pidsBefore.Count)"
     Add-Result 'tray process started for the upgrade test' ($pidsBefore.Count -ge 1) "pids $($pidsBefore -join ',') (the process may exit at once on a runner with no desktop)"
 } catch {
     Add-Result 'tray process started for the upgrade test' $false $_.Exception.Message
