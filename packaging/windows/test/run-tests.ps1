@@ -226,7 +226,10 @@ try {
 Write-Output '== Tray and stop'
 $pidsBefore = @()
 try {
-    $started = Start-Process -FilePath $Program -ArgumentList '--tray' -PassThru -WindowStyle Hidden
+    # The tray keeps running after this script ends. Its output goes to files, not to this step's
+    # pipes: a child that holds the step's pipes keeps the job's step from ever ending.
+    $started = Start-Process -FilePath $Program -ArgumentList '--tray' -PassThru -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $Work 'tray-out.txt') -RedirectStandardError (Join-Path $Work 'tray-err.txt')
     Start-Sleep -Seconds 3
     $pidsBefore = @(Get-TrayProcesses | ForEach-Object { $_.ProcessId })
     Add-Result 'tray process started for the upgrade test' ($pidsBefore.Count -ge 1) "pids $($pidsBefore -join ',') (the process may exit at once on a runner with no desktop)"
