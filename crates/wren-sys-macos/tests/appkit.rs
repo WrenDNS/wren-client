@@ -294,6 +294,12 @@ mod on_macos {
         from_ui: &Receiver<Msg>,
         placed: &mut Option<IconState>,
     ) -> Result<String, String> {
+        if is_root() {
+            return Ok(
+                "SKIPPED: the will-power-off step writes a presence file, which needs a normal user"
+                    .to_owned(),
+            );
+        }
         let (dir, _files, _me, presence) = write_test_presence("power-off")?;
         post_power_off_on_main();
         // The note is taken by the main thread in its own time: a stop the note would send comes
@@ -491,12 +497,31 @@ mod on_macos {
     /// How long a stuck stand-in holds its acknowledgement: longer than `QUIT_LIMIT`.
     const STUCK_HOLD: Duration = Duration::from_secs(30);
 
+    /// Whether this test process runs as root, read from the owner of a file it makes. The tray
+    /// writes no presence file for root, so the steps that need one are for a normal user.
+    fn is_root() -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let path =
+            std::env::temp_dir().join(format!("wren-test-appkit-uid-{}", std::process::id()));
+        let uid = File::create(&path)
+            .and_then(|file| file.metadata())
+            .map(|meta| meta.uid());
+        let _ = fs::remove_file(&path);
+        matches!(uid, Ok(0))
+    }
+
     pub fn run_test() -> ExitCode {
         if let Ok(name) = std::env::var(PART_VAR) {
             return run_child(&name);
         }
         if !run_part(Part::Main) {
             return ExitCode::from(1);
+        }
+        if is_root() {
+            println!(
+                "appkit: skipped: the quit steps write a presence file, which needs a normal user"
+            );
+            return ExitCode::SUCCESS;
         }
         // A quit ends the process, so each quit runs in a child of its own.
         let acknowledged = run_quit_child(Stand::Acknowledges);
