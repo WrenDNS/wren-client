@@ -104,21 +104,33 @@ jobs:
           $lines | Set-Content -LiteralPath $wrapper -Encoding UTF8
           $p = Start-Process -FilePath 'pwsh.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $wrapper) `
             -PassThru -WindowStyle Hidden -RedirectStandardInput $in -RedirectStandardOutput $out -RedirectStandardError $err
+          $p.Id | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-pid.txt')
           Write-Output "install tests started, process $($p.Id)"
 
-      - name: Follow the install tests (limit 20 minutes)
+      - name: Follow the install tests (limit 15 minutes)
         shell: pwsh
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'install-tests-out.txt'
           $err = Join-Path $env:RUNNER_TEMP 'install-tests-err.txt'
           $done = Join-Path $env:RUNNER_TEMP 'install-tests-exit.txt'
-          $deadline = (Get-Date).AddMinutes(20)
+          $deadline = (Get-Date).AddMinutes(15)
           $shown = 0
+          $quiet = Get-Date
+          $testPid = [int](Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-pid.txt') | Select-Object -First 1)
           while (-not (Test-Path -LiteralPath $done) -and (Get-Date) -lt $deadline) {
             if (Test-Path -LiteralPath $out) {
               $all = @(Get-Content -LiteralPath $out)
+              if ($all.Count -gt $shown) { $quiet = Get-Date }
               for ($i = $shown; $i -lt $all.Count; $i++) { Write-Output $all[$i] }
               $shown = $all.Count
+            }
+            # No new line for 90 seconds: say what is running, so a stall can be read from the log.
+            if (((Get-Date) - $quiet).TotalSeconds -ge 90) {
+              $quiet = Get-Date
+              $alive = [bool](Get-Process -Id $testPid -ErrorAction SilentlyContinue)
+              Write-Output "--- quiet for 90 s; the test process $testPid is alive: $alive"
+              Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(pwsh|powershell|wren|msiexec|schtasks|conhost|taskhostw|icacls)$' } |
+                Select-Object Id, Name, SessionId, Responding, CPU | Format-Table -AutoSize | Out-String -Width 200 | Write-Output
             }
             Start-Sleep -Seconds 10
           }
