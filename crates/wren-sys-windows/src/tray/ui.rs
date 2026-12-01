@@ -275,11 +275,6 @@ pub fn message_loop() -> i32 {
     }
 }
 
-/// The window's number, for a thread that posts to it.
-pub fn window_number() -> Option<usize> {
-    with_ui(|ui| ui.window as usize)
-}
-
 /// The window procedure: the messages of this window, each mapped to one call on the state, then the
 /// system's default for the rest.
 unsafe extern "system" fn window_procedure(

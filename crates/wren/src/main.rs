@@ -274,6 +274,7 @@ mod native {
 use native::{print_panel, run_check};
 
 /// The exit code of a command this system has no native layer for (the tray is Windows only so far).
+#[cfg(not(windows))]
 const NO_NATIVE_LAYER: u8 = 70;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

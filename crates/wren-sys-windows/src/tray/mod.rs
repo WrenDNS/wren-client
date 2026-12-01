@@ -108,11 +108,11 @@ pub fn run_tray() -> u8 {
     }
     thread::spawn(move || worker::run_driver(ctx));
     if let Some(stop_event) = stop_event {
+        // The waiter runs on its own thread, so it names the window by its number (the user interface
+        // state is on the window's thread only).
         thread::spawn(move || {
             stop_event.wait_forever();
-            if let Some(window) = ui::window_number() {
-                worker::post_to_window(window, ui::WM_APP_STOP, 0, 0);
-            }
+            worker::post_to_window(window, ui::WM_APP_STOP, 0, 0);
         });
     }
     let code = ui::message_loop();
