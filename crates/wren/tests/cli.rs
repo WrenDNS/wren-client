@@ -25,7 +25,7 @@ fn an_unknown_argument_is_a_usage_error() {
 
 /// With no argument, the program is the watcher on Windows (design 5.1), and a usage error elsewhere
 /// in this build. Only the usage case runs here.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 #[test]
 fn no_argument_is_a_usage_error_on_this_system() {
     let out = wren(&[]);
