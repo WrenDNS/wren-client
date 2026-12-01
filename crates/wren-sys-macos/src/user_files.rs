@@ -85,7 +85,14 @@ pub fn open_file(
     mode: libc::mode_t,
     owner: u32,
 ) -> io::Result<File> {
-    let file = open_at(folder, file_name, flags | libc::O_NOFOLLOW, mode)?;
+    // `O_NONBLOCK` so that a pipe in place of the file fails to open at once and never holds the
+    // tray; it changes nothing for a regular file.
+    let file = open_at(
+        folder,
+        file_name,
+        flags | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        mode,
+    )?;
     let meta = file.metadata()?;
     if meta.is_file()
         && meta.nlink() == 1

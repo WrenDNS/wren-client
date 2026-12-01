@@ -154,3 +154,99 @@ fn root_gets_no_log_at_the_system_place() {
     }
     assert!(LinuxLog::system().is_none());
 }
+
+/// The `wren` folder of a state folder, made with mode 0700.
+fn wren_folder(dir: &Path) -> PathBuf {
+    let folder = dir.join("wren");
+    fs::create_dir(&folder).expect("the folder");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).expect("mode 0700");
+    folder
+}
+
+/// The length of the line `Event::Stop` makes at the test's time.
+const STOP_LINE: u64 = 26;
+
+#[test]
+fn a_write_that_ends_exactly_at_the_cap_does_not_rotate_and_one_byte_more_does() {
+    let scratch = Scratch::new("log-edge");
+    let dir = state(&scratch);
+    let folder = wren_folder(&dir);
+    fs::write(
+        folder.join("wren.log"),
+        vec![b'x'; (LOG_MAX_BYTES - STOP_LINE) as usize],
+    )
+    .expect("the old log");
+    let mut log = LinuxLog::open(&dir, effective_uid()).expect("the log opens");
+    log.write(now(), Event::Stop).expect("written");
+    assert_eq!(
+        fs::metadata(folder.join("wren.log")).expect("log").len(),
+        LOG_MAX_BYTES
+    );
+    assert!(!folder.join("wren.log.1").exists(), "no rotation yet");
+    log.write(now(), Event::Stop).expect("written");
+    assert_eq!(
+        fs::metadata(folder.join("wren.log.1"))
+            .expect("older")
+            .len(),
+        LOG_MAX_BYTES
+    );
+    assert_eq!(
+        fs::metadata(folder.join("wren.log")).expect("log").len(),
+        STOP_LINE
+    );
+}
+
+#[test]
+fn a_rotation_replaces_an_older_copy_and_a_link_of_that_name_is_replaced_not_followed() {
+    let scratch = Scratch::new("log-target");
+    let dir = state(&scratch);
+    let folder = wren_folder(&dir);
+    let victim = scratch.join("victim.txt");
+    fs::write(&victim, b"keep\n").expect("the victim");
+    symlink(&victim, folder.join("wren.log.1")).expect("the link");
+    fs::write(folder.join("wren.log"), vec![b'y'; LOG_MAX_BYTES as usize]).expect("full log");
+    let mut log = LinuxLog::open(&dir, effective_uid()).expect("the log opens");
+    log.write(now(), Event::Stop).expect("written");
+    assert_eq!(fs::read(&victim).expect("the victim"), b"keep\n".to_vec());
+    let older = fs::symlink_metadata(folder.join("wren.log.1")).expect("older");
+    assert!(older.is_file() && older.len() == LOG_MAX_BYTES);
+}
+
+#[test]
+fn a_folder_in_place_of_the_older_copy_stops_the_rotation_and_the_log_does_not_grow() {
+    let scratch = Scratch::new("log-target-dir");
+    let dir = state(&scratch);
+    let folder = wren_folder(&dir);
+    fs::create_dir(folder.join("wren.log.1")).expect("the blocking folder");
+    fs::write(folder.join("wren.log"), vec![b'z'; LOG_MAX_BYTES as usize]).expect("full log");
+    let mut log = LinuxLog::open(&dir, effective_uid()).expect("the log opens");
+    assert!(log.write(now(), Event::Stop).is_err());
+    assert_eq!(
+        fs::metadata(folder.join("wren.log")).expect("log").len(),
+        LOG_MAX_BYTES
+    );
+    assert!(folder.join("wren.log.1").is_dir());
+}
+
+#[test]
+fn a_pipe_in_place_of_the_log_is_refused_and_does_not_block() {
+    let scratch = Scratch::new("log-fifo");
+    let dir = state(&scratch);
+    let folder = wren_folder(&dir);
+    let text =
+        std::ffi::CString::new(folder.join("wren.log").to_str().expect("a path")).expect("a path");
+    // SAFETY: `text` is NUL-terminated and lives for the call.
+    assert_eq!(unsafe { libc::mkfifo(text.as_ptr(), 0o600) }, 0);
+    let opened = common::finishes_within(std::time::Duration::from_secs(10), move || {
+        LinuxLog::open(&dir, effective_uid()).is_err()
+    });
+    assert!(opened);
+}
+
+#[test]
+fn a_folder_owned_by_someone_else_is_refused() {
+    let scratch = Scratch::new("log-owner");
+    let dir = state(&scratch);
+    wren_folder(&dir);
+    assert!(LinuxLog::open(&dir, effective_uid().wrapping_add(1)).is_err());
+}
