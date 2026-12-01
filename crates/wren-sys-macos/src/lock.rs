@@ -12,7 +12,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use wren_core::ifaces::{ProcessId, ProcessInfo};
-use wren_core::instance::{LOCK_MAX_BYTES, LockResult, holder_of, lock_content};
+use wren_core::instance::{LOCK_MAX_BYTES, LockResult, holder_of, lock_content, parse_lock};
 
 use crate::fsx::{name, open_dir};
 use crate::user_files::{open_file, open_or_make_private_dir, open_user_dir};
@@ -74,9 +74,29 @@ fn try_take(
     if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
         return Err(err);
     }
-    let content = read_head(&file, LOCK_MAX_BYTES + 1);
+    let content = read_holder(&file);
     let holder = holder_of(content.as_deref(), procs, me.pid);
     Ok((LockResult::Held(holder), None))
+}
+
+/// How many times, and how long between them, a start waits for a holder that has the lock and has not
+/// yet written its identity. The holder writes within microseconds of taking the lock, so a start at
+/// the same moment must not take the empty file for an unreadable holder and run a second tray.
+const READ_TRIES: u32 = 40;
+const READ_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// The holder's content, read again while it does not parse (at most `READ_TRIES` times). The last
+/// content read is given whatever it is, and an unreadable holder is then decided by `holder_of`.
+fn read_holder(file: &File) -> Option<Vec<u8>> {
+    let mut content = read_head(file, LOCK_MAX_BYTES + 1);
+    for _ in 1..READ_TRIES {
+        if content.as_deref().and_then(parse_lock).is_some() {
+            break;
+        }
+        std::thread::sleep(READ_PAUSE);
+        content = read_head(file, LOCK_MAX_BYTES + 1);
+    }
+    content
 }
 
 /// The first `max` bytes of a file, read through its own handle from offset 0. `None` on error.

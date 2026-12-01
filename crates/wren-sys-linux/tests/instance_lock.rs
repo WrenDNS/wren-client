@@ -183,3 +183,120 @@ fn a_lock_is_released_when_its_holder_lets_go() {
     let (again, _) = take_instance_lock(&dir, effective_uid(), Some("c7"), first(), &table);
     assert_eq!(again, LockResult::Taken);
 }
+
+/// A process table in which every process is live, of this user and in this session.
+struct Everyone;
+
+impl ProcessInfo for Everyone {
+    fn is_live_same_user(&self, _id: ProcessId) -> bool {
+        true
+    }
+
+    fn same_session(&self, _pid: u32) -> Option<bool> {
+        Some(true)
+    }
+}
+
+#[test]
+fn many_starts_at_once_give_one_tray_and_the_rest_second_instances() {
+    // The holder writes its identity after it takes the lock. A second start that reads the file in
+    // between must wait for it and not take the empty file for an unreadable holder.
+    for round in 0..200_u32 {
+        let scratch = Scratch::new("lock-race");
+        let dir = runtime(&scratch);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let mut threads = Vec::new();
+        for n in 0..6_u32 {
+            let dir = dir.clone();
+            let barrier = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                let id = ProcessId {
+                    pid: 5000 + n,
+                    start: 777,
+                };
+                barrier.wait();
+                let (result, lock) =
+                    take_instance_lock(&dir, effective_uid(), Some("c8"), id, &Everyone);
+                // The lock is kept until every start has answered.
+                (result, lock)
+            }));
+        }
+        let answers: Vec<_> = threads
+            .into_iter()
+            .map(|t| t.join().expect("a start"))
+            .collect();
+        let taken = answers
+            .iter()
+            .filter(|(r, _)| *r == LockResult::Taken)
+            .count();
+        let second = answers
+            .iter()
+            .filter(|(r, _)| *r == LockResult::Held(Holder::LiveSameSession))
+            .count();
+        assert_eq!((taken, second), (1, 5), "round {round}: {answers:?}");
+    }
+}
+
+#[test]
+fn a_lock_file_left_by_a_crashed_holder_does_not_hold_anything() {
+    let scratch = Scratch::new("lock-stale");
+    let dir = runtime(&scratch);
+    let folder = dir.join("wren");
+    fs::create_dir(&folder).expect("the wren folder");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).expect("mode 0700");
+    // A longer, older content than the new one: nothing of it may stay.
+    fs::write(
+        folder.join("wren-c9.lock"),
+        b"99999 123456789012345678\nleft over\n",
+    )
+    .expect("the stale file");
+    let (result, lock) = take_instance_lock(&dir, effective_uid(), Some("c9"), me(), &Everyone);
+    assert_eq!(result, LockResult::Taken);
+    assert!(lock.is_some());
+    assert_eq!(
+        fs::read(folder.join("wren-c9.lock")).expect("the lock file"),
+        b"4312 134088516123456789\n".to_vec()
+    );
+}
+
+#[test]
+fn a_lock_file_with_a_second_link_is_refused() {
+    let scratch = Scratch::new("lock-hardlink");
+    let dir = runtime(&scratch);
+    let folder = dir.join("wren");
+    fs::create_dir(&folder).expect("the wren folder");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).expect("mode 0700");
+    let other = scratch.join("other.txt");
+    fs::write(&other, b"keep\n").expect("the other file");
+    fs::hard_link(&other, folder.join("wren-c10.lock")).expect("the hard link");
+    let (result, lock) = take_instance_lock(&dir, effective_uid(), Some("c10"), me(), &Everyone);
+    assert_eq!(result, LockResult::NoLock);
+    assert!(lock.is_none());
+    assert_eq!(
+        fs::read(&other).expect("the other file"),
+        b"keep\n".to_vec()
+    );
+}
+
+#[test]
+fn a_pipe_in_place_of_the_lock_file_gives_no_lock_and_does_not_block() {
+    let scratch = Scratch::new("lock-fifo");
+    let dir = runtime(&scratch);
+    let folder = dir.join("wren");
+    fs::create_dir(&folder).expect("the wren folder");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).expect("mode 0700");
+    make_fifo(&folder.join("wren-c11.lock"));
+    let answer = common::finishes_within(std::time::Duration::from_secs(10), move || {
+        take_instance_lock(&dir, effective_uid(), Some("c11"), me(), &Everyone).0
+    });
+    assert_eq!(answer, LockResult::NoLock);
+}
+
+/// Makes a named pipe at `path`.
+fn make_fifo(path: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let text = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("a path");
+    // SAFETY: `text` is NUL-terminated and lives for the call.
+    let rc = unsafe { libc::mkfifo(text.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo");
+}
