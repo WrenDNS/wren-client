@@ -27,7 +27,7 @@
 
     <!-- A newer release installed is a downgrade, which the package refuses by default (design
          7.1, V40). The installer's own message is used; the design gives no other text. -->
-    <MajorUpgrade />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
 
     <Media Id="1" Cabinet="wren.cab" EmbedCab="yes" />
 
@@ -62,10 +62,14 @@
                 Name="Wren"
                 Description="Wren"
                 Target="[#WrenExe]"
-                WorkingDirectory="INSTALLFOLDER"
-                KeyPath="yes">
+                WorkingDirectory="INSTALLFOLDER">
         <ShortcutProperty Key="System.AppUserModel.ID" Value="Wren.Client" />
       </Shortcut>
+      <!-- WiX 3 gives a shortcut no key path of its own, so the component's key path is a value
+           under this program's key in the machine hive (not per user). Installed and removed with
+           the shortcut; a reading, not in design section 7.1's list. -->
+      <RegistryValue Root="HKLM" Key="Software\Wren" Name="StartMenuShortcut" Type="integer"
+                     Value="1" KeyPath="yes" />
     </Component>
 
     <!--
@@ -122,44 +126,29 @@
 
     <InstallExecuteSequence>
       <!-- Install and upgrade: stop the trays before the old program goes (MajorUpgrade). -->
-      <Custom Action="SetWrenStopTraysInstall" Before="WrenStopTraysInstall"
-              Condition="NOT REMOVE AND NOT REINSTALL" />
-      <Custom Action="WrenStopTraysInstall" Before="RemoveExistingProducts"
-              Condition="NOT REMOVE AND NOT REINSTALL" />
+      <Custom Action="SetWrenStopTraysInstall" Before="WrenStopTraysInstall">NOT REMOVE AND NOT REINSTALL</Custom>
+      <Custom Action="WrenStopTraysInstall" Before="RemoveExistingProducts">NOT REMOVE AND NOT REINSTALL</Custom>
 
       <!-- Install and upgrade: the task after the files, then one start of it. -->
-      <Custom Action="SetWrenRegisterTask" Before="WrenRegisterTask"
-              Condition="NOT REMOVE AND NOT REINSTALL" />
-      <Custom Action="WrenRegisterTask" After="InstallFiles"
-              Condition="NOT REMOVE AND NOT REINSTALL" />
+      <Custom Action="SetWrenRegisterTask" Before="WrenRegisterTask">NOT REMOVE AND NOT REINSTALL</Custom>
+      <Custom Action="WrenRegisterTask" After="InstallFiles">NOT REMOVE AND NOT REINSTALL</Custom>
 
-      <Custom Action="SetWrenStopTraysRollback" Before="WrenStopTraysRollback"
-              Condition="NOT REMOVE AND NOT REINSTALL" />
-      <Custom Action="WrenStartTask" After="WrenRegisterTask"
-              Condition="NOT REMOVE AND NOT REINSTALL" />
-      <Custom Action="SetWrenStartTask" Before="WrenStartTask"
-              Condition="NOT REMOVE AND NOT REINSTALL" />
-      <Custom Action="WrenStopTraysRollback" After="WrenStartTask"
-              Condition="NOT REMOVE AND NOT REINSTALL" />
+      <Custom Action="SetWrenStopTraysRollback" Before="WrenStopTraysRollback">NOT REMOVE AND NOT REINSTALL</Custom>
+      <Custom Action="WrenStartTask" After="WrenRegisterTask">NOT REMOVE AND NOT REINSTALL</Custom>
+      <Custom Action="SetWrenStartTask" Before="WrenStartTask">NOT REMOVE AND NOT REINSTALL</Custom>
+      <Custom Action="WrenStopTraysRollback" After="WrenStartTask">NOT REMOVE AND NOT REINSTALL</Custom>
 
-      <Custom Action="WrenRollbackRegisterTask" After="WrenRegisterTask"
-              Condition="NOT REMOVE AND NOT REINSTALL AND NOT Installed" />
+      <Custom Action="WrenRollbackRegisterTask" After="WrenRegisterTask">NOT REMOVE AND NOT REINSTALL AND NOT Installed</Custom>
 
       <!-- Uninstall: stop the trays before the files go, then remove the task. -->
-      <Custom Action="SetWrenStopTraysRemove" Before="WrenStopTraysRemove"
-              Condition="REMOVE=&quot;ALL&quot; AND NOT REINSTALL" />
-      <Custom Action="WrenStopTraysRemove" Before="RemoveFiles"
-              Condition="REMOVE=&quot;ALL&quot; AND NOT REINSTALL" />
+      <Custom Action="SetWrenStopTraysRemove" Before="WrenStopTraysRemove">REMOVE="ALL" AND NOT REINSTALL</Custom>
+      <Custom Action="WrenStopTraysRemove" Before="RemoveFiles">REMOVE="ALL" AND NOT REINSTALL</Custom>
 
-      <Custom Action="SetWrenRemoveTask" Before="WrenRemoveTask"
-              Condition="REMOVE=&quot;ALL&quot; AND NOT REINSTALL" />
-      <Custom Action="WrenRemoveTask" After="RemoveFiles"
-              Condition="REMOVE=&quot;ALL&quot; AND NOT REINSTALL" />
+      <Custom Action="SetWrenRemoveTask" Before="WrenRemoveTask">REMOVE="ALL" AND NOT REINSTALL</Custom>
+      <Custom Action="WrenRemoveTask" After="RemoveFiles">REMOVE="ALL" AND NOT REINSTALL</Custom>
 
-      <Custom Action="SetWrenRollbackRemoveTask" Before="WrenRemoveTask"
-              Condition="REMOVE=&quot;ALL&quot; AND NOT REINSTALL" />
-      <Custom Action="WrenRollbackRemoveTask" After="WrenRemoveTask"
-              Condition="REMOVE=&quot;ALL&quot; AND NOT REINSTALL" />
+      <Custom Action="SetWrenRollbackRemoveTask" Before="WrenRemoveTask">REMOVE="ALL" AND NOT REINSTALL</Custom>
+      <Custom Action="WrenRollbackRemoveTask" After="WrenRemoveTask">REMOVE="ALL" AND NOT REINSTALL</Custom>
     </InstallExecuteSequence>
 
   </Product>
