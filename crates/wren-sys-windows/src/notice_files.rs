@@ -1111,15 +1111,22 @@ mod tests {
                 "other"
             }
         };
+        let rid = |sid: &[u8]| {
+            sid.get(sid.len().saturating_sub(4)..)
+                .and_then(|tail| <[u8; 4]>::try_from(tail).ok())
+                .map(u32::from_le_bytes)
+        };
         let entries = security.dacl.as_deref().and_then(parse).map(|list| {
             list.iter()
                 .map(|e| {
                     format!(
-                        "{:?}/{}/{:x}/{}",
+                        "{:?}/{}/{:x}/{}/{:?}/{}",
                         e.kind,
                         e.inherit_only,
                         e.mask,
-                        tag(&e.sid)
+                        tag(&e.sid),
+                        rid(&e.sid),
+                        e.sid.len()
                     )
                 })
                 .collect::<Vec<_>>()
