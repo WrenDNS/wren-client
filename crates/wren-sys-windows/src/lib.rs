@@ -7,6 +7,14 @@
 
 #![cfg(target_os = "windows")]
 
+// The test hooks (the `test-hooks` feature: test folders and names from the environment, the injected
+// owner, the recording launcher, the test window messages) are for debug builds only. A release build
+// with the feature does not compile, so no released program can have them, whatever its build asked for.
+#[cfg(all(feature = "test-hooks", not(debug_assertions)))]
+compile_error!(
+    "the test-hooks feature is for debug builds only: a release build must not have the test hooks"
+);
+
 mod acl;
 pub mod console;
 mod fsx;
