@@ -6,6 +6,8 @@
 pub mod clock;
 pub mod explain_url;
 pub mod ifaces;
+pub mod instance;
+pub mod log;
 pub mod panel;
 pub mod parts;
 pub mod status;
