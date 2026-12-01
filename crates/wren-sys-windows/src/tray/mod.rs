@@ -49,13 +49,15 @@ pub fn run_tray() -> u8 {
         Ok(config) => config,
         Err(_) => return EXIT_REFUSED,
     };
+    // Before the second-instance step: a panic in any step of this process logs one line and ends it
+    // with the panic code (design 3.2, 10.2), not with the default hook's message and Rust's code 101.
+    panic::install(config.log.clone());
     let (lock, _instance) = take_named(&config.instance_name);
     if start_for(lock) == Start::SecondInstance {
         // A second instance changes nothing (design 5.2): it only asks the running tray to show the notice.
         let _ = ui::post_show_notice(&config.window_class, &config.show_message);
         return 0;
     }
-    panic::install(config.log.clone());
     if config.product {
         set_application_id();
     }

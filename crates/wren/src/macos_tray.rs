@@ -158,6 +158,9 @@ pub fn run() -> ExitCode {
         Ok(config) => config,
         Err(_) => return ExitCode::from(EXIT_REFUSED),
     };
+    // Before the second-instance step: a panic in any step of this process logs one line and ends it
+    // (design 10.2), not with the default hook's message.
+    install_panic_hook(config.log.clone());
     let Some(me) = MacosProcessInfo.own_id() else {
         return ExitCode::from(EXIT_FAILED);
     };
@@ -166,7 +169,6 @@ pub fn run() -> ExitCode {
         second_instance(&config);
         return ExitCode::SUCCESS;
     }
-    install_panic_hook(config.log.clone());
     // Without the stop signals a stop is not clean, and the presence file goes stale (design 5.3). The
     // tray runs anyway: an error never ends it.
     let _ = stop::install();
