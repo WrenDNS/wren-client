@@ -120,7 +120,7 @@ const COMPARED: u32 =
 
 /// The parts `what` of a kernel object's security as security descriptor text, read from the live
 /// object. `None` when the system does not give them.
-fn security_text(handle: HANDLE, what: u32) -> Option<String> {
+pub(crate) fn security_text(handle: HANDLE, what: u32) -> Option<String> {
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: the handle is live for the call. The descriptor is written by the call with memory the
     // system allocates, freed once below.
