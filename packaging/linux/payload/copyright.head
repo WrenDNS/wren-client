@@ -1,0 +1,5 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Wren
+Files: *
+Copyright: the Wren contributors
+License: AGPL-3.0-or-later

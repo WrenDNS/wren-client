@@ -5,3 +5,4 @@ target/
 Thumbs.db
 .superpowers/
 __pycache__/
+dist/

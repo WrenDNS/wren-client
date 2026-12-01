@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Wren
+Comment=Shows the WrenXDR monitoring notice on this computer.
+Exec=/usr/bin/wren
+Icon=wren
+Terminal=false
+X-GNOME-Autostart-enabled=true
