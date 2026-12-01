@@ -54,7 +54,30 @@ pub enum Event {
     StopNameNotOurs,
 }
 
+/// The most bytes a code or a word of an event may hold.
+const WORD_MAX_BYTES: usize = 40;
+
+/// Whether `word` is a plain code: 1 to `WORD_MAX_BYTES` of ASCII letters, digits, dots, dashes and
+/// underscores. No space, control character, separator or non-ASCII byte, so a word can never end the
+/// line, forge another, or carry a path.
+fn plain_word(word: &str) -> bool {
+    (1..=WORD_MAX_BYTES).contains(&word.len())
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 impl Event {
+    /// Whether every code or word the event carries is a plain code. The set of events is closed, but
+    /// a code is a `&'static str` that a caller names, so the rule is checked and not assumed.
+    fn words_are_plain(self) -> bool {
+        match self {
+            Self::Start { version, system } => plain_word(version) && plain_word(system),
+            Self::Untrusted(code) | Self::PresenceFailed(code) => plain_word(code),
+            _ => true,
+        }
+    }
+
     /// The words of the event after the time, one line's worth, with no line feed.
     fn words(self) -> String {
         match self {
@@ -83,6 +106,9 @@ pub fn may_log(euid: u32, elevated: bool) -> bool {
 /// event words, one line feed. `None` when the time cannot be written, or the line would be longer
 /// than `LINE_MAX_BYTES` (which never happens for the closed set of events, and is checked anyway).
 pub fn line(time: UtcTime, event: Event) -> Option<String> {
+    if !event.words_are_plain() {
+        return None;
+    }
     let stamp = utc_text(time)?;
     let text = format!("{stamp} {}\n", event.words());
     (text.len() <= LINE_MAX_BYTES).then_some(text)
@@ -144,6 +170,40 @@ mod tests {
             assert!(text.ends_with('\n'), "{event:?}");
             assert_eq!(text.matches('\n').count(), 1, "{event:?}");
             assert!(text.len() <= LINE_MAX_BYTES, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn a_word_that_is_not_a_plain_code_gives_no_line() {
+        let time = UtcTime::EPOCH;
+        let bad = [
+            "status.owner\nforged line",
+            "a b",
+            "x\u{1b}[31m",
+            "tab\there",
+            "nul\0",
+            "caf\u{e9}",
+            "",
+            "C:\\Users\\name",
+            "/home/name",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ];
+        for code in bad {
+            assert_eq!(line(time, Event::Untrusted(code)), None, "{code:?}");
+            assert_eq!(line(time, Event::PresenceFailed(code)), None, "{code:?}");
+            let start = Event::Start {
+                version: code,
+                system: "linux",
+            };
+            assert_eq!(line(time, start), None, "{code:?}");
+            let start = Event::Start {
+                version: "0.0.0",
+                system: code,
+            };
+            assert_eq!(line(time, start), None, "{code:?}");
+        }
+        for code in ["status.owner", "presence-rename", "0.0.0-dev.1", "a_b"] {
+            assert!(line(time, Event::Untrusted(code)).is_some(), "{code:?}");
         }
     }
 
