@@ -462,3 +462,66 @@ fn a_junction_in_place_of_the_presence_file_is_never_written_through() {
         "no temporary file is left"
     );
 }
+
+#[test]
+fn links_swapped_in_during_many_writes_reads_and_deletes_never_reach_their_target() {
+    // A second thread of the same user keeps putting a hard link to another file under the presence
+    // file's name and under the temporary file's name, while this thread writes, reads and deletes. The
+    // other file must keep its bytes, and its folder must get nothing (design 4.2, 11.2).
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let scratch = Scratch::new("presence-race");
+    let files = files_in(scratch.path());
+    let me = WindowsProcessInfo.own_id().expect("this process has facts");
+    let bytes = presence_json(me.pid, me.start, NOW_TEXT);
+    files.write_presence(&bytes).expect("the first write");
+    let wren = wren_of(scratch.path());
+    let elsewhere = scratch.join("elsewhere");
+    fs::create_dir(&elsewhere).expect("the other folder is made");
+    let victim = elsewhere.join("victim.json");
+    // The other file names this process, so a delete that followed a link would remove it.
+    fs::write(&victim, &bytes).expect("the other file is made");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let swapper = {
+        let stop = Arc::clone(&stop);
+        let presence = wren.join(PRESENCE_NAME);
+        let temp = wren.join(wren_core_temp_name());
+        let victim = victim.clone();
+        std::thread::spawn(move || {
+            let mut planted = 0_u32;
+            while !stop.load(Ordering::SeqCst) {
+                let _ = fs::remove_file(&presence);
+                if fs::hard_link(&victim, &presence).is_ok() {
+                    planted += 1;
+                }
+                if fs::hard_link(&victim, &temp).is_ok() {
+                    planted += 1;
+                }
+            }
+            planted
+        })
+    };
+    let started = Instant::now();
+    let mut rounds = 0_u32;
+    while started.elapsed() < Duration::from_millis(1500) {
+        let _ = files.write_presence(&bytes);
+        let _ = files.read_presence();
+        let _ = files.delete_own_presence(me);
+        let _ = files.can_write_presence();
+        rounds += 1;
+    }
+    stop.store(true, Ordering::SeqCst);
+    let planted = swapper.join().expect("the second thread ends");
+    assert!(
+        rounds > 10 && planted > 10,
+        "{rounds} rounds, {planted} links"
+    );
+    assert_eq!(
+        fs::read(&victim).expect("the other file is still there"),
+        bytes,
+        "the other file keeps its bytes"
+    );
+    assert_eq!(names_in(&elsewhere), ["victim.json"]);
+}

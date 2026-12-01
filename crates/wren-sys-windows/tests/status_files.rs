@@ -224,3 +224,63 @@ fn a_plain_parent_folder_whose_access_list_denies_every_read_right_is_not_report
     assert!(deny_everyone_on_link(&parent, None), "the entry is removed");
     assert!(!seen, "a folder is not a link, whatever its access list");
 }
+
+#[test]
+fn a_folder_and_a_junction_swapped_during_many_reads_are_never_a_good_read_and_never_a_wait() {
+    // A second thread of the same user swaps the status folder with a junction to another folder that
+    // holds a status file, again and again. No read is a good read (the user owns all of it), none
+    // panics, and each one answers well inside the deadline (design 4.1, 11.2).
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+    let scratch = Scratch::new("status-race");
+    let folder = scratch.join("HomeXDR").join("public");
+    let other = scratch.join("other");
+    let aside = scratch.join("HomeXDR").join("aside");
+    for made in [&folder, &other] {
+        fs::create_dir_all(made).expect("a folder is made");
+        fs::write(made.join(STATUS_NAME), status_bytes(NOW_TEXT, "running"))
+            .expect("a status file is made");
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let swapper = {
+        let stop = Arc::clone(&stop);
+        let folder = folder.clone();
+        std::thread::spawn(move || {
+            let mut swaps = 0_u32;
+            while !stop.load(Ordering::SeqCst) {
+                if fs::rename(&folder, &aside).is_ok() {
+                    make_junction(&folder, &other);
+                    let _ = fs::remove_dir(&folder);
+                    let _ = fs::rename(&aside, &folder);
+                    swaps += 1;
+                }
+            }
+            swaps
+        })
+    };
+    let files = files_at(folder);
+    let started = Instant::now();
+    let mut slowest = Duration::ZERO;
+    let mut reads = 0_u32;
+    while started.elapsed() < Duration::from_millis(1500) {
+        let one = Instant::now();
+        let outcome = outcome(&files);
+        slowest = slowest.max(one.elapsed());
+        reads += 1;
+        assert!(
+            matches!(
+                outcome,
+                Outcome::NotFound | Outcome::Untrusted(_) | Outcome::ReadError
+            ),
+            "a read of a user's own files was good"
+        );
+    }
+    stop.store(true, Ordering::SeqCst);
+    let swaps = swapper.join().expect("the second thread ends");
+    assert!(reads > 10 && swaps > 2, "{reads} reads, {swaps} swaps");
+    assert!(
+        slowest < Duration::from_secs(2),
+        "the slowest read: {slowest:?}"
+    );
+}
