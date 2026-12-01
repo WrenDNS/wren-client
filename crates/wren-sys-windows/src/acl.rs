@@ -566,4 +566,45 @@ mod tests {
         assert!(!writer_is_trusted(&longer));
         assert!(!owner_is_trusted(&longer));
     }
+
+    #[test]
+    fn a_sid_that_only_looks_like_a_trusted_one_is_not_trusted_as_owner_or_as_writer() {
+        let mut other_installer = trusted_installer_sid();
+        let last = other_installer.len() - 1;
+        other_installer[last] ^= 1;
+        let look_alikes = [
+            sid_of(&[18, 0]),            // SYSTEM's number with one more part
+            sid_of(&[32]),               // the built-in domain itself
+            sid_of(&[32, 544, 0]),       // Administrators with one more part
+            sid_of(&[32, 545]),          // Users
+            sid_of(&[32, 547]),          // Power Users
+            sid_of(&[21, 1, 2, 3, 544]), // an account of a domain whose last part is 544
+            sid_of(&[21, 1, 2, 3, 500]), // the built-in administrator account: a user, not the group
+            sid_of(&[21, 1, 2, 3, 512]), // the administrators of a domain
+            sid_of(&[19]),               // the local service
+            sid_of(&[20]),               // the network service
+            sid_of(&[80, 956_008_885, 3_418_522_649, 1_831_038_044, 1_853_292_631]), // the installer, cut
+            other_installer,                                        // another service
+            vec![1, 1, 0, 0, 0, 0, 0, 1, 18, 0, 0, 0],              // 18 under another authority
+            vec![1, 2, 0, 0, 0, 0, 0, 1, 32, 0, 0, 0, 32, 2, 0, 0], // 32-544 under another authority
+            vec![1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0],               // the creator owner
+            vec![1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0],               // the owner rights
+            vec![1, 1, 0, 0, 0, 0, 0, 16, 0, 0x40, 0, 0],           // the system integrity label
+            vec![1, 0, 0, 0, 0, 0, 0, 5],                           // the authority with no parts
+        ];
+        let good = acl(&[ace(0x00, 0, 0x001f_01ff, &system_sid())]);
+        for sid in &look_alikes {
+            assert!(!owner_is_trusted(sid), "{sid:?} as owner");
+            assert!(!writer_is_trusted(sid), "{sid:?} as writer");
+            assert!(!holder_passes(sid, Some(&good)), "{sid:?} owns a good list");
+            for ace_type in ALLOWED_TYPES {
+                let list = if OBJECT_TYPES.contains(&ace_type) {
+                    acl(&[object_ace(ace_type, 0, 0x2, 0, sid)])
+                } else {
+                    acl(&[ace(ace_type, 0, 0x2, sid)])
+                };
+                assert!(!passes(&list), "{sid:?} writes by type {ace_type:#x}");
+            }
+        }
+    }
 }
