@@ -56,7 +56,6 @@ $Work = Join-Path $env:RUNNER_TEMP 'wren-install-tests'
 New-Item -ItemType Directory -Path $Work -Force | Out-Null
 $TraceFile = Join-Path $env:RUNNER_TEMP 'install-tests-trace.txt'
 function Write-Trace([string]$Text) { Add-Content -LiteralPath $TraceFile -Value ("{0} {1}" -f (Get-Date -Format 'HH:mm:ss.fff'), $Text) }
-Register-EngineEvent -SourceIdentifier PowerShell.Exiting -MessageData $TraceFile -Action { Add-Content -LiteralPath $Event.MessageData -Value ("{0} PowerShell.Exiting" -f (Get-Date -Format 'HH:mm:ss.fff')) } | Out-Null
 Write-Trace 'test started'
 $script:Results = New-Object System.Collections.Generic.List[object]
 
@@ -294,12 +293,25 @@ $script:AccountPassword += 'a1!'
 try {
     Remove-LocalUser -Name $script:Account -ErrorAction SilentlyContinue
     New-LocalUser -Name $script:Account -Password (ConvertTo-SecureString $script:AccountPassword -AsPlainText -Force) -PasswordNeverExpires -AccountNeverExpires | Out-Null
-    # A task of the account needs the right to log on as a batch job; the group Performance Log Users
-    # holds it by default and gives no administrator right, so the account stays a standard user.
-    $net = Start-Outside 'net.exe' @('localgroup', 'Performance Log Users', $script:Account, '/add') 'net-localgroup'
-    if (-not $net.WaitForExit(60000)) { try { $net.Kill() } catch { } }
+    # A task of the account needs the right to log on as a batch job, which a standard account does
+    # not hold by default (the logon of a first try failed with 0xC000015B). The right is added to
+    # this throwaway runner's local policy for this account only; the account gets no other right.
+    New-Item -ItemType Directory -Path $StdRoot -Force | Out-Null
+    $sid = (New-Object System.Security.Principal.NTAccount($script:Account)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+    $inf = Join-Path $StdRoot 'rights.inf'
+    $sdb = Join-Path $StdRoot 'rights.sdb'
+    $p1 = Start-Outside 'secedit.exe' @('/export', '/cfg', $inf, '/areas', 'USER_RIGHTS', '/quiet') 'secedit-export'
+    if (-not $p1.WaitForExit(120000)) { try { $p1.Kill() } catch { } }
+    $text = @(Get-Content -LiteralPath $inf -Encoding Unicode)
+    $found = $false
+    $text = @($text | ForEach-Object { if ($_ -match '^SeBatchLogonRight\s*=') { $found = $true; "$_,*$sid" } else { $_ } })
+    if (-not $found) { $text = @($text | ForEach-Object { $_; if ($_ -match '^\[Privilege Rights\]') { "SeBatchLogonRight = *$sid" } }) }
+    $text | Set-Content -LiteralPath $inf -Encoding Unicode
+    $p2 = Start-Outside 'secedit.exe' @('/configure', '/db', $sdb, '/cfg', $inf, '/areas', 'USER_RIGHTS', '/quiet') 'secedit-configure'
+    if (-not $p2.WaitForExit(120000)) { try { $p2.Kill() } catch { } }
+    Write-Host "   secedit export exit $($p1.ExitCode), configure exit $($p2.ExitCode)"
     $script:AccountMade = $true
-    Add-Result 'throwaway standard account' $true "local account $($script:Account), member of Users and Performance Log Users (batch logon right), no administrator right"
+    Add-Result 'throwaway standard account' $true "local account $($script:Account), member of Users only, with the batch logon right (a policy line for this account)"
 } catch {
     Add-Result 'throwaway standard account' $false $_.Exception.Message
 }

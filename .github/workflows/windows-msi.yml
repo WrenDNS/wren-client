@@ -80,99 +80,24 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "build of $version failed" }
           }
 
-      # The install tests (design 7.1 and 11.4) run detached: the step that starts them returns at once,
-      # and the next step follows their output file, with a limit. A process that a step leaves
-      # running holds that step's handles on the runner, so the tests never share this step's handles.
-      - name: Start the install tests (detached)
+      # The install tests (design 7.1, 11.3 check 7 and 11.4) run in this step, in the foreground: a
+      # process detached from a step is ended by the runner a few seconds after the step that started
+      # it. Every process the tests start has its own input and output files and a time limit, so
+      # none holds this step's handles.
+      - name: Run the install tests
         shell: pwsh
+        timeout-minutes: 20
         run: |
-          $out = Join-Path $env:RUNNER_TEMP 'install-tests-out.txt'
-          $err = Join-Path $env:RUNNER_TEMP 'install-tests-err.txt'
-          $in = Join-Path $env:RUNNER_TEMP 'install-tests-in.txt'
-          $done = Join-Path $env:RUNNER_TEMP 'install-tests-exit.txt'
-          '' | Set-Content -LiteralPath $in -Encoding ASCII
-          Remove-Item -LiteralPath $done -ErrorAction SilentlyContinue
           $out_msi = Join-Path $env:RUNNER_TEMP 'msi'
-          $program = (Resolve-Path 'target\release\wren.exe').Path
+          $program = (Resolve-Path 'target/release/wren.exe').Path
           $hash = (Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash
-          $script = (Resolve-Path 'packaging\windows\test\run-tests.ps1').Path
-          $wrapper = Join-Path $env:RUNNER_TEMP 'run-install-tests.ps1'
-          $lines = @(
-            "& '$script' -MsiA '$(Join-Path $out_msi "wren-$env:WREN_MSI_VERSION_A.msi")' -MsiB '$(Join-Path $out_msi "wren-$env:WREN_MSI_VERSION_B.msi")' -ProgramSha256 '$hash' -Manufacturer '$env:WREN_MSI_TEST_PUBLISHER' -VersionA '$env:WREN_MSI_VERSION_A' -VersionB '$env:WREN_MSI_VERSION_B'",
-            "Set-Content -LiteralPath '$done' -Value `$LASTEXITCODE"
-          )
-          $lines | Set-Content -LiteralPath $wrapper -Encoding UTF8
-          $p = Start-Process -FilePath 'pwsh.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $wrapper) `
-            -PassThru -WindowStyle Hidden -RedirectStandardInput $in -RedirectStandardOutput $out -RedirectStandardError $err
-          $p.Id | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-pid.txt')
-          # A canary started the same way, to tell a stop of the runner's own from a stop by the test.
-          $canaryFile = Join-Path $env:RUNNER_TEMP 'install-tests-canary.txt'
-          $canaryCmd = "while (`$true) { Set-Content -LiteralPath '$canaryFile' -Value (Get-Date -Format 'HH:mm:ss.fff'); Start-Sleep -Seconds 1 }"
-          $c = Start-Process -FilePath 'pwsh.exe' -ArgumentList @('-NoProfile', '-Command', $canaryCmd) -PassThru -WindowStyle Hidden `
-            -RedirectStandardInput $in -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'canary-out.txt') -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'canary-err.txt')
-          $c.Id | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-canary-pid.txt')
-          Write-Output "install tests started, process $($p.Id)"
-
-      - name: Follow the install tests (limit 15 minutes)
-        shell: pwsh
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP 'install-tests-out.txt'
-          $err = Join-Path $env:RUNNER_TEMP 'install-tests-err.txt'
-          $done = Join-Path $env:RUNNER_TEMP 'install-tests-exit.txt'
-          $deadline = (Get-Date).AddMinutes(15)
-          $shown = 0
-          $quiet = Get-Date
-          $testPid = [int](Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-pid.txt') | Select-Object -First 1)
-          while (-not (Test-Path -LiteralPath $done) -and (Get-Date) -lt $deadline) {
-            if (Test-Path -LiteralPath $out) {
-              $all = @(Get-Content -LiteralPath $out)
-              if ($all.Count -gt $shown) { $quiet = Get-Date }
-              for ($i = $shown; $i -lt $all.Count; $i++) { Write-Output $all[$i] }
-              $shown = $all.Count
-            }
-            # No new line for 45 seconds: say what is running, so a stall can be read from the log.
-            if (((Get-Date) - $quiet).TotalSeconds -ge 45) {
-              $quiet = Get-Date
-              $alive = [bool](Get-Process -Id $testPid -ErrorAction SilentlyContinue)
-              Write-Output "--- quiet for 45 s; the test process $testPid is alive: $alive"
-              if (-not $alive -and -not (Test-Path -LiteralPath $done)) {
-                # The test process ended without writing its exit file: it was ended from outside.
-                Write-Output '--- the test process is gone without an exit file; the event log since the start of the tests:'
-                $since = (Get-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-pid.txt')).LastWriteTime
-                foreach ($log in @('Application', 'System')) {
-                  try {
-                    Get-WinEvent -FilterHashtable @{ LogName = $log; StartTime = $since } -MaxEvents 400 -ErrorAction Stop |
-                      Where-Object { $_.Id -in @(1000, 1001, 1002, 1026, 4688, 4689, 4624, 4634, 4647, 4648, 7036, 7045, 6005, 6006, 1074, 1076) -or $_.Level -le 3 } |
-                      Where-Object { $_.Id -ne 4688 -and $_.Id -ne 4689 -or $_.Message -match 'pwsh|powershell|schtasks|wren' } |
-                      Select-Object -First 40 | ForEach-Object { Write-Output ("{0} [{1}] {2} {3}: {4}" -f $_.TimeCreated.ToString('HH:mm:ss'), $log, $_.Id, $_.ProviderName, (($_.Message -split "`r?`n" | Select-Object -First 4) -join ' | ')) }
-                  } catch { Write-Output "event log $log : $($_.Exception.Message)" }
-                }
-                $cp = [int](Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-canary-pid.txt'))
-                Write-Output ("--- canary {0} alive: {1}; its last time stamp {2}; now {3}" -f $cp, [bool](Get-Process -Id $cp -ErrorAction SilentlyContinue), (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-canary.txt') -ErrorAction SilentlyContinue), (Get-Date -Format 'HH:mm:ss.fff'))
-                Write-Output '--- trace file of the test:'
-                Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-trace.txt') -ErrorAction SilentlyContinue | Select-Object -Last 15 | Write-Output
-                Write-Output '--- failed logons and ended test processes:'
-                try {
-                  Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4625, 4689; StartTime = $since } -MaxEvents 200 -ErrorAction Stop |
-                    Where-Object { $_.Id -eq 4625 -or $_.Message -match 'pwsh|schtasks' } | Select-Object -First 8 |
-                    ForEach-Object { Write-Output ("{0} {1}: {2}" -f $_.TimeCreated.ToString('HH:mm:ss'), $_.Id, (($_.Message -split "`r?`n" | Where-Object { $_ -match 'Logon Type|Failure Reason|Status|Account Name|Process Name|Exit' } | ForEach-Object { $_.Trim() }) -join ' | ')) }
-                } catch { Write-Output "security log: $($_.Exception.Message)" }
-                break
-              }
-              Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(pwsh|powershell|wren|msiexec|schtasks|conhost|taskhostw|icacls)$' } |
-                Select-Object Id, Name, SessionId, Responding, CPU | Format-Table -AutoSize | Out-String -Width 200 | Write-Output
-            }
-            Start-Sleep -Seconds 10
-          }
-          if (Test-Path -LiteralPath $out) {
-            $all = @(Get-Content -LiteralPath $out)
-            for ($i = $shown; $i -lt $all.Count; $i++) { Write-Output $all[$i] }
-          }
-          if (Test-Path -LiteralPath $err) { Write-Output '--- error stream ---'; Get-Content -LiteralPath $err | Write-Output }
-          if (-not (Test-Path -LiteralPath $done)) { throw 'the install tests did not finish within the limit' }
-          $code = [int](Get-Content -LiteralPath $done | Select-Object -First 1)
-          Write-Output "install tests exit code $code"
-          if ($code -ne 0) { throw 'install tests failed' }
+          $script = (Resolve-Path 'packaging/windows/test/run-tests.ps1').Path
+          & $script `
+            -MsiA (Join-Path $out_msi "wren-$env:WREN_MSI_VERSION_A.msi") `
+            -MsiB (Join-Path $out_msi "wren-$env:WREN_MSI_VERSION_B.msi") `
+            -ProgramSha256 $hash -Manufacturer $env:WREN_MSI_TEST_PUBLISHER `
+            -VersionA $env:WREN_MSI_VERSION_A -VersionB $env:WREN_MSI_VERSION_B
+          if ($LASTEXITCODE -ne 0) { throw 'install tests failed' }
 
       # Ends whatever the tests left running (a tray, a watcher), so that no process of the test
       # holds the job open. The installer's own uninstall is the test's job, not this step's.
