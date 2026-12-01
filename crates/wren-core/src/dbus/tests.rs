@@ -482,3 +482,41 @@ fn a_double_that_is_not_a_number_round_trips_as_the_same_bytes() {
     let back = Message::decode(&bytes).expect("decodes");
     assert_eq!(back.encode().expect("encodes again"), bytes);
 }
+
+/// The padding after the header fields (to the start of the body) is checked like every other.
+#[test]
+fn padding_after_the_header_fields_must_be_zero() {
+    let mut gaps = 0;
+    for count in 1..=8 {
+        let sig = "y".repeat(count);
+        let good = frame(signal_fields(&sig), &vec![1u8; count]);
+        assert!(Message::decode(&good).is_ok(), "{count} bytes of body");
+        let fields_len = usize::try_from(u32::from_le_bytes(good[12..16].try_into().expect("4")))
+            .expect("a length");
+        let end = 16 + fields_len;
+        if end % 8 != 0 {
+            gaps += 1;
+            let mut bad = good.clone();
+            bad[end] = 1;
+            assert_eq!(Message::decode(&bad), Err(Error::Padding), "{count}");
+        }
+    }
+    assert!(gaps > 0, "some signature length leaves a gap to pad");
+}
+
+/// An empty array still has the padding to its first element, and it must be zero.
+#[test]
+fn the_padding_of_an_empty_array_is_there_and_must_be_zero() {
+    let good = frame(signal_fields("ax"), &[0; 8]);
+    assert_eq!(
+        Message::decode(&good).expect("decodes").body,
+        vec![Value::array("x", Vec::new()).expect("an array")]
+    );
+    let mut bad = good.clone();
+    let last = bad.len() - 4;
+    bad[last] = 1;
+    assert_eq!(Message::decode(&bad), Err(Error::Padding));
+    // Without the padding the frame is short: the length of the body does not hold the array.
+    let short = frame(signal_fields("ax"), &[0; 4]);
+    assert!(Message::decode(&short).is_err());
+}
