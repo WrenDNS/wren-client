@@ -245,27 +245,18 @@ try {
 Write-Output '== Tray and stop'
 $pidsBefore = @()
 try {
-    # The tray keeps running after this script ends. Its output goes to files, not to this step's
-    # pipes: a child that holds the step's pipes keeps the job's step from ever ending.
-    Write-Output '  tray: starting the program with --tray'
-    $trayIn = Join-Path $Work 'tray-in.txt'
-    '' | Set-Content -LiteralPath $trayIn -Encoding ASCII
-    $trayJob = Start-Job -ScriptBlock {
-        param($exe, $dir)
-        $p = Start-Process -FilePath $exe -ArgumentList '--tray' -PassThru -WindowStyle Hidden `
-            -RedirectStandardInput (Join-Path $dir 'tray-in.txt') `
-            -RedirectStandardOutput (Join-Path $dir 'tray-out.txt') `
-            -RedirectStandardError (Join-Path $dir 'tray-err.txt')
-        $p.Id
-    } -ArgumentList $Program, $Work
-    if (-not (Wait-Job $trayJob -Timeout 60)) { throw 'starting the tray did not finish within 60 seconds' }
-    Write-Output "  tray: start returned: $(Receive-Job $trayJob)"
-    Remove-Job $trayJob -Force
-    Start-Sleep -Seconds 3
-    Write-Output '  tray: listing the processes'
-    $pidsBefore = @(Get-TrayProcesses | ForEach-Object { $_.ProcessId })
-    Write-Output "  tray: listed $($pidsBefore.Count)"
-    Add-Result 'tray process started for the upgrade test' ($pidsBefore.Count -ge 1) "pids $($pidsBefore -join ',') (the process may exit at once on a runner with no desktop)"
+    # The test starts no tray itself: starting a program from this step held the step on the runner.
+    # The installer's own task started a watcher, which starts the tray in each signed-in session.
+    # The test waits up to 60 seconds for that tray to appear, then upgrades over it.
+    Write-Output '  tray: waiting up to 60 seconds for the task to start a tray'
+    $deadline = (Get-Date).AddSeconds(60)
+    while ($true) {
+        $pidsBefore = @(Get-TrayProcesses | ForEach-Object { $_.ProcessId })
+        if ($pidsBefore.Count -gt 0 -or (Get-Date) -gt $deadline) { break }
+        Start-Sleep -Seconds 2
+    }
+    Write-Output "  tray: found $($pidsBefore.Count)"
+    Add-Result 'tray process started by the task (for the upgrade test)' ($pidsBefore.Count -ge 1) "pids $($pidsBefore -join ',') (none means the runner has no signed-in session for the task)"
 } catch {
     Add-Result 'tray process started for the upgrade test' $false $_.Exception.Message
 }
@@ -276,7 +267,7 @@ $codeB = Get-ProductCode $MsiB
 $r = Invoke-Msiexec @('/i', $MsiB) 'upgrade-a-to-b.log'
 Add-Result 'upgrade A to B' ($r.Code -eq 0) "exit code $($r.Code) (log $($r.Log))"
 $stillRunning = @(Get-TrayProcesses | Where-Object { $pidsBefore -contains $_.ProcessId })
-Add-Result 'trays of A stopped by the upgrade' ($stillRunning.Count -eq 0) "pids still running from before: $($stillRunning.Count)"
+Add-Result 'trays of A stopped by the upgrade' ($stillRunning.Count -eq 0) "trays before the upgrade: $($pidsBefore.Count); still running from before: $($stillRunning.Count)"
 $hashB = if (Test-Path -LiteralPath $Program) { (Get-FileHash -LiteralPath $Program -Algorithm SHA256).Hash } else { '' }
 Add-Result 'program bytes match the build after upgrade' ($hashB -eq $ProgramSha256) "installed $hashB"
 $logB = Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue
