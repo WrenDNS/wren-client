@@ -17,7 +17,7 @@ use common::{
 };
 
 use wren_core::parts::notice::part::READ_DEADLINE;
-use wren_core::status::{Outcome, Reason};
+use wren_core::status::{Outcome, Reason, check};
 use wren_sys_windows::WindowsNoticeFiles;
 
 /// The status files of a folder given as the status folder, with no presence folder.
@@ -26,10 +26,38 @@ fn files_at(folder: PathBuf) -> WindowsNoticeFiles {
 }
 
 #[test]
-fn a_status_folder_that_is_not_there_is_not_found() {
+fn a_status_folder_whose_parent_is_not_there_is_not_found() {
     let scratch = Scratch::new("status-missing");
-    let files = files_at(scratch.join("public"));
+    let files = files_at(scratch.join("HomeXDR").join("public"));
     assert_eq!(outcome(&files), Outcome::NotFound);
+}
+
+#[test]
+fn a_missing_status_folder_under_a_parent_that_fails_its_owner_test_is_untrusted_not_not_found() {
+    // The parent is there and this user made it, so it fails the owner test before `public` is looked at.
+    let scratch = Scratch::new("status-missing-under-owned-parent");
+    fs::create_dir(scratch.join("HomeXDR")).expect("the parent is made");
+    let files = files_at(scratch.join("HomeXDR").join("public"));
+    assert_eq!(outcome(&files), Outcome::Untrusted(Reason::Owner));
+}
+
+#[test]
+fn a_junction_as_the_parent_to_a_tree_with_a_good_file_is_untrusted_as_a_folder() {
+    // The real owner test, as a standard user: the parent is a link, so it is refused as a folder.
+    let scratch = Scratch::new("status-junction-parent");
+    let tree = scratch.join("tree");
+    fs::create_dir_all(tree.join("public")).expect("the tree is made");
+    fs::write(
+        tree.join("public").join(STATUS_NAME),
+        status_bytes(NOW_TEXT, "running"),
+    )
+    .expect("the forged file is made");
+    let parent = scratch.join("HomeXDR");
+    make_junction(&parent, &tree);
+    assert_eq!(
+        outcome(&files_at(parent.join("public"))),
+        Outcome::Untrusted(Reason::Folder)
+    );
 }
 
 #[test]
@@ -62,7 +90,9 @@ fn a_file_made_by_this_user_in_a_folder_the_user_made_is_never_a_good_read() {
 }
 
 #[test]
-fn a_junction_in_place_of_the_status_folder_is_untrusted_as_a_folder() {
+fn a_junction_in_place_of_the_status_folder_is_never_a_good_read() {
+    // The scratch folder, the parent, is this user's, so the parent fails first. The reason for a link in place
+    // of `public` itself is checked with an injected owner test in the unit tests of the module.
     let scratch = Scratch::new("status-junction");
     let target = scratch.join("target");
     fs::create_dir(&target).expect("the target is made");
@@ -70,17 +100,17 @@ fn a_junction_in_place_of_the_status_folder_is_untrusted_as_a_folder() {
         .expect("the file is made");
     let link = scratch.join("public");
     make_junction(&link, &target);
-    assert_eq!(outcome(&files_at(link)), Outcome::Untrusted(Reason::Folder));
+    assert_eq!(outcome(&files_at(link)), Outcome::Untrusted(Reason::Owner));
 }
 
 #[test]
-fn a_file_in_place_of_the_status_folder_is_untrusted_as_a_folder() {
+fn a_file_in_place_of_the_status_folder_is_never_a_good_read() {
     let scratch = Scratch::new("status-file-in-place");
     let folder = scratch.join("public");
     fs::write(&folder, b"not a folder").expect("the file is made");
     assert_eq!(
         outcome(&files_at(folder)),
-        Outcome::Untrusted(Reason::Folder)
+        Outcome::Untrusted(Reason::Owner)
     );
 }
 
@@ -127,11 +157,9 @@ fn a_status_read_over_a_junction_returns_within_its_deadline() {
         files.read_status_within(READ_DEADLINE)
     });
     assert_eq!(
-        answer.folder,
-        wren_core::status::Open::Found(wren_core::status::FolderFacts {
-            plain_dir: false,
-            owner_ok: false,
-        })
+        check(answer, common::now()),
+        Outcome::Untrusted(Reason::Owner),
+        "the parent fails its owner test first"
     );
 }
 
@@ -146,10 +174,10 @@ fn an_elevated_run_reads_a_status_file_of_administrators_with_the_agents_access_
     let scratch = Scratch::new("status-good");
     let folder = scratch.join("public");
     fs::create_dir(&folder).expect("the folder is made");
-    common::set_folder_access(
-        &folder,
-        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)(A;OIIO;FR;;;BU)",
-    );
+    // The parent (the scratch folder) gets the agent's list too, so it passes its own owner test.
+    let agents_list = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)(A;OIIO;FR;;;BU)";
+    common::set_folder_access(scratch.path(), agents_list);
+    common::set_folder_access(&folder, agents_list);
     fs::write(folder.join(STATUS_NAME), status_bytes(NOW_TEXT, "running"))
         .expect("the file is made");
     let answer = outcome(&files_at(folder));
@@ -165,13 +193,13 @@ fn a_status_folder_whose_parent_is_missing_is_not_found() {
 }
 
 #[test]
-fn a_file_in_place_of_the_parent_folder_is_the_systems_path_not_found_answer() {
-    // The system answers STATUS_OBJECT_PATH_NOT_FOUND for a path through a file, which design 4.1 step 1
-    // lists as not found. No agent can write below such a file, so there is no notice it hides.
+fn a_file_in_place_of_the_parent_folder_is_untrusted_as_a_folder() {
+    // A file where the parent folder should be is not a missing parent: the parent is opened as a folder,
+    // which such a file refuses, and the read is untrusted (design 4.1, the parent step).
     let scratch = Scratch::new("status-parent-is-file");
     fs::write(scratch.join("HomeXDR"), b"not a folder").expect("the file is made");
     let files = files_at(scratch.join("HomeXDR").join("public"));
-    assert_eq!(outcome(&files), Outcome::NotFound);
+    assert_eq!(outcome(&files), Outcome::Untrusted(Reason::Folder));
 }
 
 /// Adds, or takes away again, a deny entry for everyone on the link `path` itself (`icacls /L`), with the

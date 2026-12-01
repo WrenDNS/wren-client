@@ -35,8 +35,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileDispositionInfo, GetFileInformationByHandle, READ_CONTROL, SYNCHRONIZE,
-    SetFileInformationByHandle,
+    FILE_SHARE_WRITE, FILE_TRAVERSE, FileDispositionInfo, GetFileInformationByHandle, READ_CONTROL,
+    SYNCHRONIZE, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Kernel::OBJ_CASE_INSENSITIVE;
@@ -55,6 +55,15 @@ pub const FOLDER_ACCESS: u32 =
 
 /// The rights a file is opened with to read it and check it.
 pub const FILE_ACCESS: u32 = FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+
+/// The rights the parent folder (`HomeXDR`) is opened with: traverse it, read its attributes and its access
+/// list, and wait on it. The agent's access list gives Users exactly these (0x1200a0), and no right to list
+/// the folder, so the open is allowed for a standard user and asks for nothing it does not need (design 4.1).
+pub const PARENT_ACCESS: u32 = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+
+/// The rights the status folder (`public`) is opened with, inside its parent handle: its attributes, its
+/// access list and a wait. A name inside it is opened with the folder handle, so no list right is asked.
+pub const PUBLIC_ACCESS: u32 = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
 
 /// The offset of the root handle in the rename record: the width of its first (union) field, padded to
 /// the width of a pointer (design 4.2 step 3). On a 64-bit system this is 8.
@@ -215,6 +224,22 @@ pub fn open_for_attributes(path: &Path) -> Result<File, NTSTATUS> {
         &name,
         FILE_READ_ATTRIBUTES,
         FILE_COMPLETE_IF_OPLOCKED | FILE_OPEN_REPARSE_POINT,
+        FILE_OPEN,
+    )
+}
+
+/// Opens the parent folder of the status folder by its absolute path, without following a link at its last
+/// part, with [`PARENT_ACCESS`] (design 4.1, the parent step). A link there opens as the link itself, which
+/// the caller refuses on its attributes; nothing is read through it.
+pub fn open_parent_path(path: &Path) -> Result<File, NTSTATUS> {
+    let Some(name) = nt_path(path) else {
+        return Err(STATUS_OBJECT_NAME_INVALID);
+    };
+    nt_open(
+        None,
+        &name,
+        PARENT_ACCESS,
+        FILE_DIRECTORY_FILE | NO_WAIT,
         FILE_OPEN,
     )
 }

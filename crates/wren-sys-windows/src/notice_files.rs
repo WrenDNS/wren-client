@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The notice files on Windows (design sections 4.1, 4.2 and 4.3; contract sections 4 and 5).
 //!
-//! The status file is read through its folder's handle, as on the other systems: the folder is opened
-//! without following a link and checked on the handle, and the file is opened relative to it, also
-//! without following a link, and checked on its own handle. The owner and the access list of each are
-//! read from the handle (design 4.1, steps 3 and 6), never by name.
+//! The status file is read through handles, as on the other systems: the parent folder `HomeXDR` is
+//! opened without following a link and checked on its handle first; the status folder `public` is opened
+//! relative to the parent handle, also without following a link, and checked; the file is opened relative
+//! to the `public` handle and checked on its own handle. The owner and the access list of each are read
+//! from the handle (design 4.1, steps 3 and 6), never by name.
 //!
 //! The presence file is written as a temporary file in the user's own `Wren` folder and renamed over
 //! the old one (design 4.2). The folders are the known folders of the system, not environment variables.
@@ -29,9 +30,9 @@ use wren_core::status::{FileFacts, FolderFacts, Handed, Open, Read as StatusRead
 
 use crate::acl::holder_passes;
 use crate::fsx::{
-    Answer, FILE_ACCESS, FOLDER_ACCESS, answer_of, create_file_in, create_folder_in, delete_in,
-    delete_on_close, info_of, is_plain_dir, is_plain_file, open_file_in, open_folder_in,
-    open_folder_path, open_for_attributes, read_bounded, rename_into, write_all,
+    Answer, FILE_ACCESS, FOLDER_ACCESS, PUBLIC_ACCESS, answer_of, create_file_in, create_folder_in,
+    delete_in, delete_on_close, info_of, is_plain_dir, is_plain_file, open_file_in, open_folder_in,
+    open_folder_path, open_for_attributes, open_parent_path, read_bounded, rename_into, write_all,
 };
 use crate::paths::{
     PRESENCE_FOLDER, PRESENCE_NAME, STATUS_NAME, presence_temp_name, status_folder,
@@ -250,7 +251,34 @@ impl WindowsNoticeFiles {
         let Some(dir) = self.status_dir.as_deref() else {
             return read_error();
         };
-        let folder = match open_folder_path(dir) {
+        let (Some(parent_path), Some(name)) =
+            (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
+        else {
+            return read_error();
+        };
+        // Step 1, the parent (`HomeXDR`): opened without following a link, with the rights of the agent's
+        // list for Users. A missing parent is not found; a link, a file or a parent that fails its test is
+        // an untrusted read, and `public` is not looked at (design 4.1, the parent step).
+        let parent = match open_parent_path(parent_path) {
+            Ok(parent) => parent,
+            Err(status) => return folder_open_failed(status),
+        };
+        let Some(parent_info) = info_of(&parent) else {
+            return read_error();
+        };
+        let parent_facts = FolderFacts {
+            plain_dir: is_plain_dir(&parent_info),
+            owner_ok: is_plain_dir(&parent_info) && owner_test(&parent),
+        };
+        if !(parent_facts.plain_dir && parent_facts.owner_ok) {
+            return Handed {
+                folder: Open::Found(parent_facts),
+                file: Open::Error,
+            };
+        }
+        // Step 1 again, the status folder: opened relative to the parent handle, never by its full path, so
+        // a link swapped in for the parent after its check cannot change what is opened.
+        let folder = match open_folder_in(&parent, name, PUBLIC_ACCESS) {
             Ok(folder) => folder,
             Err(status) => return folder_open_failed(status),
         };
@@ -728,5 +756,209 @@ mod tests {
             "only one retry: {waited:?}"
         );
         assert_eq!(check(handed, now()), Outcome::ReadError);
+    }
+
+    // ---- The parent folder `HomeXDR` first, then `public` relative to its handle (design 4.1) ----
+
+    /// A `HomeXDR` folder of the scratch folder with a good status file under `public`. Returns the `public`
+    /// path, which is the status folder the tests read.
+    fn chain_at(scratch: &Scratch) -> PathBuf {
+        let public = scratch.join("HomeXDR").join("public");
+        fs::create_dir_all(&public).expect("the chain is made");
+        fs::write(
+            public.join(STATUS_NAME),
+            wren_testwriter::status_json(NOW_TEXT, "running"),
+        )
+        .expect("the status file is made");
+        public
+    }
+
+    /// A junction at `link` to `target`, made with the terminal's `mklink` (no administrator right).
+    fn junction_to(link: &Path, target: &Path) {
+        let made = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("cmd runs");
+        assert!(made.status.success(), "mklink /J works");
+    }
+
+    #[test]
+    fn a_parent_that_is_a_junction_to_a_tree_with_a_good_file_is_never_a_good_read() {
+        // The owner test accepts everything, so only the link check can refuse the junction.
+        let scratch = Scratch::new("chain-junction-parent");
+        let tree = scratch.join("tree");
+        let inside = tree.join("public");
+        fs::create_dir_all(&inside).expect("the tree is made");
+        fs::write(
+            inside.join(STATUS_NAME),
+            wren_testwriter::status_json(NOW_TEXT, "running"),
+        )
+        .expect("the forged file is made");
+        let parent = scratch.join("HomeXDR");
+        junction_to(&parent, &tree);
+        let handed = files_at(parent.join("public")).read_status_with(&|_| true);
+        let answer = check(handed, now());
+        assert!(
+            !matches!(answer, Outcome::Good(_)),
+            "a junction parent is never a good read: {answer:?}"
+        );
+        assert_eq!(answer, Outcome::Untrusted(Reason::Folder));
+    }
+
+    #[test]
+    fn a_plain_parent_and_a_plain_status_folder_are_a_good_read_through_the_chain() {
+        let scratch = Scratch::new("chain-good");
+        let public = chain_at(&scratch);
+        let handed = files_at(public).read_status_with(&user_counts_as_trusted);
+        assert!(matches!(check(handed, now()), Outcome::Good(_)));
+    }
+
+    #[test]
+    fn a_parent_that_fails_its_owner_test_is_untrusted_even_when_public_is_missing() {
+        // The parent is present and user-owned; `public` is not there. The answer is the parent's, not not-found.
+        let scratch = Scratch::new("chain-parent-owner-first");
+        let parent = scratch.join("HomeXDR");
+        fs::create_dir(&parent).expect("the parent is made");
+        let handed = files_at(parent.join("public")).read_status_with(&nobody_is_trusted);
+        assert_eq!(check(handed, now()), Outcome::Untrusted(Reason::Owner));
+    }
+
+    /// An owner test that refuses everything, as the real one does for a folder this user made.
+    fn nobody_is_trusted(_: &std::fs::File) -> bool {
+        false
+    }
+
+    #[test]
+    fn a_parent_swapped_with_a_junction_during_many_reads_never_gives_the_junction_targets_bytes() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        // The owner test accepts everything, so the only thing that can refuse the junction is the link check on
+        // the parent handle. The junction's tree holds a different status file; no read may return its bytes.
+        let scratch = Scratch::new("chain-race");
+        chain_at(&scratch);
+        let evil_tree = scratch.join("evil");
+        let evil = evil_tree.join("public");
+        fs::create_dir_all(&evil).expect("the evil tree is made");
+        let evil_bytes = wren_testwriter::status_json(NOW_TEXT, "stopped");
+        fs::write(evil.join(STATUS_NAME), &evil_bytes).expect("the evil file is made");
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let stop = Arc::clone(&stop);
+            let parent = scratch.join("HomeXDR");
+            let aside = scratch.join("aside");
+            let evil_tree = evil_tree.clone();
+            thread::spawn(move || {
+                let mut swaps = 0_u32;
+                while !stop.load(Ordering::SeqCst) {
+                    if fs::rename(&parent, &aside).is_ok() {
+                        junction_try(&parent, &evil_tree);
+                        let _ = fs::remove_dir(&parent);
+                        let _ = fs::rename(&aside, &parent);
+                        swaps += 1;
+                    }
+                }
+                swaps
+            })
+        };
+        let files = files_at(scratch.join("HomeXDR").join("public"));
+        let started = Instant::now();
+        let mut reads = 0_u32;
+        while started.elapsed() < Duration::from_millis(1500) {
+            let handed = files.read_status_with(&|_| true);
+            reads += 1;
+            if let Open::Found(FileFacts {
+                read: StatusRead::Bytes(bytes),
+                ..
+            }) = &handed.file
+            {
+                assert_ne!(
+                    bytes, &evil_bytes,
+                    "a read returned the junction target's bytes"
+                );
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        let swaps = swapper.join().expect("the swapper ends");
+        assert!(reads > 10 && swaps > 2, "{reads} reads, {swaps} swaps");
+    }
+
+    #[test]
+    fn a_junction_in_place_of_the_status_folder_is_untrusted_as_a_folder_once_the_parent_passes() {
+        let scratch = Scratch::new("chain-public-junction");
+        let target = scratch.join("target");
+        fs::create_dir(&target).expect("the target is made");
+        fs::write(
+            target.join(STATUS_NAME),
+            wren_testwriter::status_json(NOW_TEXT, "running"),
+        )
+        .expect("the file is made");
+        let parent = scratch.join("HomeXDR");
+        fs::create_dir(&parent).expect("the parent is made");
+        let link = parent.join("public");
+        junction_to(&link, &target);
+        let handed = files_at(link).read_status_with(&user_counts_as_trusted);
+        assert_eq!(check(handed, now()), Outcome::Untrusted(Reason::Folder));
+    }
+
+    #[test]
+    fn a_file_in_place_of_the_status_folder_is_untrusted_as_a_folder_once_the_parent_passes() {
+        let scratch = Scratch::new("chain-public-file");
+        let parent = scratch.join("HomeXDR");
+        fs::create_dir(&parent).expect("the parent is made");
+        fs::write(parent.join("public"), b"not a folder").expect("the file is made");
+        let handed = files_at(parent.join("public")).read_status_with(&user_counts_as_trusted);
+        assert_eq!(check(handed, now()), Outcome::Untrusted(Reason::Folder));
+    }
+
+    /// Makes a junction, and says nothing when it is not made (the swapper goes on either way).
+    fn junction_try(link: &Path, target: &Path) {
+        let _ = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output();
+    }
+
+    /// Adds a deny entry for the list-directory right of the Users group on `path` itself. The entry carries no
+    /// inheritance flags, so the children keep the access they inherited (`/inheritance:r` would strip it).
+    fn users_cannot_list(path: &Path) -> bool {
+        Command::new("icacls")
+            .arg(path)
+            .args(["/deny"])
+            .arg("*S-1-5-32-545:(RD)")
+            .output()
+            .is_ok_and(|done| done.status.success())
+    }
+
+    /// Restores the inherited access lists of the folders it holds when it is dropped, so the scratch folder
+    /// can be removed.
+    struct RestoreAccess(Vec<PathBuf>);
+
+    impl Drop for RestoreAccess {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = Command::new("icacls").arg(path).arg("/reset").output();
+            }
+        }
+    }
+
+    #[test]
+    fn the_parent_and_the_status_folder_read_without_the_list_right() {
+        // The user's own list gives the rights; a deny of list-directory on the parent and on `public` takes
+        // only the list right away. The chain still reads, so no list right is needed (design 4.1, the
+        // parent step and the status folder).
+        let scratch = Scratch::new("chain-no-list");
+        let public = chain_at(&scratch);
+        let parent = scratch.join("HomeXDR");
+        let _restore = RestoreAccess(vec![parent.clone(), public.clone()]);
+        assert!(users_cannot_list(&parent), "the deny is set on the parent");
+        assert!(fs::read_dir(&parent).is_err(), "the list right is refused");
+        assert!(users_cannot_list(&public), "the deny is set on public");
+        assert!(fs::read_dir(&public).is_err(), "the list right is refused");
+        let handed = files_at(public).read_status_with(&|_| true);
+        let answer = check(handed, now());
+        assert!(matches!(answer, Outcome::Good(_)), "{answer:?}");
     }
 }
