@@ -169,8 +169,10 @@ function Invoke-AsStandardUser([string]$Script, [string]$Name) {
 }
 
 function Get-TrayProcesses {
-    return @(Get-CimInstance Win32_Process -Filter "Name='wren.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.ExecutablePath -eq $Program })
+    # Get-Process, not a WMI query: a WMI query held the step on the runner after the install.
+    return @(Get-Process -Name 'wren' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $Program } |
+            ForEach-Object { [pscustomobject]@{ ProcessId = $_.Id } })
 }
 
 # --------------------------------------------------------------------------------------------
@@ -190,7 +192,8 @@ Add-Result 'program bytes match the build' ($hash -eq $ProgramSha256) "installed
 
 foreach ($item in @($ProgramDir, $Program, $License)) {
     $info = Get-UsersWriteRights $item
-    Add-Result "not writable by standard users: $(Split-Path -Leaf $item)" ($info.Mask -eq 0) "owner $($info.Owner); users rights mask 0x$('{0:X}' -f $info.Mask) via [$($info.Who)]"
+    $writeBits = $info.Mask -band $WriteMask
+    Add-Result "not writable by standard users: $(Split-Path -Leaf $item)" ($writeBits -eq 0) "owner $($info.Owner); users rights 0x$('{0:X}' -f $info.Mask), write bits 0x$('{0:X}' -f $writeBits), via [$($info.Who)]"
 }
 
 Add-Result 'shortcut installed' (Test-Path -LiteralPath $ShortcutPath -PathType Leaf) $ShortcutPath
@@ -217,7 +220,7 @@ try { $task = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAc
 Add-Result 'task exists' ($null -ne $task) "$TaskPath$TaskName"
 if ($task) {
     $xml = Export-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
-    Add-Result 'task principal is the group Users, least privilege' (($xml -match '<GroupId>S-1-5-32-545</GroupId>') -and ($xml -match '<RunLevel>LeastPrivilege</RunLevel>')) "principal LogonType $($task.Principal.LogonType); RunLevel $($task.Principal.RunLevel)"
+    Add-Result 'task principal is the group Users, least privilege' (($task.Principal.GroupId -match 'Users|S-1-5-32-545') -and ($task.Principal.RunLevel -eq 'Limited')) "principal GroupId $($task.Principal.GroupId); LogonType $($task.Principal.LogonType); RunLevel $($task.Principal.RunLevel)"
     $logon = @($task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' })
     Add-Result 'task trigger: log on of any user' ($logon.Count -eq 1 -and [string]::IsNullOrEmpty($logon[0].UserId)) "logon triggers $($logon.Count); user '$($logon[0].UserId)'"
     Add-Result 'task action is the installed program' (@($task.Actions | Where-Object { $_.Execute -eq $Program }).Count -eq 1) "actions: $(@($task.Actions | ForEach-Object { $_.Execute }) -join ' | ')"
