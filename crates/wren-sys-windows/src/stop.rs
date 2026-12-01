@@ -38,10 +38,13 @@ pub const STOP_NAME: &str = r"Local\Wren.Stop";
 
 /// The access list of the stop event as a security descriptor string (design 5.3): full rights to
 /// SYSTEM and Administrators, and to the user only the right to signal and wait on the event. No
-/// other principal gets a right. `user_sid` is the user's SID in string form.
+/// other principal gets a right. `user_sid` is the user's SID in string form. The owner is named in the
+/// list as the user: an elevated process would otherwise own the event as the Administrators group, and
+/// then its own watcher, the installer's check and a second start would all refuse it as not the user's
+/// (design 5.3: "its owner is the user").
 pub fn stop_sddl(user_sid: &str) -> String {
     // GA: generic all. 0x00100002 is SYNCHRONIZE plus EVENT_MODIFY_STATE, the signal and wait rights.
-    format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;{user_sid})")
+    format!("O:{user_sid}D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;{user_sid})")
 }
 
 /// A stop event this process holds or uses.
@@ -412,7 +415,7 @@ mod tests {
         let text = stop_sddl("S-1-5-21-1-2-3-1001");
         assert_eq!(
             text,
-            "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;S-1-5-21-1-2-3-1001)"
+            "O:S-1-5-21-1-2-3-1001D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;S-1-5-21-1-2-3-1001)"
         );
         assert!(!text.contains("WD") && !text.contains("AU") && !text.contains("BU"));
     }

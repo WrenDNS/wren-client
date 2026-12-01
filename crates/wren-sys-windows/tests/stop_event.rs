@@ -41,8 +41,9 @@ fn the_live_event_has_the_designed_access_list_and_no_other_principal() {
     assert_eq!(text.matches("(A;").count(), 3, "{text}");
     assert_eq!(text.matches('(').count(), 3, "{text}");
     assert!(text.contains(";SY)") && text.contains(";BA)"), "{text}");
+    // The system writes the user as `LA` when the user is the built-in Administrator account.
     assert!(
-        text.contains(";0x100002;;;S-1-"),
+        text.contains(";0x100002;;;S-1-") || text.contains(";0x100002;;;LA)"),
         "the user may only signal and wait: {text}"
     );
     for other in [";WD)", ";AU)", ";BU)", ";IU)", ";S-1-5-4)"] {
