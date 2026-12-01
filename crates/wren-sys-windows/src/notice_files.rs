@@ -31,7 +31,7 @@ use crate::acl::holder_passes;
 use crate::fsx::{
     Answer, FILE_ACCESS, FOLDER_ACCESS, answer_of, create_file_in, create_folder_in, delete_in,
     delete_on_close, info_of, is_plain_dir, is_plain_file, open_file_in, open_folder_in,
-    open_folder_path, read_bounded, rename_into, write_all,
+    open_folder_path, open_for_attributes, read_bounded, rename_into, write_all,
 };
 use crate::paths::{
     PRESENCE_FOLDER, PRESENCE_NAME, STATUS_NAME, presence_temp_name, status_folder,
@@ -89,12 +89,14 @@ impl WindowsNoticeFiles {
 
     /// Whether the `HomeXDR` folder above the status folder is a link, junction or other reparse point
     /// (design section 5.5, for the administrator). It is opened without following a link, and checked on
-    /// the handle. `false` when it cannot be checked.
+    /// the handle. The open asks only for the right to read the attributes, which the access list of a
+    /// planted link cannot refuse (the user who plants the link sets that list). `false` when it cannot
+    /// be checked.
     pub fn parent_is_link(&self) -> bool {
         let Some(parent) = self.status_dir.as_deref().and_then(Path::parent) else {
             return false;
         };
-        open_folder_path(parent)
+        open_for_attributes(parent)
             .ok()
             .and_then(|folder| info_of(&folder))
             .is_some_and(|info| info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)

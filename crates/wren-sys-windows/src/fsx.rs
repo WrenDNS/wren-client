@@ -196,6 +196,26 @@ pub fn open_folder_path(path: &Path) -> Result<File, NTSTATUS> {
     )
 }
 
+/// Opens whatever is at an absolute path, without following a link at its last part, with the right to
+/// read its attributes and nothing else (design 5.5, the parent `HomeXDR`). The object may be a folder,
+/// a file or a link of either kind. The system gives the right to read the attributes of a name to
+/// everyone who may list the folder it is in, so the access list of a planted link cannot refuse this
+/// open. An open that also asks to list the object, to read its access list or to wait on it can be
+/// refused by that list, so this handle is not a synchronous one: it serves only to ask for the
+/// attributes, never to read.
+pub fn open_for_attributes(path: &Path) -> Result<File, NTSTATUS> {
+    let Some(name) = nt_path(path) else {
+        return Err(STATUS_OBJECT_NAME_INVALID);
+    };
+    nt_open(
+        None,
+        &name,
+        FILE_READ_ATTRIBUTES,
+        FILE_COMPLETE_IF_OPLOCKED | FILE_OPEN_REPARSE_POINT,
+        FILE_OPEN,
+    )
+}
+
 /// Opens a folder inside `parent`, with the rights given (the access of an existing folder).
 pub fn open_folder_in(parent: &File, name: &str, access: u32) -> Result<File, NTSTATUS> {
     nt_open(

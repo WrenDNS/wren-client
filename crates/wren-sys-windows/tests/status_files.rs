@@ -173,3 +173,54 @@ fn a_file_in_place_of_the_parent_folder_is_the_systems_path_not_found_answer() {
     let files = files_at(scratch.join("HomeXDR").join("public"));
     assert_eq!(outcome(&files), Outcome::NotFound);
 }
+
+/// Adds, or takes away again, a deny entry for everyone on the link `path` itself (`icacls /L`), with the
+/// rights in `rights`. The user who planted a link owns it, so a standard user can do this.
+fn deny_everyone_on_link(path: &std::path::Path, rights: Option<&str>) -> bool {
+    let mut command = std::process::Command::new("icacls");
+    command.arg(path).arg("/L");
+    match rights {
+        Some(rights) => command.args(["/deny", &format!("*S-1-1-0:{rights}")]),
+        None => command.args(["/remove:d", "*S-1-1-0"]),
+    };
+    command.output().is_ok_and(|done| done.status.success())
+}
+
+#[test]
+fn a_junction_as_the_parent_is_reported_when_its_access_list_denies_everyone_every_read_right() {
+    // The user who plants `HomeXDR` as a junction owns it and sets its access list. A deny entry for the
+    // rights to list it, to read its access list, its attributes and its extended attributes, to pass
+    // through it and to wait on it must not hide the link from `wren --check`, which the administrator
+    // runs before removing the folder (design 5.5, 10.6).
+    let scratch = Scratch::new("status-parent-denied");
+    let target = scratch.join("elsewhere");
+    fs::create_dir(&target).expect("the target is made");
+    let parent = scratch.join("HomeXDR");
+    make_junction(&parent, &target);
+    let files = files_at(parent.join("public"));
+    assert!(files.parent_is_link(), "the junction is seen before");
+
+    assert!(
+        deny_everyone_on_link(&parent, Some("(RD,RC,REA,RA,S,X)")),
+        "the deny entry is set on the link itself"
+    );
+    let seen = files.parent_is_link();
+    // The entry is taken away before the result is judged, so the scratch folder can be removed.
+    assert!(deny_everyone_on_link(&parent, None), "the entry is removed");
+    assert!(
+        seen,
+        "a link whose access list denies every read right is still a link"
+    );
+}
+
+#[test]
+fn a_plain_parent_folder_whose_access_list_denies_every_read_right_is_not_reported_as_a_link() {
+    let scratch = Scratch::new("status-parent-plain-denied");
+    let parent = scratch.join("HomeXDR");
+    fs::create_dir(&parent).expect("the parent is made");
+    let files = files_at(parent.join("public"));
+    assert!(deny_everyone_on_link(&parent, Some("(RD,RC,REA,RA,S,X)")));
+    let seen = files.parent_is_link();
+    assert!(deny_everyone_on_link(&parent, None), "the entry is removed");
+    assert!(!seen, "a folder is not a link, whatever its access list");
+}
