@@ -153,18 +153,26 @@ function Invoke-AsStandardUser([string]$Script, [string]$Name) {
     $file = Join-Path $Work ($Name + '.ps1')
     $out = Join-Path $Work ($Name + '-out.txt')
     $Script | Set-Content -LiteralPath $file -Encoding UTF8
-    $secure = ConvertTo-SecureString $script:AccountPassword -AsPlainText -Force
-    $cred = New-Object System.Management.Automation.PSCredential(".\$($script:Account)", $secure)
+    # The logon as the standard account is made by a detached wrapper, so that a logon which does not
+    # return cannot hold this script. The wrapper writes its exit code to a file.
+    $wrapper = Join-Path $Work ($Name + '-wrapper.ps1')
+    $result = Join-Path $Work ($Name + '-result.txt')
     $in = Join-Path $Work ($Name + '-in.txt')
     '' | Set-Content -LiteralPath $in -Encoding ASCII
     $err = Join-Path $Work ($Name + '-err.txt')
-    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $file) `
-        -Credential $cred -PassThru -WindowStyle Hidden -RedirectStandardInput $in `
-        -RedirectStandardOutput $out -RedirectStandardError $err
-    $limited = Wait-Limited $p
+    @(
+        "`$secure = ConvertTo-SecureString '$($script:AccountPassword)' -AsPlainText -Force",
+        "`$cred = New-Object System.Management.Automation.PSCredential('.\$($script:Account)', `$secure)",
+        "`$p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '$file') -Credential `$cred -PassThru -WindowStyle Hidden -RedirectStandardInput '$in' -RedirectStandardOutput '$out' -RedirectStandardError '$err'",
+        "if (-not `$p.WaitForExit(240000)) { try { `$p.Kill() } catch { } ; 'timeout' | Set-Content -LiteralPath '$result' } else { `$p.ExitCode | Set-Content -LiteralPath '$result' }"
+    ) | Set-Content -LiteralPath $wrapper -Encoding UTF8
+    $w = Start-Outside 'pwsh.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $wrapper) ($Name + '-wrap')
+    $limited = Wait-Limited $w
     $lines = @()
     if (Test-Path -LiteralPath $out) { $lines = @(Get-Content -LiteralPath $out) }
-    $exit = if ($limited) { $p.ExitCode } else { 'timeout' }
+    $exit = 'timeout'
+    if (Test-Path -LiteralPath $result) { $exit = (Get-Content -LiteralPath $result | Select-Object -First 1) }
+    if (-not $limited) { $exit = "wrapper timeout ($exit)" }
     return [pscustomobject]@{ Exit = $exit; Lines = $lines }
 }
 
