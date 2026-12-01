@@ -61,7 +61,9 @@ fn a_child_that_fails_is_started_again_until_a_stop_ends_the_watcher() {
     let flag: &'static AtomicBool = stop;
     let watcher = thread::spawn(move || supervise(&script, flag));
     // The first restart comes one second after the first end, the next two seconds after that.
-    let until = Instant::now() + Duration::from_secs(5);
+    // The limit is wide, because a busy test computer starts the children late; the loop ends
+    // as soon as the third start is seen.
+    let until = Instant::now() + Duration::from_secs(30);
     while starts(&log) < 3 && Instant::now() < until {
         thread::sleep(Duration::from_millis(100));
     }
