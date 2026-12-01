@@ -857,4 +857,32 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn an_abstract_address_is_reached_through_the_linux_namespace() {
+        use std::os::linux::net::SocketAddrExt;
+        let name = format!("wren-abstract-{}", std::process::id());
+        let addr = SocketAddr::from_abstract_name(name.as_bytes()).expect("an abstract name");
+        let listener = std::os::unix::net::UnixListener::bind_addr(&addr).expect("bound");
+        let server = thread::spawn(move || {
+            let Ok((mut conn, _)) = listener.accept() else {
+                return;
+            };
+            let _ = read_line(&mut conn);
+            let _ = conn.write_all(b"OK 0123456789abcdef0123456789abcdef\r\n");
+            let _ = read_line(&mut conn);
+            if let Ok(hello) = read_message(&mut conn) {
+                let mut answer = Message::reply_to(&hello, Vec::new());
+                answer.serial = 1;
+                if let Ok(bytes) = answer.encode() {
+                    let _ = conn.write_all(&bytes);
+                }
+            }
+        });
+        let bus = Bus::connect_address(&format!("unix:abstract={name}"))
+            .expect("connects to the abstract name");
+        assert!(!bus.is_lost());
+        drop(bus);
+        let _ = server.join();
+    }
 }
