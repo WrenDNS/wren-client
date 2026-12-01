@@ -3,13 +3,16 @@
 //! list that lets only the user, SYSTEM and Administrators signal it. A second instance or the
 //! installer signals it; the tray waits on it. If an event of that name already exists and its owner
 //! is not this user, the tray does not use it and reports a refusal (the installer then ends the
-//! process instead). Each `unsafe` block is one call, with a SAFETY comment.
+//! process instead). The design names only the owner; this module takes the stricter reading: an
+//! existing event is used only when its owner, its access list and its integrity label are the ones
+//! the tray's own event gets, so that no one the designed list keeps out can signal the tray through
+//! an event another program made first. Each `unsafe` block is one call, with a SAFETY comment.
 
 use std::ffi::c_void;
 use std::io;
 use std::iter::once;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HLOCAL, LocalFree, SetLastError, WAIT_OBJECT_0,
@@ -20,8 +23,8 @@ use windows_sys::Win32::Security::Authorization::{
     SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES,
+    DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, SYNCHRONIZE};
 use windows_sys::Win32::System::Threading::{
@@ -110,9 +113,80 @@ fn object_owner(handle: HANDLE) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// The parts of an event's security that an existing event must share with the tray's own: the owner,
+/// the access list and the integrity label.
+const COMPARED: u32 =
+    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+
+/// The parts `what` of a kernel object's security as security descriptor text, read from the live
+/// object. `None` when the system does not give them.
+fn security_text(handle: HANDLE, what: u32) -> Option<String> {
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: the handle is live for the call. The descriptor is written by the call with memory the
+    // system allocates, freed once below.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            what,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 || descriptor.is_null() {
+        return None;
+    }
+    let mut text: *mut u16 = null_mut();
+    // SAFETY: the descriptor is valid until freed below; `text` is written by the call with memory
+    // freed once below.
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            what,
+            &mut text,
+            null_mut(),
+        )
+    };
+    // SAFETY: the descriptor came from `GetSecurityInfo` and is freed once, here.
+    unsafe { LocalFree(descriptor as HLOCAL) };
+    if ok == 0 || text.is_null() {
+        return None;
+    }
+    let mut len = 0_usize;
+    // SAFETY: `text` is a NUL-terminated string from the call, read only up to its terminator.
+    while unsafe { *text.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: the first `len` units are inside the string read above.
+    let out = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+    // SAFETY: `text` came from the conversion and is freed once, here.
+    unsafe { LocalFree(text.cast::<c_void>() as HLOCAL) };
+    Some(out)
+}
+
+/// The security an event of this process gets from `attributes`, as text of the [`COMPARED`] parts.
+/// It is read from an event with no name, made for this and closed at once, so the text is what the
+/// system holds for such an event and not what this program asked for.
+fn own_security(attributes: &SECURITY_ATTRIBUTES) -> Option<String> {
+    // SAFETY: `attributes` lives for the call and its descriptor is alive for it. The name is null,
+    // so the event has no name and no other process can find it.
+    let handle = unsafe { CreateEventW(attributes, 1, 0, null()) };
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: `handle` is a new handle from `CreateEventW`, owned by nothing else.
+    let model = unsafe { OwnedHandle::from_raw_handle(handle) };
+    security_text(model.as_raw_handle() as HANDLE, COMPARED)
+}
+
 /// Creates the stop event named `name` for this user, with the access list of [`stop_sddl`]. When an
-/// event of that name exists, it is used only when its owner is this user; otherwise the answer is
-/// `Err("stop-name-not-ours")` and nothing is signalled through it.
+/// event of that name exists, it is used only when its owner is this user and its security is the
+/// one the tray's own event gets; otherwise the answer is `Err("stop-name-not-ours")` and nothing is
+/// signalled through it.
 pub fn create(name: &str) -> Result<StopEvent, &'static str> {
     let sid = user_sid_text().ok_or("stop-sid")?;
     let sddl = wide(&stop_sddl(&sid));
@@ -137,13 +211,20 @@ pub fn create(name: &str) -> Result<StopEvent, &'static str> {
     };
     let text = wide(name);
     let mut answer = Err("stop-create");
-    // The event can vanish between the failed create and the open of the existing one, when its last
-    // holder ends at that moment (two starts, one stopping). The create is then tried again.
-    for _ in 0..CREATE_TRIES {
-        answer = create_once(&attributes, &text, name);
-        if !matches!(answer, Err("stop-create")) {
-            break;
+    match own_security(&attributes) {
+        // The event can vanish between the failed create and the open of the existing one, when its
+        // last holder ends at that moment (two starts, one stopping). The create is then tried again.
+        Some(own) => {
+            for _ in 0..CREATE_TRIES {
+                answer = create_once(&attributes, &text, name, &own);
+                if !matches!(answer, Err("stop-create")) {
+                    break;
+                }
+            }
         }
+        // Without the text to compare with, an existing event cannot be checked, so none is made or
+        // used.
+        None => answer = Err("stop-descriptor"),
     }
     // SAFETY: the descriptor came from the conversion above and is freed once, here.
     unsafe { LocalFree(descriptor as HLOCAL) };
@@ -153,11 +234,13 @@ pub fn create(name: &str) -> Result<StopEvent, &'static str> {
 /// How many times [`create`] tries when the event vanishes between its two steps.
 const CREATE_TRIES: u32 = 5;
 
-/// One try of [`create`]: make the event, or use the existing one when this user owns it.
+/// One try of [`create`]: make the event, or use the existing one when it is this user's and has the
+/// security `own`, the text of [`own_security`].
 fn create_once(
     attributes: &SECURITY_ATTRIBUTES,
     text: &[u16],
     name: &str,
+    own: &str,
 ) -> Result<StopEvent, &'static str> {
     // SAFETY: the error value of this thread is set to 0 first, so a value left by an earlier call
     // cannot be read as "already exists" below.
@@ -174,14 +257,15 @@ fn create_once(
         if last_error != ERROR_ALREADY_EXISTS {
             return Ok(StopEvent { handle: owned });
         }
-        // An event of that name existed and this call got a handle on it: its owner must be this user.
-        return owned_by_this_user(owned).ok_or("stop-name-not-ours");
+        // An event of that name existed and this call got a handle on it: it must be this user's, with
+        // the tray's own security.
+        return ours(owned, own).ok_or("stop-name-not-ours");
     }
     // The event exists and its access list does not give this user full rights (a second instance of
-    // the same user gets only the signal right, by the list above). Its owner is still checked, with
-    // the rights an owner has anyway: read the access list and signal.
+    // the same user gets only the signal right, by the list above). It is still checked, with the
+    // rights an owner has anyway: read the security and signal.
     let existing = open_existing(name).ok_or("stop-create")?;
-    owned_by_this_user(existing).ok_or("stop-name-not-ours")
+    ours(existing, own).ok_or("stop-name-not-ours")
 }
 
 /// Opens an existing event with the rights to read its owner and to signal it, or `None`.
@@ -197,62 +281,25 @@ fn open_existing(name: &str) -> Option<OwnedHandle> {
     Some(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-/// The event if its owner is this user, else `None`. The handle is kept or dropped with the answer.
-fn owned_by_this_user(event: OwnedHandle) -> Option<StopEvent> {
+/// The event if its owner is this user (design 5.3) and its owner, access list and integrity label
+/// are those of the tray's own event (`own`), else `None`. An event of this user with another list or
+/// a lower label lets someone signal it whom the designed list keeps out: a program of another user,
+/// or a sandboxed program of this user. The handle is kept or dropped with the answer.
+fn ours(event: OwnedHandle, own: &str) -> Option<StopEvent> {
     let mine = current_user_sid()?;
     let owner = object_owner(event.as_raw_handle() as HANDLE)?;
-    (owner == mine).then_some(StopEvent { handle: event })
+    let security = security_text(event.as_raw_handle() as HANDLE, COMPARED)?;
+    (owner == mine && security == own).then_some(StopEvent { handle: event })
 }
 
 impl StopEvent {
     /// The event's access list as security descriptor text, read from the live object. For tests and
     /// for a check by hand: the list the system holds, not the one this program asked for.
     pub fn access_list_text(&self) -> Option<String> {
-        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-        // SAFETY: the handle is live for the call. The descriptor is written by the call with memory
-        // the system allocates, freed once below.
-        let status = unsafe {
-            GetSecurityInfo(
-                self.handle.as_raw_handle() as HANDLE,
-                SE_KERNEL_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                &mut descriptor,
-            )
-        };
-        if status != 0 || descriptor.is_null() {
-            return None;
-        }
-        let mut text: *mut u16 = null_mut();
-        // SAFETY: the descriptor is valid until freed below; `text` is written by the call with memory
-        // freed once below.
-        let ok = unsafe {
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                descriptor,
-                SDDL_REVISION_1,
-                DACL_SECURITY_INFORMATION,
-                &mut text,
-                null_mut(),
-            )
-        };
-        // SAFETY: the descriptor came from `GetSecurityInfo` and is freed once, here.
-        unsafe { LocalFree(descriptor as HLOCAL) };
-        if ok == 0 || text.is_null() {
-            return None;
-        }
-        let mut len = 0_usize;
-        // SAFETY: `text` is a NUL-terminated string from the call, read only up to its terminator.
-        while unsafe { *text.add(len) } != 0 {
-            len += 1;
-        }
-        // SAFETY: the first `len` units are inside the string read above.
-        let out = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
-        // SAFETY: `text` came from the conversion and is freed once, here.
-        unsafe { LocalFree(text.cast::<c_void>() as HLOCAL) };
-        Some(out)
+        security_text(
+            self.handle.as_raw_handle() as HANDLE,
+            DACL_SECURITY_INFORMATION,
+        )
     }
 
     /// Whether the event is signalled now. Waits no time.

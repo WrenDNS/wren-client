@@ -79,3 +79,34 @@ fn several_starts_at_once_each_get_the_event_and_none_fails() {
         }
     }
 }
+
+#[test]
+fn an_event_of_this_user_with_another_access_list_is_not_used() {
+    // Another program of this user made the name first, with the security a program gets when it
+    // names none. Its access list is not the designed one, so more than the designed principals may
+    // signal it, and the tray must not wait on it.
+    let name = unique_name(r"Local\Wren.Test.StopOtherList");
+    let _planted = common::make_event(&name, None);
+    assert_eq!(stop::create(&name).err(), Some("stop-name-not-ours"));
+}
+
+#[test]
+fn an_event_of_this_user_with_the_designed_list_and_a_lower_integrity_label_is_not_used() {
+    // The designed access list, read from a live event of the tray, with a low integrity label added:
+    // a sandboxed program of this user may then signal the event, which the designed event refuses.
+    let model_name = unique_name(r"Local\Wren.Test.StopModel");
+    let model = stop::create(&model_name).expect("the tray's own event");
+    let list = model.access_list_text().expect("the access list");
+    let name = unique_name(r"Local\Wren.Test.StopLowLabel");
+    let _planted = common::make_event(&name, Some(&format!("{list}S:(ML;;NW;;;LW)")));
+    assert_eq!(stop::create(&name).err(), Some("stop-name-not-ours"));
+}
+
+#[test]
+fn an_event_made_by_another_start_of_the_tray_is_used_and_its_signal_is_seen() {
+    let name = unique_name(r"Local\Wren.Test.StopShared");
+    let first = stop::create(&name).expect("the first event");
+    let second = stop::create(&name).expect("the same event");
+    stop::signal(&name).expect("the signal is sent");
+    assert!(first.is_set() && second.is_set());
+}

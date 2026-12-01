@@ -181,3 +181,54 @@ pub fn unique_name(prefix: &str) -> String {
             .unwrap_or(0)
     )
 }
+
+/// Makes a manual-reset event named `name`, as another program of this user would, and gives its
+/// handle. With `sddl`, the event gets that security descriptor; without it, the security a program
+/// gets when it names none. The test fails when the event is not made.
+pub fn make_event(name: &str, sddl: Option<&str>) -> std::os::windows::io::OwnedHandle {
+    use std::os::windows::io::FromRawHandle;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::System::Threading::CreateEventW;
+
+    let wide_name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    if let Some(sddl) = sddl {
+        let text: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `text` is a NUL-terminated wide string that lives for the call; the system allocates
+        // the descriptor, which is freed below.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                1,
+                &mut descriptor,
+                null_mut(),
+            )
+        };
+        assert!(ok != 0, "the security text must parse: {sddl}");
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let given = if descriptor.is_null() {
+        null()
+    } else {
+        &attributes as *const SECURITY_ATTRIBUTES
+    };
+    // SAFETY: `wide_name` is NUL-terminated and lives for the call; `given` is null or points at
+    // `attributes`, whose descriptor is alive until it is freed below.
+    let handle = unsafe { CreateEventW(given, 1, 0, wide_name.as_ptr()) };
+    if !descriptor.is_null() {
+        // SAFETY: `descriptor` was allocated by the system in the conversion above and is freed once.
+        unsafe {
+            LocalFree(descriptor as HLOCAL);
+        }
+    }
+    assert!(!handle.is_null(), "the event is made");
+    // SAFETY: `handle` is a new handle from `CreateEventW`, owned by nothing else.
+    unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) }
+}
