@@ -54,6 +54,10 @@ $TaskName = 'Tray'
 $AppId = 'Wren.Client'
 $Work = Join-Path $env:RUNNER_TEMP 'wren-install-tests'
 New-Item -ItemType Directory -Path $Work -Force | Out-Null
+$TraceFile = Join-Path $env:RUNNER_TEMP 'install-tests-trace.txt'
+function Write-Trace([string]$Text) { Add-Content -LiteralPath $TraceFile -Value ("{0} {1}" -f (Get-Date -Format 'HH:mm:ss.fff'), $Text) }
+Register-EngineEvent -SourceIdentifier PowerShell.Exiting -MessageData $TraceFile -Action { Add-Content -LiteralPath $Event.MessageData -Value ("{0} PowerShell.Exiting" -f (Get-Date -Format 'HH:mm:ss.fff')) } | Out-Null
+Write-Trace 'test started'
 $script:Results = New-Object System.Collections.Generic.List[object]
 
 function Add-Result([string]$Name, [bool]$Pass, [string]$Detail) {
@@ -185,11 +189,13 @@ function Invoke-AsStandardUser([string]$Script, [string]$Name) {
     Write-Host "   std: create exit $created; running ($Name)"
     $started = -1
     if ($created -eq 0) { $started = Invoke-Schtasks @('/Run', '/TN', $taskName) ($Name + '-run') }
+    Write-Trace "run exit $started ($Name)"
     Write-Host "   std: run exit $started; waiting for the result ($Name)"
     $deadline = (Get-Date).AddSeconds(240)
     $beat = Get-Date
     while ($started -eq 0 -and -not (Test-Path -LiteralPath $result) -and (Get-Date) -lt $deadline) {
         Start-Sleep -Seconds 2
+        Write-Trace "waiting ($Name)"
         if (((Get-Date) - $beat).TotalSeconds -ge 30) { $beat = Get-Date; Write-Host "   std: still waiting ($Name)" }
     }
     Write-Host "   std: wait over ($Name); result file: $(Test-Path -LiteralPath $result)"
@@ -288,8 +294,12 @@ $script:AccountPassword += 'a1!'
 try {
     Remove-LocalUser -Name $script:Account -ErrorAction SilentlyContinue
     New-LocalUser -Name $script:Account -Password (ConvertTo-SecureString $script:AccountPassword -AsPlainText -Force) -PasswordNeverExpires -AccountNeverExpires | Out-Null
+    # A task of the account needs the right to log on as a batch job; the group Performance Log Users
+    # holds it by default and gives no administrator right, so the account stays a standard user.
+    $net = Start-Outside 'net.exe' @('localgroup', 'Performance Log Users', $script:Account, '/add') 'net-localgroup'
+    if (-not $net.WaitForExit(60000)) { try { $net.Kill() } catch { } }
     $script:AccountMade = $true
-    Add-Result 'throwaway standard account' $true "local account $($script:Account), member of Users only"
+    Add-Result 'throwaway standard account' $true "local account $($script:Account), member of Users and Performance Log Users (batch logon right), no administrator right"
 } catch {
     Add-Result 'throwaway standard account' $false $_.Exception.Message
 }

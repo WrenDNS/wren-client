@@ -133,7 +133,7 @@ jobs:
                 # The test process ended without writing its exit file: it was ended from outside.
                 Write-Output '--- the test process is gone without an exit file; the event log since the start of the tests:'
                 $since = (Get-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-pid.txt')).LastWriteTime
-                foreach ($log in @('Application', 'System', 'Security')) {
+                foreach ($log in @('Application', 'System')) {
                   try {
                     Get-WinEvent -FilterHashtable @{ LogName = $log; StartTime = $since } -MaxEvents 400 -ErrorAction Stop |
                       Where-Object { $_.Id -in @(1000, 1001, 1002, 1026, 4688, 4689, 4624, 4634, 4647, 4648, 7036, 7045, 6005, 6006, 1074, 1076) -or $_.Level -le 3 } |
@@ -141,6 +141,14 @@ jobs:
                       Select-Object -First 40 | ForEach-Object { Write-Output ("{0} [{1}] {2} {3}: {4}" -f $_.TimeCreated.ToString('HH:mm:ss'), $log, $_.Id, $_.ProviderName, (($_.Message -split "`r?`n" | Select-Object -First 4) -join ' | ')) }
                   } catch { Write-Output "event log $log : $($_.Exception.Message)" }
                 }
+                Write-Output '--- trace file of the test:'
+                Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-trace.txt') -ErrorAction SilentlyContinue | Select-Object -Last 15 | Write-Output
+                Write-Output '--- failed logons and ended test processes:'
+                try {
+                  Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4625, 4689; StartTime = $since } -MaxEvents 200 -ErrorAction Stop |
+                    Where-Object { $_.Id -eq 4625 -or $_.Message -match 'pwsh|schtasks' } | Select-Object -First 8 |
+                    ForEach-Object { Write-Output ("{0} {1}: {2}" -f $_.TimeCreated.ToString('HH:mm:ss'), $_.Id, (($_.Message -split "`r?`n" | Where-Object { $_ -match 'Logon Type|Failure Reason|Status|Account Name|Process Name|Exit' } | ForEach-Object { $_.Trim() }) -join ' | ')) }
+                } catch { Write-Output "security log: $($_.Exception.Message)" }
                 break
               }
               Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(pwsh|powershell|wren|msiexec|schtasks|conhost|taskhostw|icacls)$' } |
