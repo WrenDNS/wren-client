@@ -22,6 +22,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::linux::net::SocketAddrExt;
@@ -35,8 +36,11 @@ use std::time::{Duration, Instant};
 pub use wren_core::dbus::Value;
 use wren_core::dbus::sasl::{self, ServerLine};
 use wren_core::dbus::{Error, Kind, Message, frame_extent, frame_len, header_len};
-use wren_core::linux_tray::{BusAddress, bus_peer_ok, reply_counts, session_bus_address};
+use wren_core::linux_tray::{
+    BusAddress, bus_peer_ok, reply_counts, runtime_fallback_applies, session_bus_address,
+};
 
+use crate::runtime_bus;
 use crate::system::effective_uid;
 
 /// What went wrong with a bus operation. The text is for the code that reads it, never for a
@@ -138,14 +142,37 @@ impl Bus {
         match path {
             Some(path) => {
                 let addr = SocketAddr::from_pathname(path).map_err(|_| BusError("bus-address"))?;
-                Self::open(addr, true)
+                Self::open(addr, true, None)
             }
-            None => {
-                let value = std::env::var("DBUS_SESSION_BUS_ADDRESS")
-                    .map_err(|_| BusError("bus-address"))?;
-                Self::connect_address(&value)
-            }
+            None => Self::connect_session(
+                std::env::var_os("DBUS_SESSION_BUS_ADDRESS").as_deref(),
+                std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+            ),
         }
+    }
+
+    /// Connects to the session bus as the environment gives it (design 10.1, owner decision of
+    /// 2026-12-01). `address` is the value of `DBUS_SESSION_BUS_ADDRESS` and `runtime_dir` the value
+    /// of `XDG_RUNTIME_DIR`, `None` for unset. A set address is the only one tried, so a set value
+    /// that is unusable gives no bus. When the address is unset or empty, the socket `bus` in the
+    /// runtime folder is used, if the folder and the socket pass the checks of
+    /// `wren_core::linux_tray::runtime_bus_allowed`; any failed check gives no bus.
+    pub fn connect_session(
+        address: Option<&OsStr>,
+        runtime_dir: Option<&OsStr>,
+    ) -> Result<Self, BusError> {
+        if !runtime_fallback_applies(address.map(|value| value.as_bytes())) {
+            let value = address
+                .and_then(|value| value.to_str())
+                .ok_or(BusError("bus-address"))?;
+            return Self::connect_address(value);
+        }
+        let found = runtime_dir
+            .and_then(|dir| runtime_bus::find(dir, effective_uid()))
+            .ok_or(BusError("bus-address"))?;
+        let addr = SocketAddr::from_pathname(&found.path).map_err(|_| BusError("bus-address"))?;
+        // The folder stays open until the connection is made, so the path names the checked folder.
+        Self::open(addr, true, Some(found.folder))
     }
 
     /// Connects to the session bus that `value` names, in the form of `DBUS_SESSION_BUS_ADDRESS`.
@@ -159,7 +186,7 @@ impl Bus {
             Some(BusAddress::Abstract(bytes)) => SocketAddr::from_abstract_name(&bytes),
             None => return Err(BusError("bus-address")),
         };
-        Self::open(addr.map_err(|_| BusError("bus-address"))?, true)
+        Self::open(addr.map_err(|_| BusError("bus-address"))?, true, None)
     }
 
     /// Connects to the system bus, or fails when there is none. `at` is the socket of the bus for
@@ -176,15 +203,19 @@ impl Bus {
         };
         // The system bus is not this user's: its socket has a fixed path that only root can make.
         let addr = SocketAddr::from_pathname(path).map_err(|_| BusError("system-bus"))?;
-        Self::open(addr, false).map_err(|_| BusError("system-bus"))
+        Self::open(addr, false, None).map_err(|_| BusError("system-bus"))
     }
 
     /// Connects to the bus at `addr` within [`CONNECT_TIMEOUT`]. A peer that takes the connection
     /// and never answers leaves its thread in a read with a deadline; this caller goes on without
     /// it, and the thread ends when its deadline does.
-    fn open(addr: SocketAddr, own_user: bool) -> Result<Self, BusError> {
+    ///
+    /// `keep` is a folder handle that the connection goes through (the runtime fallback). It is held
+    /// by the thread until the connection is made, so the path of the socket stays valid.
+    fn open(addr: SocketAddr, own_user: bool, keep: Option<File>) -> Result<Self, BusError> {
         let (done, wait) = mpsc::channel();
         thread::spawn(move || {
+            let _keep = keep;
             let _ = done.send(handshake(&addr, own_user, CONNECT_TIMEOUT));
         });
         wait.recv_timeout(CONNECT_TIMEOUT)
@@ -793,6 +824,8 @@ pub fn array(element_sig: &str, values: Vec<Value>) -> Result<Value, BusError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Component, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -939,6 +972,167 @@ mod tests {
             "the bus socket would stay open in a program the tray starts"
         );
         assert!(!bus.is_lost());
+    }
+
+    /// A folder of this test's own with a name that holds `tag`. The caller removes it.
+    fn scratch(tag: &str) -> PathBuf {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("wren-runtime-{}-{n}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a folder for the test");
+        dir
+    }
+
+    /// The folder that holds the socket of a private bus, used as the runtime folder.
+    fn daemon_folder(daemon: &Daemon) -> PathBuf {
+        daemon
+            .socket
+            .parent()
+            .expect("the daemon has a folder")
+            .to_path_buf()
+    }
+
+    /// The same folder as `target`, named by a relative path from the working folder of the test.
+    fn relative_to_working_folder(target: &Path) -> PathBuf {
+        let cwd = std::env::current_dir().expect("a working folder");
+        let mut out = PathBuf::new();
+        for _ in cwd
+            .components()
+            .filter(|part| matches!(part, Component::Normal(_)))
+        {
+            out.push("..");
+        }
+        for part in target
+            .components()
+            .filter(|part| matches!(part, Component::Normal(_)))
+        {
+            out.push(part);
+        }
+        out
+    }
+
+    #[test]
+    fn the_runtime_bus_is_the_fallback_when_the_address_is_unset_or_empty() {
+        let Some(daemon) = Daemon::start() else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let runtime = daemon_folder(&daemon);
+        for address in [None, Some(OsStr::new(""))] {
+            let bus = Bus::connect_session(address, Some(runtime.as_os_str()))
+                .expect("the runtime folder's bus is used");
+            assert!(!bus.is_lost());
+        }
+    }
+
+    #[test]
+    fn no_runtime_bus_when_the_runtime_dir_is_unset_or_relative() {
+        let Some(daemon) = Daemon::start() else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let runtime = daemon_folder(&daemon);
+        assert_eq!(
+            Bus::connect_session(None, None).err(),
+            Some(BusError("bus-address")),
+            "unset"
+        );
+        let relative = relative_to_working_folder(&runtime);
+        assert!(relative.is_relative());
+        assert!(
+            Bus::connect_session(None, Some(runtime.as_os_str())).is_ok(),
+            "control: the absolute folder is good"
+        );
+        assert_eq!(
+            Bus::connect_session(None, Some(relative.as_os_str())).err(),
+            Some(BusError("bus-address")),
+            "relative, though it names the good folder"
+        );
+    }
+
+    #[test]
+    fn the_runtime_bus_is_refused_when_its_folder_is_group_or_other_writable() {
+        let Some(daemon) = Daemon::start() else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let runtime = daemon_folder(&daemon);
+        assert!(
+            Bus::connect_session(None, Some(runtime.as_os_str())).is_ok(),
+            "control: the folder is good"
+        );
+        for mode in [0o775, 0o757] {
+            std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(mode))
+                .expect("the mode is set");
+            let refused = Bus::connect_session(None, Some(runtime.as_os_str())).err();
+            std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755))
+                .expect("the mode is restored");
+            assert_eq!(refused, Some(BusError("bus-address")), "mode {mode:o}");
+        }
+    }
+
+    #[test]
+    fn the_runtime_bus_is_refused_when_its_folder_is_a_symbolic_link() {
+        let Some(daemon) = Daemon::start() else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let base = scratch("runtime-folder-link");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(daemon_folder(&daemon), &link).expect("the link is made");
+        let refused = Bus::connect_session(None, Some(link.as_os_str())).err();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(refused, Some(BusError("bus-address")));
+    }
+
+    #[test]
+    fn the_runtime_bus_is_refused_when_bus_is_a_symbolic_link() {
+        let Some(daemon) = Daemon::start() else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let folder = scratch("runtime-socket-link");
+        std::os::unix::fs::symlink(&daemon.socket, folder.join("bus")).expect("the link is made");
+        let refused = Bus::connect_session(None, Some(folder.as_os_str())).err();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(refused, Some(BusError("bus-address")));
+    }
+
+    #[test]
+    fn the_runtime_bus_is_refused_when_bus_is_a_regular_file() {
+        let folder = scratch("runtime-file");
+        std::fs::write(folder.join("bus"), b"not a socket").expect("the file is made");
+        let refused = Bus::connect_session(None, Some(folder.as_os_str())).err();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(refused, Some(BusError("bus-address")));
+    }
+
+    #[test]
+    fn a_set_address_is_the_only_bus_tried() {
+        let Some(daemon) = Daemon::start() else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let runtime = daemon_folder(&daemon);
+        let address = format!("unix:path={}", daemon.socket.display());
+        // The set address is used, though the runtime folder holds no usable bus.
+        let folder = scratch("runtime-precedence");
+        std::fs::write(folder.join("bus"), b"not a socket").expect("the file is made");
+        let set = Bus::connect_session(Some(OsStr::new(&address)), Some(folder.as_os_str()));
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(set.is_ok(), "the set address is used");
+        // A set value that is unusable gives no bus, though the runtime folder is good.
+        assert_eq!(
+            Bus::connect_session(
+                Some(OsStr::new("unix:path=relative/bus")),
+                Some(runtime.as_os_str())
+            )
+            .err(),
+            Some(BusError("bus-address")),
+            "no fallback for a set value"
+        );
     }
 
     #[test]

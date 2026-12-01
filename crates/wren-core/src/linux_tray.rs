@@ -65,8 +65,95 @@ pub enum BusAddress {
 /// `systemd:`). The tray takes none of them: of the entries, separated by `;`, the first that is a
 /// `unix:` entry with a `path` or an `abstract` key is the answer, and every other entry is passed
 /// over. Nothing is looked up, opened or started here.
+///
+/// Owner decision of 2026-12-01: when `DBUS_SESSION_BUS_ADDRESS` is not set at all, or is empty,
+/// the tray does not give up. It looks for the socket `bus` in the folder `XDG_RUNTIME_DIR` names,
+/// and uses it only when the checks of [`runtime_bus_allowed`] hold (the rule is
+/// [`runtime_fallback_applies`]). A value that is set is the only one used, so an unusable set
+/// value still gives no bus, as it always has.
 pub fn session_bus_address(value: &str) -> Option<BusAddress> {
     value.split(';').find_map(unix_entry)
+}
+
+/// Whether the tray looks for the session bus in the runtime folder (owner decision of 2026-12-01):
+/// the variable `DBUS_SESSION_BUS_ADDRESS` is unset (`None`) or empty. Any other value, usable or
+/// not, is the one address the tray tries.
+pub fn runtime_fallback_applies(address: Option<&[u8]>) -> bool {
+    address.is_none_or(<[u8]>::is_empty)
+}
+
+/// Whether `XDG_RUNTIME_DIR` is an absolute path, which is the only form the fallback takes.
+pub fn runtime_dir_is_absolute(runtime_dir: &[u8]) -> bool {
+    runtime_dir.first() == Some(&b'/')
+}
+
+/// The kind of a file-system entry, from the type bits of its mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    /// A plain directory.
+    Directory,
+    /// A unix socket.
+    Socket,
+    /// A symbolic link (only seen when the entry is read without following it).
+    Link,
+    /// A regular file.
+    File,
+    /// Any other kind: a device, a pipe, and so on.
+    Other,
+}
+
+/// The kind that a mode word's type bits (`S_IFMT`) name.
+pub fn kind_of_mode(mode: u32) -> EntryKind {
+    match mode & 0o170_000 {
+        0o040_000 => EntryKind::Directory,
+        0o140_000 => EntryKind::Socket,
+        0o120_000 => EntryKind::Link,
+        0o100_000 => EntryKind::File,
+        _ => EntryKind::Other,
+    }
+}
+
+/// What the file system says of one entry: its kind, the user id of its owner and its mode word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathFacts {
+    /// The kind of the entry.
+    pub kind: EntryKind,
+    /// The user id of the owner.
+    pub owner: u32,
+    /// The mode word, with the type bits and the permission bits.
+    pub mode: u32,
+}
+
+impl PathFacts {
+    /// The entry with the given mode word and owner. The kind comes from the mode's type bits.
+    pub fn new(mode: u32, owner: u32) -> Self {
+        Self {
+            kind: kind_of_mode(mode),
+            owner,
+            mode,
+        }
+    }
+}
+
+/// Whether the session bus may be the socket `bus` in the runtime folder (owner decision of
+/// 2026-12-01). `folder` is what the file system says of the folder, read on an open handle to it,
+/// and `socket` is what it says of the entry `bus` in it, read without following a link; `None`
+/// stands for an entry that could not be read. The runtime folder must be an absolute path, a
+/// real directory of `own_uid` with no group or other write bit, and the socket must be a socket
+/// of `own_uid`. Any other result is the same as no bus at all.
+pub fn runtime_bus_allowed(
+    runtime_dir: &[u8],
+    folder: Option<PathFacts>,
+    socket: Option<PathFacts>,
+    own_uid: u32,
+) -> bool {
+    runtime_dir_is_absolute(runtime_dir)
+        && folder.is_some_and(|folder| {
+            folder.kind == EntryKind::Directory
+                && folder.owner == own_uid
+                && folder.mode & 0o022 == 0
+        })
+        && socket.is_some_and(|socket| socket.kind == EntryKind::Socket && socket.owner == own_uid)
 }
 
 /// The socket of one `unix:` entry, or `None` for any other entry.
@@ -379,6 +466,132 @@ mod tests {
         assert_eq!(
             session_bus_address("unixexec:path=/bin/sh;autolaunch:"),
             None
+        );
+    }
+
+    /// A folder entry of the given owner and permission bits (a real directory).
+    fn folder(owner: u32, perms: u32) -> Option<PathFacts> {
+        Some(PathFacts::new(0o040_000 | perms, owner))
+    }
+
+    /// A socket entry of the given owner.
+    fn socket(owner: u32) -> Option<PathFacts> {
+        Some(PathFacts::new(0o140_000 | 0o600, owner))
+    }
+
+    #[test]
+    fn the_fallback_applies_only_when_the_variable_is_unset_or_empty() {
+        assert!(runtime_fallback_applies(None), "unset");
+        assert!(runtime_fallback_applies(Some(b"")), "empty");
+        assert!(!runtime_fallback_applies(Some(
+            b"unix:path=/run/user/1000/bus"
+        )));
+        assert!(
+            !runtime_fallback_applies(Some(b"unix:path=relative")),
+            "a set value that is unusable is not replaced by the fallback"
+        );
+        assert!(
+            !runtime_fallback_applies(Some(b" ")),
+            "a blank is not empty"
+        );
+    }
+
+    #[test]
+    fn kinds_come_from_the_type_bits_of_the_mode() {
+        assert_eq!(kind_of_mode(0o040_755), EntryKind::Directory);
+        assert_eq!(kind_of_mode(0o140_600), EntryKind::Socket);
+        assert_eq!(kind_of_mode(0o120_777), EntryKind::Link);
+        assert_eq!(kind_of_mode(0o100_600), EntryKind::File);
+        assert_eq!(
+            kind_of_mode(0o020_620),
+            EntryKind::Other,
+            "a character device"
+        );
+    }
+
+    #[test]
+    fn the_runtime_bus_is_used_only_for_an_absolute_folder_owned_by_the_user_with_a_socket() {
+        let own = 1000;
+        assert!(runtime_bus_allowed(
+            b"/run/user/1000",
+            folder(own, 0o700),
+            socket(own),
+            own
+        ));
+        assert!(runtime_bus_allowed(
+            b"/run/user/1000",
+            folder(own, 0o755),
+            socket(own),
+            own
+        ));
+        assert!(
+            !runtime_bus_allowed(b"run/user/1000", folder(own, 0o700), socket(own), own),
+            "a relative folder"
+        );
+        assert!(
+            !runtime_bus_allowed(b"", folder(own, 0o700), socket(own), own),
+            "an empty folder"
+        );
+        assert!(
+            !runtime_bus_allowed(b"/run/user/1000", None, socket(own), own),
+            "a folder that could not be read"
+        );
+        assert!(
+            !runtime_bus_allowed(b"/run/user/1000", folder(own, 0o700), None, own),
+            "no bus socket in the folder"
+        );
+    }
+
+    #[test]
+    fn a_folder_writable_by_group_or_others_or_owned_by_another_user_is_refused() {
+        let own = 1000;
+        assert!(
+            !runtime_bus_allowed(b"/r", folder(own, 0o770), socket(own), own),
+            "group"
+        );
+        assert!(
+            !runtime_bus_allowed(b"/r", folder(own, 0o707), socket(own), own),
+            "others"
+        );
+        assert!(
+            !runtime_bus_allowed(b"/r", folder(own, 0o733), socket(own), own),
+            "others write"
+        );
+        assert!(
+            !runtime_bus_allowed(b"/r", folder(0, 0o700), socket(own), own),
+            "owned by root"
+        );
+        assert!(
+            !runtime_bus_allowed(b"/r", folder(1001, 0o700), socket(own), own),
+            "owned by another user"
+        );
+        assert!(
+            !runtime_bus_allowed(
+                b"/r",
+                Some(PathFacts::new(0o100_700, own)),
+                socket(own),
+                own
+            ),
+            "a regular file in place of the folder"
+        );
+    }
+
+    #[test]
+    fn a_bus_entry_that_is_not_a_socket_of_the_user_is_refused() {
+        let own = 1000;
+        let file = Some(PathFacts::new(0o100_600, own));
+        let link = Some(PathFacts::new(0o120_777, own));
+        assert!(
+            !runtime_bus_allowed(b"/r", folder(own, 0o700), file, own),
+            "a regular file"
+        );
+        assert!(
+            !runtime_bus_allowed(b"/r", folder(own, 0o700), link, own),
+            "a symbolic link"
+        );
+        assert!(
+            !runtime_bus_allowed(b"/r", folder(own, 0o700), socket(0), own),
+            "a socket of another user"
         );
     }
 
