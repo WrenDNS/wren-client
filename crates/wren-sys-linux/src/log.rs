@@ -93,6 +93,17 @@ fn open_log_file(folder: &File, owner: u32) -> io::Result<File> {
 /// is an absolute path to a directory owned by the user, else `.local/state/wren` under the home
 /// folder from the user database. `None` when neither can be found.
 pub fn state_dir(xdg: Option<&OsStr>, euid: u32) -> Option<PathBuf> {
+    state_dir_in(xdg, euid, || home_of(euid))
+}
+
+/// [`state_dir`] with the home folder given by `home`, which is asked only when the variable is not
+/// used. A home folder that is not an absolute path gives `None`: a relative path would be taken from
+/// the current folder of the process.
+pub fn state_dir_in(
+    xdg: Option<&OsStr>,
+    euid: u32,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
     if let Some(dir) = xdg.map(Path::new).filter(|dir| dir.is_absolute()) {
         let owned = open_dir(dir)
             .and_then(|folder| folder.metadata())
@@ -101,7 +112,9 @@ pub fn state_dir(xdg: Option<&OsStr>, euid: u32) -> Option<PathBuf> {
             return Some(dir.to_path_buf());
         }
     }
-    home_of(euid).map(|home| home.join(".local").join("state"))
+    home()
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(".local").join("state"))
 }
 
 /// The home folder of a user from the user database (`getpwuid_r`). `None` when it is not there.
@@ -123,8 +136,14 @@ fn home_of(uid: u32) -> Option<PathBuf> {
     if rc != 0 || found.is_null() {
         return None;
     }
-    // SAFETY: `found` is non-null and points at the `passwd` written above, whose `pw_dir` is a
-    // NUL-terminated string inside `buf`. Both are read before this function returns.
-    let dir = unsafe { CStr::from_ptr((*found).pw_dir) };
+    // SAFETY: `found` is non-null and points at the `passwd` written above, so reading its field is
+    // valid while `passwd` is alive.
+    let pw_dir = unsafe { (*found).pw_dir };
+    if pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: `pw_dir` is non-null and is a NUL-terminated string inside `buf`, which lives until
+    // this function returns; it is copied out before then.
+    let dir = unsafe { CStr::from_ptr(pw_dir) };
     Some(PathBuf::from(OsString::from_vec(dir.to_bytes().to_vec())))
 }

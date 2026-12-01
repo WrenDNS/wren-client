@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use common::{Scratch, now};
 use wren_core::log::{Event, LOG_MAX_BYTES};
-use wren_sys_linux::{LinuxLog, effective_uid, state_dir};
+use wren_sys_linux::{LinuxLog, effective_uid, state_dir, state_dir_in};
 
 /// A state folder of the test's own, mode 0700, with the owner of this process.
 fn state(scratch: &Scratch) -> PathBuf {
@@ -249,4 +249,17 @@ fn a_folder_owned_by_someone_else_is_refused() {
     let dir = state(&scratch);
     wren_folder(&dir);
     assert!(LinuxLog::open(&dir, effective_uid().wrapping_add(1)).is_err());
+}
+
+#[test]
+fn a_home_folder_that_is_not_absolute_gives_no_state_folder() {
+    let uid = effective_uid();
+    let relative = || Some(PathBuf::from("relative-home"));
+    assert_eq!(state_dir_in(None, uid, relative), None);
+    assert_eq!(state_dir_in(None, uid, || None), None);
+    let absolute = || Some(PathBuf::from("/home/someone"));
+    assert_eq!(
+        state_dir_in(None, uid, absolute),
+        Some(PathBuf::from("/home/someone/.local/state"))
+    );
 }

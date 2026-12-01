@@ -18,7 +18,7 @@ mod system;
 mod user_files;
 
 pub use lock::{InstanceLock, take as take_instance_lock};
-pub use log::{LinuxLog, state_dir};
+pub use log::{LinuxLog, state_dir, state_dir_in};
 pub use notice_files::{LinuxNoticeFiles, STATUS_DIR};
 pub use procs::{LinuxProcessInfo, parse_session, parse_stat};
 pub use system::{LinuxLocalTime, SystemClock, effective_uid};
