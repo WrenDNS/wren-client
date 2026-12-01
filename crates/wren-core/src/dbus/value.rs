@@ -6,7 +6,7 @@
 
 use super::names::object_path_valid;
 use super::sig::{alignment, complete_len, is_basic, single};
-use super::{Error, MAX_ARRAY, MAX_DEPTH, MAX_MESSAGE};
+use super::{Error, MAX_ARRAY, MAX_DEPTH, MAX_MESSAGE, MAX_VALUES};
 
 /// One value of the wire format.
 #[derive(Debug, Clone, PartialEq)]
@@ -158,6 +158,18 @@ impl Value {
             Self::Variant(inner) => Some(inner),
             _ => None,
         }
+    }
+
+    /// The number of values this value is made of: itself, and every value inside it. The decoder
+    /// counts the same way against its limit (see [`Reader::with_values`]).
+    pub(crate) fn count(&self) -> usize {
+        let inside: usize = match self {
+            Self::Array { items, .. } | Self::Struct(items) => items.iter().map(Self::count).sum(),
+            Self::Variant(inner) => inner.count(),
+            Self::DictEntry(key, value) => key.count().saturating_add(value.count()),
+            _ => 0,
+        };
+        inside.saturating_add(1)
     }
 
     /// Appends the encoding of this value to `out`. `out` holds the whole message so far, so
@@ -318,7 +330,7 @@ fn put_string(out: &mut Vec<u8>, text: &str, le: bool) -> Result<(), Error> {
 }
 
 fn put_signature(out: &mut Vec<u8>, sig: &[u8]) -> Result<(), Error> {
-    super::sig::validate(sig)?;
+    super::sig::validate_named(sig)?;
     let len = u8::try_from(sig.len()).map_err(|_| Error::TooLarge)?;
     out.push(len);
     out.extend_from_slice(sig);
@@ -365,12 +377,16 @@ fn encode_array(
 }
 
 /// A reader over the bytes of one message. Every read is checked against the end of the message
-/// and against `limit`, the end of the array being read.
+/// and against `limit`, the end of the array being read. The reader also counts the values it
+/// reads: a value in memory is many times larger than its bytes on the wire (a byte of a byte array
+/// becomes a whole [`Value`]), so the count, not the byte length, bounds what one message costs.
 pub(crate) struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
     limit: usize,
     le: bool,
+    /// How many more values may be read.
+    values: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -381,7 +397,14 @@ impl<'a> Reader<'a> {
             buf,
             pos,
             le,
+            values: MAX_VALUES,
         }
+    }
+
+    /// The same reader, allowed to read at most `values` values in all.
+    pub(crate) fn with_values(mut self, values: usize) -> Self {
+        self.values = values;
+        self
     }
 
     /// The current offset.
@@ -460,6 +483,7 @@ impl<'a> Reader<'a> {
 /// Reads one value of the complete type `sig` (exactly one type), at `depth` containers.
 pub(crate) fn decode_value(r: &mut Reader<'_>, sig: &[u8], depth: usize) -> Result<Value, Error> {
     let code = *sig.first().ok_or(Error::Signature)?;
+    r.values = r.values.checked_sub(1).ok_or(Error::TooLarge)?;
     Ok(match code {
         b'y' => Value::Byte(r.take(1)?[0]),
         b'b' => match r.u32()? {
@@ -483,8 +507,10 @@ pub(crate) fn decode_value(r: &mut Reader<'_>, sig: &[u8], depth: usize) -> Resu
             Value::ObjectPath(path.to_owned())
         }
         b'g' => {
+            // A signature that is a value names types and nothing is read by it: it may name
+            // what this client does not read (see `sig::validate_named`).
             let sig = r.signature()?;
-            super::sig::validate(sig)?;
+            super::sig::validate_named(sig)?;
             Value::Signature(text_of(sig)?)
         }
         b'v' => {
@@ -766,6 +792,41 @@ mod tests {
         }
         let mut out = Vec::new();
         assert!(nested.encode_into(&mut out, true, 0).is_ok());
+    }
+
+    #[test]
+    fn the_values_read_are_counted_and_the_count_has_a_limit() {
+        // A byte array of 100 bytes is 101 values: the array and each byte.
+        let array = Value::array("y", vec![Value::Byte(7); 100]).expect("bytes");
+        assert_eq!(array.count(), 101);
+        let mut out = Vec::new();
+        array.encode_into(&mut out, true, 0).expect("encodes");
+        let mut exact = Reader::new(&out, 0, true).with_values(101);
+        assert_eq!(decode_value(&mut exact, b"ay", 0), Ok(array.clone()));
+        let mut short = Reader::new(&out, 0, true).with_values(100);
+        assert_eq!(decode_value(&mut short, b"ay", 0), Err(Error::TooLarge));
+        // Containers count themselves and what they hold.
+        let nested = Value::Variant(Box::new(
+            Value::structure(vec![
+                Value::Int32(1),
+                Value::array(
+                    "{sv}",
+                    vec![Value::DictEntry(
+                        Box::new(Value::string("k")),
+                        Box::new(Value::Variant(Box::new(Value::Bool(true)))),
+                    )],
+                )
+                .expect("a dict"),
+            ])
+            .expect("a struct"),
+        ));
+        assert_eq!(nested.count(), 8);
+        let mut out = Vec::new();
+        nested.encode_into(&mut out, true, 0).expect("encodes");
+        let mut exact = Reader::new(&out, 0, true).with_values(8);
+        assert_eq!(decode_value(&mut exact, b"v", 0), Ok(nested));
+        let mut short = Reader::new(&out, 0, true).with_values(7);
+        assert_eq!(decode_value(&mut short, b"v", 0), Err(Error::TooLarge));
     }
 
     #[test]

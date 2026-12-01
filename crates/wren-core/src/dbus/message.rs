@@ -7,7 +7,9 @@ use super::names::{
 };
 use super::sig::validate;
 use super::value::{Reader, decode_value};
-use super::{Error, MAX_ARRAY, MAX_MESSAGE, Value};
+use super::{
+    Error, MAX_ARRAY, MAX_MESSAGE, MAX_VALUES, PROTOCOL_MAX_ARRAY, PROTOCOL_MAX_MESSAGE, Value,
+};
 
 /// The byte that starts a little-endian header.
 const LITTLE: u8 = b'l';
@@ -191,6 +193,12 @@ impl Message {
         out.extend_from_slice(&[0; 4]);
         put_u32(&mut out, self.serial, le);
         let fields = Value::array("(yv)", self.header_fields(&sig))?;
+        let values = self.body.iter().fold(fields.count(), |sum, value| {
+            sum.saturating_add(value.count())
+        });
+        if values > MAX_VALUES {
+            return Err(Error::TooLarge);
+        }
         fields.encode_into(&mut out, le, 0)?;
         pad_to(&mut out, 8);
         let body_start = out.len();
@@ -287,36 +295,24 @@ impl Message {
             .collect()
     }
 
-    /// Decodes one complete message. `bytes` must hold exactly one frame: a short frame is
-    /// [`Error::Truncated`] and bytes after it are [`Error::Trailing`].
+    /// Decodes one complete message of at most [`MAX_VALUES`] values. `bytes` must hold exactly
+    /// one frame: a short frame is [`Error::Truncated`] and bytes after it are [`Error::Trailing`].
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        Self::decode_within(bytes, MAX_VALUES)
+    }
+
+    /// Decodes one complete message, as [`Message::decode`] does, of at most `values` values
+    /// (header fields included). A message with more is refused with [`Error::TooLarge`] as soon
+    /// as the count is passed, so the memory a message can take is bounded by `values` and by the
+    /// length of the frame, whatever its arrays say.
+    pub fn decode_within(bytes: &[u8], values: usize) -> Result<Self, Error> {
         let total = frame_len(bytes)?;
         match bytes.len().cmp(&total) {
             std::cmp::Ordering::Less => return Err(Error::Truncated),
             std::cmp::Ordering::Greater => return Err(Error::Trailing),
             std::cmp::Ordering::Equal => {}
         }
-        let le = byte_order(bytes)?;
-        let kind = Kind::from_code(bytes[1])?;
-        let flags = bytes[2];
-        let serial = read_u32(bytes.get(8..12).ok_or(Error::Truncated)?, le);
-        if serial == 0 {
-            return Err(Error::Serial);
-        }
-        let mut message = Self::new(kind);
-        message.flags = flags;
-        message.serial = serial;
-        let mut r = Reader::new(bytes, 12, le);
-        let fields = decode_value(&mut r, b"a(yv)", 0)?;
-        r.pad_to(8)?;
-        let mut body_sig: Option<String> = None;
-        if let Value::Array { items, .. } = fields {
-            for item in items {
-                message.set_field(item, &mut body_sig)?;
-            }
-        }
-        message.check_fields()?;
-        let body_sig = body_sig.unwrap_or_default();
+        let (mut message, body_sig, mut r) = Self::header(bytes, values)?;
         validate(body_sig.as_bytes())?;
         let mut body = Vec::new();
         let mut at = 0;
@@ -332,6 +328,45 @@ impl Message {
         }
         message.body = body;
         Ok(message)
+    }
+
+    /// Decodes the header of a message and leaves its body unread: the kind, the flags, the
+    /// serial and the header fields, with an empty `body`. The body signature is checked as a
+    /// signature of the protocol only, because nothing is read by it here. `bytes` must hold the header
+    /// ([`header_len`] bytes) and may hold any part of the body after it. This is what a reader
+    /// needs to answer a call whose body it refuses ([`Error::is_refusal`]) or does not keep.
+    pub fn decode_header(bytes: &[u8]) -> Result<Self, Error> {
+        let head = header_len(bytes)?;
+        let head = bytes.get(..head).ok_or(Error::Truncated)?;
+        Self::header(head, MAX_VALUES).map(|(message, _, _)| message)
+    }
+
+    /// Reads the fixed header and the header fields of `bytes`, which must reach at least to the
+    /// start of the body. Returns the message without its body, the signature of the body (a
+    /// signature of the protocol, not yet checked as one this client reads by), and the reader at
+    /// the start of the body.
+    fn header(bytes: &[u8], values: usize) -> Result<(Self, String, Reader<'_>), Error> {
+        let le = byte_order(bytes)?;
+        let kind = Kind::from_code(*bytes.get(1).ok_or(Error::Truncated)?)?;
+        let flags = *bytes.get(2).ok_or(Error::Truncated)?;
+        let serial = read_u32(bytes.get(8..12).ok_or(Error::Truncated)?, le);
+        if serial == 0 {
+            return Err(Error::Serial);
+        }
+        let mut message = Self::new(kind);
+        message.flags = flags;
+        message.serial = serial;
+        let mut r = Reader::new(bytes, 12, le).with_values(values);
+        let fields = decode_value(&mut r, b"a(yv)", 0)?;
+        r.pad_to(8)?;
+        let mut body_sig: Option<String> = None;
+        if let Value::Array { items, .. } = fields {
+            for item in items {
+                message.set_field(item, &mut body_sig)?;
+            }
+        }
+        message.check_fields()?;
+        Ok((message, body_sig.unwrap_or_default(), r))
     }
 
     /// Stores one decoded header field. A known field must have its protocol type and appear once;
@@ -415,6 +450,51 @@ fn pad_to(out: &mut Vec<u8>, align: usize) {
 /// reader can decide how much to read next. Refuses a frame over [`MAX_MESSAGE`], a header
 /// array over [`MAX_ARRAY`], an unknown byte order, and another protocol version.
 pub fn frame_len(prefix: &[u8]) -> Result<usize, Error> {
+    let total = frame_extent(prefix)?;
+    header_len(prefix)?;
+    if total > MAX_MESSAGE {
+        return Err(Error::TooLarge);
+    }
+    Ok(total)
+}
+
+/// The length of the whole frame that starts with `prefix`, as [`frame_len`] gives it, but
+/// bounded by the protocol's own limits only ([`PROTOCOL_MAX_MESSAGE`], [`PROTOCOL_MAX_ARRAY`]),
+/// not by this client's. A reader uses it to pass over a frame that [`frame_len`] refuses: such a
+/// frame is one a bus relays, and the reader must stay in step with the messages after it.
+pub fn frame_extent(prefix: &[u8]) -> Result<usize, Error> {
+    let (body_len, fields_len) = fixed_lengths(prefix)?;
+    if fields_len > PROTOCOL_MAX_ARRAY {
+        return Err(Error::TooLarge);
+    }
+    let fields_end = FIXED.checked_add(fields_len).ok_or(Error::TooLarge)?;
+    let body_start = fields_end
+        .checked_add(alignment_gap(fields_end, 8))
+        .ok_or(Error::TooLarge)?;
+    let total = body_start.checked_add(body_len).ok_or(Error::TooLarge)?;
+    if total > PROTOCOL_MAX_MESSAGE {
+        return Err(Error::TooLarge);
+    }
+    Ok(total)
+}
+
+/// The length of the header of the frame that starts with `prefix`: the fixed part, the header
+/// fields and the padding to the body. Refuses a header array over [`MAX_ARRAY`], an unknown byte
+/// order, and another protocol version.
+pub fn header_len(prefix: &[u8]) -> Result<usize, Error> {
+    let (_, fields_len) = fixed_lengths(prefix)?;
+    if fields_len > MAX_ARRAY {
+        return Err(Error::TooLarge);
+    }
+    let fields_end = FIXED.checked_add(fields_len).ok_or(Error::TooLarge)?;
+    fields_end
+        .checked_add(alignment_gap(fields_end, 8))
+        .ok_or(Error::TooLarge)
+}
+
+/// The body length and the length of the header fields that the fixed header of `prefix` names,
+/// after the checks of its byte order and its version.
+fn fixed_lengths(prefix: &[u8]) -> Result<(usize, usize), Error> {
     if prefix.len() < FIXED {
         return Err(Error::Truncated);
     }
@@ -424,18 +504,7 @@ pub fn frame_len(prefix: &[u8]) -> Result<usize, Error> {
     }
     let body_len = usize::try_from(read_u32(&prefix[4..8], le)).map_err(|_| Error::TooLarge)?;
     let fields_len = usize::try_from(read_u32(&prefix[12..16], le)).map_err(|_| Error::TooLarge)?;
-    if fields_len > MAX_ARRAY {
-        return Err(Error::TooLarge);
-    }
-    let fields_end = FIXED.checked_add(fields_len).ok_or(Error::TooLarge)?;
-    let body_start = fields_end
-        .checked_add(alignment_gap(fields_end, 8))
-        .ok_or(Error::TooLarge)?;
-    let total = body_start.checked_add(body_len).ok_or(Error::TooLarge)?;
-    if total > MAX_MESSAGE {
-        return Err(Error::TooLarge);
-    }
-    Ok(total)
+    Ok((body_len, fields_len))
 }
 
 /// The number of zero bytes that pad `at` up to a multiple of `align`.

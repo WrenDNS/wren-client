@@ -520,3 +520,243 @@ fn the_padding_of_an_empty_array_is_there_and_must_be_zero() {
     let short = frame(signal_fields("ax"), &[0; 4]);
     assert!(Message::decode(&short).is_err());
 }
+
+/// A signal with a body of byte arrays, `count` bytes in all, each array under the array cap.
+fn signal_of_bytes(count: usize) -> Vec<u8> {
+    let mut body = Vec::new();
+    let mut signature = String::new();
+    let mut left = count;
+    while left > 0 {
+        let take = left.min(MAX_ARRAY - 8);
+        while !body.len().is_multiple_of(4) {
+            body.push(0);
+        }
+        body.extend_from_slice(&u32::try_from(take).expect("a length").to_le_bytes());
+        body.extend(std::iter::repeat_n(1u8, take));
+        signature.push_str("ay");
+        left -= take;
+    }
+    frame(signal_fields(&signature), &body)
+}
+
+#[test]
+fn a_message_of_more_values_than_the_limit_is_refused_while_it_is_read() {
+    // The header of this signal is 17 values: the array of fields, and for each of the four
+    // fields a struct, a byte, a variant and the variant's value. Each array of the body is one
+    // more, and each of its bytes one more.
+    let small = signal_of_bytes(100);
+    let message = Message::decode(&small).expect("a small message is read");
+    let values = 17 + message.body.iter().map(Value::count).sum::<usize>();
+    assert_eq!(values, 17 + 101);
+    assert!(
+        Message::decode_within(&small, values).is_ok(),
+        "exactly the count is allowed"
+    );
+    assert_eq!(
+        Message::decode_within(&small, values - 1),
+        Err(Error::TooLarge),
+        "one value over the count"
+    );
+    // A megabyte of bytes would be a million values in memory. It is refused at the limit.
+    let big = signal_of_bytes(MAX_MESSAGE - 1024);
+    assert_eq!(
+        frame_len(&big),
+        Ok(big.len()),
+        "the frame itself is under the cap"
+    );
+    assert_eq!(Message::decode(&big), Err(Error::TooLarge));
+    assert!(Error::TooLarge.is_refusal());
+    // The same holds for the cheapest container: an empty array is four bytes on the wire.
+    let count = 2048;
+    let mut body = u32::try_from(4 * count)
+        .expect("a length")
+        .to_le_bytes()
+        .to_vec();
+    body.extend(std::iter::repeat_n(0u8, 4 * count));
+    let empties = frame(signal_fields("aay"), &body);
+    assert!(
+        Message::decode(&empties).is_ok(),
+        "the arrays are well formed"
+    );
+    assert_eq!(
+        Message::decode_within(&empties, 1024),
+        Err(Error::TooLarge),
+        "empty arrays count as values"
+    );
+}
+
+#[test]
+fn the_encoder_refuses_more_values_than_the_limit() {
+    let bytes = |count: usize| Value::array("y", vec![Value::Byte(0); count]).expect("bytes");
+    // Two arrays under the array cap that together pass the value limit.
+    let mut signal = Message::signal("/a", "org.a.B", "C", vec![bytes(9000), bytes(9000)]);
+    signal.serial = 5;
+    assert_eq!(signal.encode(), Err(Error::TooLarge));
+    signal.body = vec![bytes(9000)];
+    let encoded = signal.encode().expect("under the limit");
+    assert_eq!(Message::decode(&encoded), Ok(signal));
+}
+
+#[test]
+fn the_header_is_read_alone_when_the_body_is_refused_or_missing() {
+    let mut call = Message::call("org.a.B", "/x", "org.a.B", "Take", vec![Value::Uint32(7)]);
+    call.serial = 41;
+    call.sender = Some(":1.9".to_owned());
+    let bytes = call.encode().expect("encodes");
+    let head = header_len(&bytes).expect("the length of the header");
+    assert!(head < bytes.len() && head.is_multiple_of(8));
+    let mut expected = call.clone();
+    expected.body = Vec::new();
+    assert_eq!(Message::decode_header(&bytes), Ok(expected.clone()));
+    assert_eq!(
+        Message::decode_header(&bytes[..head]),
+        Ok(expected),
+        "the header alone is enough"
+    );
+    assert_eq!(
+        Message::decode_header(&bytes[..head - 1]),
+        Err(Error::Truncated),
+        "a header that is not all there"
+    );
+    // A body over the array cap: the message is refused, its header is still read.
+    let over = u32::try_from(MAX_ARRAY + 1).expect("a length");
+    let mut body = over.to_le_bytes().to_vec();
+    body.extend(std::iter::repeat_n(0u8, MAX_ARRAY + 1));
+    let mut fields = signal_fields("ay");
+    fields.push(field(7, Value::Str(":1.9".to_owned())));
+    let refused = frame(fields, &body);
+    let error = Message::decode(&refused).expect_err("over the array cap");
+    assert!(error.is_refusal());
+    let header = Message::decode_header(&refused).expect("the header is read");
+    assert_eq!(header.sender.as_deref(), Some(":1.9"));
+    assert_eq!(header.member.as_deref(), Some("Changed"));
+    assert!(header.body.is_empty());
+    // A malformed header is refused by the header read too.
+    let mut bad = bytes.clone();
+    bad[8..12].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(Message::decode_header(&bad), Err(Error::Serial));
+}
+
+#[test]
+fn a_frame_over_the_cap_still_has_an_extent_up_to_the_limit_of_the_protocol() {
+    let mut prefix = [0u8; 16];
+    prefix[0] = b'l';
+    prefix[3] = 1;
+    prefix[4..8].copy_from_slice(&(8 * MAX_MESSAGE as u32).to_le_bytes());
+    assert_eq!(frame_len(&prefix), Err(Error::TooLarge));
+    assert_eq!(frame_extent(&prefix), Ok(8 * MAX_MESSAGE + 16));
+    assert_eq!(header_len(&prefix), Ok(16));
+    prefix[4..8].copy_from_slice(&(PROTOCOL_MAX_MESSAGE as u32 - 16).to_le_bytes());
+    assert_eq!(
+        frame_extent(&prefix),
+        Ok(PROTOCOL_MAX_MESSAGE),
+        "exactly the limit of the protocol"
+    );
+    prefix[4..8].copy_from_slice(&(PROTOCOL_MAX_MESSAGE as u32 - 15).to_le_bytes());
+    assert_eq!(
+        frame_extent(&prefix),
+        Err(Error::TooLarge),
+        "one byte over it"
+    );
+    prefix[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(frame_extent(&prefix), Err(Error::TooLarge));
+    // A header array over the cap of this client: the frame has an extent, its header no length.
+    prefix[4..8].copy_from_slice(&0u32.to_le_bytes());
+    prefix[12..16].copy_from_slice(&(MAX_ARRAY as u32 + 1).to_le_bytes());
+    assert_eq!(frame_extent(&prefix), Ok(16 + MAX_ARRAY + 1 + 7));
+    assert_eq!(header_len(&prefix), Err(Error::TooLarge));
+    assert_eq!(frame_len(&prefix), Err(Error::TooLarge));
+    prefix[12..16].copy_from_slice(&(PROTOCOL_MAX_ARRAY as u32 + 1).to_le_bytes());
+    assert_eq!(frame_extent(&prefix), Err(Error::TooLarge));
+    // The byte order and the version are checked by each of the three.
+    prefix[0] = b'X';
+    assert_eq!(frame_extent(&prefix), Err(Error::Endian));
+    assert_eq!(header_len(&prefix), Err(Error::Endian));
+    prefix[0] = b'B';
+    prefix[3] = 2;
+    assert_eq!(frame_extent(&prefix), Err(Error::Version));
+    assert_eq!(header_len(&prefix), Err(Error::Version));
+    assert_eq!(frame_extent(&prefix[..15]), Err(Error::Truncated));
+}
+
+#[test]
+fn a_message_over_a_limit_is_a_refusal_and_a_malformed_one_is_not() {
+    // What a bus relays from any program: well formed, and over one of the limits of this client.
+    let over = u32::try_from(MAX_ARRAY + 1).expect("a length");
+    let mut big_array = over.to_le_bytes().to_vec();
+    big_array.extend(std::iter::repeat_n(0u8, MAX_ARRAY + 1));
+    let mut deep_variant = Vec::new();
+    for _ in 0..MAX_DEPTH {
+        deep_variant.extend_from_slice(&[1u8, b'v', 0]);
+    }
+    deep_variant.extend_from_slice(&[1, b'y', 0, 7]);
+    let refusals: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "an array over the cap",
+            frame(signal_fields("ay"), &big_array),
+        ),
+        (
+            "variants past the depth cap",
+            frame(signal_fields("v"), &deep_variant),
+        ),
+        (
+            "a variant of a descriptor",
+            frame(signal_fields("v"), &[1, b'h', 0, 0, 0, 0, 0, 0]),
+        ),
+        ("too many values", signal_of_bytes(MAX_VALUES + 1)),
+    ];
+    for (name, bytes) in refusals {
+        let error = Message::decode(&bytes).expect_err(name);
+        assert!(error.is_refusal(), "{name}: {error:?}");
+        assert!(
+            Message::decode_header(&bytes).is_ok(),
+            "{name}: the header is read"
+        );
+    }
+    // A body signature the client does not read by: the message is refused, and its header is
+    // still read, so that a call can be answered. The frames are made with a signature of
+    // bytes, which is then replaced.
+    let mut deep_array = frame(signal_fields(&"y".repeat(MAX_DEPTH + 2)), &[0; 4]);
+    let at = deep_array
+        .windows(MAX_DEPTH + 2)
+        .position(|window| window.iter().all(|byte| *byte == b'y'))
+        .expect("the signature is in the header");
+    deep_array[at..=at + MAX_DEPTH].fill(b'a');
+    for bytes in [frame_with_byte_signature(b'h', &[0; 4]), deep_array] {
+        assert!(Message::decode(&bytes).expect_err("refused").is_refusal());
+        assert!(Message::decode_header(&bytes).is_ok());
+    }
+    // A signature that is a value names types only: it may name a descriptor.
+    let named = Message::decode(&frame(signal_fields("g"), &[1, b'h', 0]))
+        .expect("a signature value is data");
+    assert_eq!(named.body, vec![Value::Signature("h".to_owned())]);
+    assert_eq!(
+        Message::decode(&named.encode().expect("it is written again")),
+        Ok(named)
+    );
+    // What no bus relays.
+    let malformed: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "padding that is not zero",
+            frame(signal_fields("yu"), &[1, 9, 0, 0, 5, 0, 0, 0]),
+        ),
+        ("a boolean of 2", frame(signal_fields("b"), &[2, 0, 0, 0])),
+        (
+            "bad UTF-8",
+            frame(signal_fields("s"), &[1, 0, 0, 0, 0xc3, 0]),
+        ),
+        (
+            "a body longer than its signature",
+            frame(signal_fields("y"), &[1, 2]),
+        ),
+        (
+            "an array past the end",
+            frame(signal_fields("au"), &[100, 0, 0, 0, 1, 0, 0, 0]),
+        ),
+        ("an unknown type", frame_with_byte_signature(b'Z', &[0])),
+    ];
+    for (name, bytes) in malformed {
+        let error = Message::decode(&bytes).expect_err(name);
+        assert!(!error.is_refusal(), "{name}: {error:?}");
+    }
+}
