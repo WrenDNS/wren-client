@@ -17,7 +17,7 @@ jobs:
   msi:
     name: Build the MSI and run the install tests
     runs-on: windows-2025
-    timeout-minutes: 40
+    timeout-minutes: 25
     env:
       # The test values of the build. The owner's publisher name and version policy are not
       # decided yet, so these are test values only, and the build takes them as parameters.
@@ -80,10 +80,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "build of $version failed" }
           }
 
-      # The install tests (design 7.1, 11.3 check 7 and 11.4) run in this step, in the foreground: a
-      # process detached from a step is ended by the runner a few seconds after the step that started
-      # it. Every process the tests start has its own input and output files and a time limit, so
-      # none holds this step's handles.
+      # The install tests (design 7.1 and 11.3 check 7) run in the foreground of this step, as the
+      # administrator the runner is. Every msiexec call has a time limit and its own log.
       - name: Run the install tests
         shell: pwsh
         timeout-minutes: 20

@@ -53,10 +53,28 @@ from an immediate action of the same name.
 
 ## Tests
 
-`test/run-tests.ps1` runs on the hosted runner only. It installs A, checks the files, the
-shortcut, the task and its settings, makes a throwaway standard account for the attempts that must
-fail, upgrades A to B with a tray started beforehand, tries a downgrade, repairs as administrator
-and as the standard account, reads the MSI tables and uninstalls.
+`test/run-tests.ps1` runs on the hosted runner only, in the foreground of its workflow step, as the
+administrator the runner is. It never logs on as another account. It installs A and checks the
+files, the shortcut and the task; it reads the security descriptors of the installed files, the
+registry key, the shortcut, the task and its folder and fails on any write, change, delete or
+take-ownership right given to an identity other than Administrators, SYSTEM, TrustedInstaller or
+CREATOR OWNER (matched by well-known SID, so it works on any language), and on an owner that is not
+one of those. It starts a tray from the task, upgrades A to B,
+tries a downgrade, repairs as administrator, reads the MSI tables and uninstalls. Each msiexec call
+has a time limit and its own `/l*v` log; the last 60 lines of a failing log are printed. The job
+has a time limit of 25 minutes.
+
+### Checks by hand
+
+The runner test does not log on as a standard user, so it does not prove what a person sees. Check
+each of these once on a real computer (Windows 11, with an administrator and a standard user):
+
+1. Sign in as the standard user: the tray starts from the `\Wren\Tray` task.
+2. As the standard user, try to delete or change a file in `C:\Program Files\Wren`: it is refused.
+3. As the standard user, start a repair of Wren (Apps and features, or `msiexec /fa`): it asks for
+   an administrator, and the installed files and the task stay as they are.
+4. Sign in as the standard user, then uninstall as an administrator: the uninstall stops that
+   user's tray.
 
 ## Parameters with no default (owner's values)
 
