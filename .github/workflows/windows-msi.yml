@@ -124,11 +124,25 @@ jobs:
               for ($i = $shown; $i -lt $all.Count; $i++) { Write-Output $all[$i] }
               $shown = $all.Count
             }
-            # No new line for 90 seconds: say what is running, so a stall can be read from the log.
-            if (((Get-Date) - $quiet).TotalSeconds -ge 90) {
+            # No new line for 45 seconds: say what is running, so a stall can be read from the log.
+            if (((Get-Date) - $quiet).TotalSeconds -ge 45) {
               $quiet = Get-Date
               $alive = [bool](Get-Process -Id $testPid -ErrorAction SilentlyContinue)
-              Write-Output "--- quiet for 90 s; the test process $testPid is alive: $alive"
+              Write-Output "--- quiet for 45 s; the test process $testPid is alive: $alive"
+              if (-not $alive -and -not (Test-Path -LiteralPath $done)) {
+                # The test process ended without writing its exit file: it was ended from outside.
+                Write-Output '--- the test process is gone without an exit file; the event log since the start of the tests:'
+                $since = (Get-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'install-tests-pid.txt')).LastWriteTime
+                foreach ($log in @('Application', 'System', 'Security')) {
+                  try {
+                    Get-WinEvent -FilterHashtable @{ LogName = $log; StartTime = $since } -MaxEvents 400 -ErrorAction Stop |
+                      Where-Object { $_.Id -in @(1000, 1001, 1002, 1026, 4688, 4689, 4624, 4634, 4647, 4648, 7036, 7045, 6005, 6006, 1074, 1076) -or $_.Level -le 3 } |
+                      Where-Object { $_.Id -ne 4688 -and $_.Id -ne 4689 -or $_.Message -match 'pwsh|powershell|schtasks|wren' } |
+                      Select-Object -First 40 | ForEach-Object { Write-Output ("{0} [{1}] {2} {3}: {4}" -f $_.TimeCreated.ToString('HH:mm:ss'), $log, $_.Id, $_.ProviderName, (($_.Message -split "`r?`n" | Select-Object -First 4) -join ' | ')) }
+                  } catch { Write-Output "event log $log : $($_.Exception.Message)" }
+                }
+                break
+              }
               Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(pwsh|powershell|wren|msiexec|schtasks|conhost|taskhostw|icacls)$' } |
                 Select-Object Id, Name, SessionId, Responding, CPU | Format-Table -AutoSize | Out-String -Width 200 | Write-Output
             }
