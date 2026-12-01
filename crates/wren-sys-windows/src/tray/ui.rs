@@ -67,6 +67,10 @@ pub const WM_APP_TEST_CHOOSE: u32 = WM_APP + 4;
 /// system object is left behind (test hooks only). The count is the first parameter.
 #[cfg(feature = "test-hooks")]
 pub const WM_APP_TEST_MENUS: u32 = WM_APP + 6;
+/// The window message a test posts to make the user interface thread panic, to see the hook's line and
+/// the exit code (test hooks only).
+#[cfg(feature = "test-hooks")]
+pub const WM_APP_TEST_PANIC: u32 = WM_APP + 7;
 
 /// The notification-area event for a key that selects the icon (`WM_USER` + 1, design 2.6).
 const NIN_KEYSELECT: u32 = WM_USER + 1;
@@ -235,6 +239,7 @@ pub fn create(
         stopping: false,
     };
     UI.with(|cell| *cell.borrow_mut() = Some(ui));
+    super::panic::WINDOW.store(window as usize, std::sync::atomic::Ordering::SeqCst);
     Ok(window)
 }
 
@@ -321,9 +326,15 @@ unsafe extern "system" fn window_procedure(
             0
         }
         WM_APP_PING => {
+            #[cfg(feature = "test-hooks")]
+            with_ui(|ui| {
+                let _ = ui.inbound.send(Inbound::Probe("ping-answered".to_owned()));
+            });
             send(Msg::UiAlive);
             0
         }
+        #[cfg(feature = "test-hooks")]
+        WM_APP_TEST_PANIC => panic!("test panic on the user interface thread"),
         WM_CONTEXTMENU => {
             show_menu(None);
             0
@@ -433,6 +444,9 @@ fn on_taskbar_created() {
     with_ui(|ui| {
         ui.icon_present = false;
         if ui.wanted.is_some() {
+            // An icon the system still holds (a broadcast with no restart) would make the add fail as a
+            // duplicate, so it is taken down first; a delete of an absent icon does nothing.
+            delete_icon(ui);
             let added = add_icon(ui);
             ui.icon_present = added;
             report(ui, added);
@@ -503,8 +517,23 @@ fn add_icon(ui: &mut Ui) -> bool {
 
 /// Removes the icon from the notification area.
 fn delete_icon(ui: &mut Ui) {
-    let record = icon_record(ui, NIF_MESSAGE);
-    // SAFETY: `record` is a complete record of this process's icon, alive for the call.
+    remove_icon_of(ui.window as usize);
+}
+
+/// Removes this process's icon of the window given by its number, from any thread. The panic hook uses
+/// it, so a process that a panic ends does not leave a dead icon in the notification area.
+pub fn remove_icon_of(window: usize) {
+    if window == 0 {
+        return;
+    }
+    // SAFETY: the record is plain data; only the size, the window and the id are set, which is all a
+    // delete reads.
+    let mut record: NOTIFYICONDATAW = unsafe { zeroed() };
+    record.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    record.hWnd = window as HWND;
+    record.uID = ICON_ID;
+    // SAFETY: `record` is a complete record of this process's icon, alive for the call. A window that
+    // is not this process's, or an icon that is not there, makes the call fail and changes nothing.
     unsafe { Shell_NotifyIconW(NIM_DELETE, &record) };
 }
 
@@ -853,7 +882,17 @@ fn stop() {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
     use super::*;
+
+    /// The tests that make system objects take this lock, so a count of the process's objects is not
+    /// moved by another test's objects.
+    static GUI_LOCK: Mutex<()> = Mutex::new(());
+
+    fn gui_lock() -> MutexGuard<'static, ()> {
+        GUI_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     #[test]
     fn a_wide_copy_keeps_the_terminator_and_never_splits_a_pair() {
@@ -901,6 +940,7 @@ mod tests {
 
     #[test]
     fn the_icon_picture_is_made_at_each_small_icon_size_in_both_looks() {
+        let _lock = gui_lock();
         for side in [16_u32, 20, 24, 32] {
             for style in [Style::Colour, Style::HighContrast] {
                 let icon = make_icon(side, style);
@@ -911,8 +951,68 @@ mod tests {
         }
     }
 
+    /// The number of GDI or USER objects this process holds (`GR_GDIOBJECTS` is 0, `GR_USEROBJECTS` is 1).
+    fn gui_objects(kind: u32) -> u32 {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetGuiResources};
+        // SAFETY: the pseudo handle of this process is valid for the call.
+        unsafe { GetGuiResources(GetCurrentProcess(), kind) }
+    }
+
+    #[test]
+    fn making_and_destroying_the_icon_picture_many_times_leaves_no_gdi_or_user_object() {
+        let _lock = gui_lock();
+        // The first pass warms any one-time allocation of the system.
+        for style in [Style::Colour, Style::HighContrast] {
+            let icon = make_icon(16, style);
+            // SAFETY: made above, destroyed once.
+            unsafe { DestroyIcon(icon) };
+        }
+        let gdi = gui_objects(0);
+        let user = gui_objects(1);
+        for round in 0..1000_u32 {
+            let side = [16_u32, 20, 24, 32][(round % 4) as usize];
+            let style = if round % 2 == 0 {
+                Style::Colour
+            } else {
+                Style::HighContrast
+            };
+            let icon = make_icon(side, style);
+            assert!(!icon.is_null());
+            // SAFETY: made above, destroyed once.
+            unsafe { DestroyIcon(icon) };
+        }
+        assert_eq!(gui_objects(0), gdi, "GDI objects left behind");
+        assert_eq!(gui_objects(1), user, "USER objects left behind");
+    }
+
+    #[test]
+    fn building_and_destroying_the_menu_many_times_leaves_no_user_object() {
+        let _lock = gui_lock();
+        let rows = vec![
+            Row::Text("This computer is monitored & watched.".to_owned()),
+            Row::Link {
+                label: "Read more".to_owned(),
+                url: "https://xdr.example.test/".to_owned(),
+            },
+            Row::Text("\u{6f22}\u{5b57} \u{1F600}".to_owned()),
+        ];
+        let warm = build_menu(&rows);
+        assert!(!warm.is_null());
+        // SAFETY: made above, destroyed once.
+        unsafe { DestroyMenu(warm) };
+        let user = gui_objects(1);
+        for _ in 0..2000 {
+            let menu = build_menu(&rows);
+            assert!(!menu.is_null());
+            // SAFETY: made above, destroyed once.
+            unsafe { DestroyMenu(menu) };
+        }
+        assert_eq!(gui_objects(1), user, "menus left behind");
+    }
+
     #[test]
     fn a_size_the_art_cannot_draw_gives_no_icon() {
+        let _lock = gui_lock();
         assert!(make_icon(0, Style::Colour).is_null());
     }
 }

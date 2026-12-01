@@ -7,6 +7,7 @@
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind, set_hook};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use wren_core::clock::Clock;
 use wren_core::log::panic_site;
@@ -16,6 +17,9 @@ use crate::system::SystemClock;
 
 /// The exit code of a process that a panic outside the driver's step ended.
 pub const EXIT_PANIC: i32 = 3;
+
+/// The hidden window's number, set once the window exists, so the hook can take its icon down.
+pub static WINDOW: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     /// True while this thread runs a guarded step, where a panic is caught and the process goes on.
@@ -48,6 +52,7 @@ pub fn install(log: LogSite) {
             let _ = open.write(SystemClock::new().wall(), panic_site(file, line));
         }
         if !in_guard() {
+            super::ui::remove_icon_of(WINDOW.load(Ordering::SeqCst));
             std::process::exit(EXIT_PANIC);
         }
     }));
