@@ -13,6 +13,8 @@
     clippy::panic
 )]
 
+use std::time::Duration;
+
 use crate::explain_url::explain_link;
 use crate::ifaces::IconState;
 use crate::panel::Row;
@@ -80,6 +82,59 @@ pub fn icon_state_after_add(added: bool) -> IconState {
     } else {
         IconState::Hidden
     }
+}
+
+/// What the tray does with its icon when the taskbar says it was made again (design 3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskbarStep {
+    /// No icon is wanted: nothing is done.
+    Nothing,
+    /// The taskbar still has the icon: it is left as it is.
+    Keep,
+    /// The taskbar has lost the icon: it is added again.
+    Add,
+}
+
+/// The step for the taskbar's re-creation message. `wanted` says an icon is wanted, and
+/// `still_there` that the taskbar still accepted a change of the icon. After a real restart of the
+/// taskbar the icon is gone and is added again. The message can also come with no restart (any
+/// program of the same user can send it); the icon is then kept, not taken down and added again,
+/// so such a sender cannot make the notice blink.
+pub fn after_taskbar_created(wanted: bool, still_there: bool) -> TaskbarStep {
+    match (wanted, still_there) {
+        (false, _) => TaskbarStep::Nothing,
+        (true, true) => TaskbarStep::Keep,
+        (true, false) => TaskbarStep::Add,
+    }
+}
+
+/// How often the tray asks the taskbar whether it still has the icon.
+pub const ICON_CHECK_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether it is time to ask the taskbar again whether it still has the icon. `since_last` is the
+/// time since the last check or add, `None` when there was none. The driver says at every step
+/// that the icon is wanted; with this the taskbar is asked at most once per [`ICON_CHECK_EVERY`].
+/// An icon that another program of the same user took down, or that a restart of the taskbar lost
+/// without its message reaching the tray, is so added again within one poll.
+pub fn icon_check_due(since_last: Option<Duration>) -> bool {
+    since_last.is_none_or(|passed| passed >= ICON_CHECK_EVERY)
+}
+
+/// Whether the tray shuts senders of a lower integrity level out of the two window messages that
+/// the notification area opens to them: the icon's callback message and the taskbar's re-creation
+/// message (design 10.6). Through the first, a sandboxed program of the same user could say a
+/// balloon was shown that was not, and so put `notified_at` into the presence file; through the
+/// second, it could make the icon blink. The taskbar is never below a tray that is not elevated,
+/// so nothing it sends is lost. An elevated tray (design 2.5) leaves both open, because the taskbar
+/// may then be the lower one, and its messages are the icon's clicks and the balloon's answer.
+pub fn shuts_out_lower_senders(elevated: bool) -> bool {
+    !elevated
+}
+
+/// Whether a callback of the notification area is for this tray's icon: under version 4 the icon's
+/// id is the high word of the second parameter (design 3.4). A callback for another id is dropped.
+pub fn callback_is_for(icon_id: u32, high_word: u32) -> bool {
+    icon_id == high_word
 }
 
 /// The first `max` characters of `text`, by Unicode scalar values, never cut inside one. A value
@@ -189,6 +244,44 @@ mod tests {
     fn the_icon_is_unknown_when_added_and_hidden_when_not() {
         assert_eq!(icon_state_after_add(true), IconState::Unknown);
         assert_eq!(icon_state_after_add(false), IconState::Hidden);
+    }
+
+    #[test]
+    fn a_taskbar_message_adds_the_icon_again_only_when_the_taskbar_lost_it() {
+        assert_eq!(after_taskbar_created(true, false), TaskbarStep::Add);
+        assert_eq!(
+            after_taskbar_created(true, true),
+            TaskbarStep::Keep,
+            "a message with no restart does not take the icon down"
+        );
+        assert_eq!(after_taskbar_created(false, false), TaskbarStep::Nothing);
+        assert_eq!(after_taskbar_created(false, true), TaskbarStep::Nothing);
+    }
+
+    #[test]
+    fn the_taskbar_is_asked_about_the_icon_at_most_once_in_ten_seconds() {
+        assert!(icon_check_due(None), "never asked: ask now");
+        assert!(!icon_check_due(Some(Duration::ZERO)));
+        assert!(!icon_check_due(Some(Duration::from_millis(9_999))));
+        assert!(icon_check_due(Some(Duration::from_secs(10))));
+        assert!(icon_check_due(Some(Duration::from_secs(3_600))));
+    }
+
+    #[test]
+    fn only_a_tray_that_is_not_elevated_shuts_out_lower_senders() {
+        assert!(shuts_out_lower_senders(false));
+        assert!(
+            !shuts_out_lower_senders(true),
+            "the taskbar may be below an elevated tray, and must still reach it"
+        );
+    }
+
+    #[test]
+    fn a_callback_counts_only_with_the_icons_own_id() {
+        assert!(callback_is_for(1, 1));
+        assert!(!callback_is_for(1, 0));
+        assert!(!callback_is_for(1, 2));
+        assert!(!callback_is_for(1, 0xffff));
     }
 
     #[test]
