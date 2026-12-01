@@ -466,3 +466,19 @@ fn the_frame_length_is_the_length_of_the_encoded_message() {
     let bytes = sample_call().encode().expect("encodes");
     assert_eq!(frame_len(&bytes), Ok(bytes.len()));
 }
+
+/// A NaN is not equal to itself as a value, so the round trip of a double is checked as bytes: the
+/// payload of the NaN is kept and what the decoder reads, the encoder writes again unchanged.
+#[test]
+fn a_double_that_is_not_a_number_round_trips_as_the_same_bytes() {
+    let mut signal = Message::signal(
+        "/org/example",
+        "org.example.Iface",
+        "Changed",
+        vec![Value::Double(f64::from_bits(0x7ff8_0000_0000_0123))],
+    );
+    signal.serial = 5;
+    let bytes = signal.encode().expect("encodes");
+    let back = Message::decode(&bytes).expect("decodes");
+    assert_eq!(back.encode().expect("encodes again"), bytes);
+}
