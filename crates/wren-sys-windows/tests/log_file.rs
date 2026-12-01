@@ -18,8 +18,7 @@ use wren_sys_windows::{WindowsLog, current_user_sid, open_log_at};
 fn a_log_line_is_written_with_the_time_and_the_closed_words() {
     let scratch = Scratch::new("winlog-line");
     let local = scratch.path().to_path_buf();
-    let mut log =
-        open_log_at(&local, &current_user_sid().expect("the user's SID")).expect("the log opens");
+    let mut log = open_log_at(&local, &me()).expect("the log opens");
     log.write(now(), Event::Stop).expect("written");
     log.write(now(), Event::Untrusted("status.owner"))
         .expect("written");
@@ -34,8 +33,7 @@ fn a_log_line_is_written_with_the_time_and_the_closed_words() {
 fn the_log_rotates_once_when_it_would_pass_the_cap() {
     let scratch = Scratch::new("winlog-rotate");
     let local = scratch.path().to_path_buf();
-    let mut log =
-        open_log_at(&local, &current_user_sid().expect("the user's SID")).expect("the log opens");
+    let mut log = open_log_at(&local, &me()).expect("the log opens");
     for _ in 0..(LOG_MAX_BYTES / 40) {
         log.write(now(), Event::Untrusted("status.owner"))
             .expect("written");
@@ -57,7 +55,7 @@ fn a_folder_that_is_a_link_is_refused_and_nothing_is_written_through_it() {
         eprintln!("skipped: this system does not let a test make a folder link");
         return;
     }
-    assert!(open_log_at(&local, &current_user_sid().expect("the user's SID")).is_err());
+    assert!(open_log_at(&local, &me()).is_err());
     assert!(!elsewhere.join("wren.log").exists());
 }
 
@@ -75,8 +73,15 @@ use common::make_junction;
 /// The length of the line `Event::Stop` makes at the test's time.
 const STOP_LINE: u64 = 26;
 
+/// The owner the folders this test run makes get, which the log's owner test is given as the user. A
+/// standard run owns what it makes. An elevated run makes files owned by the Administrators group, `S-1-5-32-544`
+/// (the system's default), so the test names that owner there; the product writes no log when elevated.
 fn me() -> Vec<u8> {
-    current_user_sid().expect("the user's SID")
+    if wren_sys_windows::is_elevated() {
+        vec![1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0]
+    } else {
+        current_user_sid().expect("the user's SID")
+    }
 }
 
 #[test]
