@@ -6,3 +6,5 @@ Thumbs.db
 .superpowers/
 __pycache__/
 dist/
+*.cdx.json
+*.cdx.xml
