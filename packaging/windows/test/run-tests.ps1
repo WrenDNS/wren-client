@@ -397,7 +397,7 @@ function Wait-Trays {
     $deadline = (Get-Date).AddSeconds($ToolLimit)
     while ($true) {
         $ids = @(Get-TrayProcesses | ForEach-Object { $_.Id })
-        if ($ids.Count -gt 0 -or (Get-Date) -gt $deadline) { return , $ids }
+        if ($ids.Count -gt 0 -or (Get-Date) -gt $deadline) { return $ids }
         Start-Sleep -Seconds 2
     }
 }
@@ -420,7 +420,7 @@ function Get-WrenActionsRun([string[]]$LogLines) {
         $m = [regex]::Match($line, 'Doing action: ((?:Set)?Wren\w*)')
         if ($m.Success) { $names += $m.Groups[1].Value }
     }
-    return , $names
+    return $names
 }
 
 # Passes when the log of a run shows each expected Wren action exactly once and no other. $Marker
