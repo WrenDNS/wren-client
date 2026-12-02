@@ -27,7 +27,7 @@ jobs:
   msi:
     name: Build the MSI
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       # The publisher (owner decision of 2026-12-02). The build takes it as a parameter.
       WREN_MSI_MANUFACTURER: Wren
@@ -58,22 +58,17 @@ jobs:
           Expand-Archive -LiteralPath $zip -DestinationPath $wix
           Write-Output "WiX binaries in $wix"
 
-      # The release program and the custom-action DLL, built with the MSVC target. The toolchain is the
-      # one rust-toolchain.toml pins; the lock file is used as it is. Both link the C runtime
-      # statically through .cargo/config.toml (a clean Windows install does not ship
-      # VCRUNTIME140.dll); a RUSTFLAGS value in the environment would replace that, so none is set.
+      # The release program and the custom-action DLL, built with the MSVC target by the one build
+      # script that every release build uses (packaging/repro/build-programs.sh). The script gives
+      # cargo the flags that make the files the same on every machine, refuses environment settings
+      # that would change them (a RUSTFLAGS value would also replace the static C runtime setting of
+      # .cargo/config.toml, so none is set), checks that neither file needs the Visual C++ runtime
+      # (check-imports.ps1), scans both for build paths, and writes SHA256SUMS and build-info.txt.
+      # The toolchain is the one rust-toolchain.toml pins; the lock file is used as it is. The files
+      # go to a folder outside the checkout, and the later steps read them from there.
       - name: Build the program and the custom-action DLL
-        shell: pwsh
-        run: |
-          cargo build -p wren -p wren-msi-ca --release --locked
-          if ($LASTEXITCODE -ne 0) { throw 'build failed' }
-          # The import and delay-load tables of both files must name no Visual C++ runtime DLL.
-          $paths = @('wren.exe', 'wren_msi_ca.dll' | ForEach-Object { (Resolve-Path (Join-Path 'target\release' $_)).Path })
-          & (Join-Path $PWD 'packaging\windows\check-imports.ps1') -Path $paths
-          if ($LASTEXITCODE -ne 0) { throw 'a file needs the Visual C++ runtime' }
-          foreach ($path in $paths) {
-            Write-Output "$(Split-Path -Leaf $path) SHA-256 $((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash)"
-          }
+        shell: bash
+        run: sh packaging/repro/build-programs.sh windows-x86_64 "$RUNNER_TEMP/programs"
 
       # The version of the package of this commit (owner decision of 2026-12-02): major.minor.patch
       # from the Cargo workspace version, as cargo itself reads it, and the run number as the fourth
@@ -108,8 +103,9 @@ jobs:
       - name: Build the MSI of this commit and the test MSIs of version A, A1 and B
         shell: pwsh
         run: |
-          $program = (Resolve-Path 'target\release\wren.exe').Path
-          $ca = (Resolve-Path 'target\release\wren_msi_ca.dll').Path
+          $programs = Join-Path $env:RUNNER_TEMP 'programs'
+          $program = (Resolve-Path (Join-Path $programs 'wren.exe')).Path
+          $ca = (Resolve-Path (Join-Path $programs 'wren_msi_ca.dll')).Path
           $wix = Join-Path $env:RUNNER_TEMP 'wix314'
           $out = Join-Path $env:RUNNER_TEMP 'msi'
           if (-not $env:WREN_MSI_VERSION) { throw 'the package version was not read' }
@@ -125,12 +121,16 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "build of $version failed" }
           }
 
-      # The four unsigned packages and the hash of the program inside them, kept for three days.
+      # The four unsigned packages, the hash of the program inside them, and the hash list and
+      # build record of the programs (from the build script), kept for three days.
       - name: Keep the packages
         shell: pwsh
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'msi'
-          $program = (Resolve-Path 'target/release/wren.exe').Path
+          $programs = Join-Path $env:RUNNER_TEMP 'programs'
+          $program = (Resolve-Path (Join-Path $programs 'wren.exe')).Path
+          Copy-Item -LiteralPath (Join-Path $programs 'SHA256SUMS') -Destination (Join-Path $out 'programs-SHA256SUMS.txt')
+          Copy-Item -LiteralPath (Join-Path $programs 'build-info.txt') -Destination (Join-Path $out 'programs-build-info.txt')
           (Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash | Set-Content -LiteralPath (Join-Path $out 'program-sha256.txt') -Encoding ascii
           Get-ChildItem -LiteralPath $out | ForEach-Object { Write-Output "$($_.Name) $($_.Length)" }
       - name: Upload the packages
@@ -151,7 +151,7 @@ jobs:
         timeout-minutes: 20
         run: |
           $out_msi = Join-Path $env:RUNNER_TEMP 'msi'
-          $program = (Resolve-Path 'target/release/wren.exe').Path
+          $program = (Resolve-Path (Join-Path $env:RUNNER_TEMP 'programs\wren.exe')).Path
           $hash = (Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash
           $script = (Resolve-Path 'packaging/windows/test/run-tests.ps1').Path
           $msiA = Join-Path $out_msi "wren-$env:WREN_MSI_VERSION_A.msi"

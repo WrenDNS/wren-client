@@ -21,9 +21,10 @@ WiX Toolset 3.14 (`candle.exe` and `light.exe`), from the release archive
 `VCRUNTIME140.dll`. `.cargo/config.toml` sets `-C target-feature=+crt-static` for every
 `windows-msvc` target, so every MSVC build of the workspace gets it. A `RUSTFLAGS` value in the
 environment replaces that setting, so the workflows set none for a Windows build. The MSI workflow
-reads the import and delay-load tables of both files with `check-imports.ps1` and fails when one
-names a DLL of the Visual C++ redistributable (`vcruntime*`, `msvcp*`, `msvcr*`, `concrt*`,
-`vcomp*`). The Universal C runtime is part of Windows 10 and later and is not refused.
+builds the files with `packaging/repro/build-programs.sh`, which also reads the import and
+delay-load tables with `check-imports.ps1` and fails when one names a DLL of the Visual C++
+redistributable (`vcruntime*`, `msvcp*`, `msvcr*`, `concrt*`, `vcomp*`). The Universal C runtime is
+part of Windows 10 and later and is not refused.
 
 ## Contents
 

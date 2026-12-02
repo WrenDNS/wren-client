@@ -5,7 +5,8 @@
 # Ubuntu image, started by packaging/linux/build.sh.
 #
 # Environment: VERSION, MAINTAINER (the Maintainer value, given by the caller), SOURCE_DATE_EPOCH.
-# Mounts: /src (the repository, read only), /in (the program and the icons), /out (the output).
+# Mounts: /src (the repository, read only), /in (the program and the icons), /out (the output),
+# /needles (the paths of the build machine, one per line, read only; the package scan reads it).
 
 set -eu
 
@@ -95,3 +96,14 @@ find "$STAGE" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 
 dpkg-deb --root-owner-group -Zxz --build "$STAGE" "$DEB" >/dev/null
 echo "built $DEB"
+echo "dpkg-deb: $(dpkg-deb --version | head -n 1)"
+
+# A package that names a path of the build machine fails the build (design 8.3). The scan reads the
+# files inside the package, not the package: the xz layer hides their bytes. /needles is the list
+# build.sh made.
+check="$(mktemp -d)"
+dpkg-deb -R "$DEB" "$check/x"
+[ -s "$check/x/usr/bin/wren" ] || { echo "the unpacked package has no /usr/bin/wren" >&2; exit 1; }
+find "$check/x" -type f -exec sh /src/packaging/repro/scan-paths.sh /needles {} +
+rm -rf "$check"
+echo "the package holds no path of the build machine"

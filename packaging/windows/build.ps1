@@ -29,10 +29,10 @@
   2026-12-02). One line, no quote, no angle bracket, no ampersand, no percent sign.
 
 .PARAMETER ProgramPath
-  The release wren.exe (cargo build -p wren --release).
+  The release wren.exe, built by packaging/repro/build-programs.sh.
 
 .PARAMETER CustomActionPath
-  The release custom-action DLL wren_msi_ca.dll (cargo build -p wren-msi-ca --release).
+  The release custom-action DLL wren_msi_ca.dll, built by packaging/repro/build-programs.sh.
 
 .PARAMETER LicensePath
   The licence file to install beside the program (the repository's LICENSE).
