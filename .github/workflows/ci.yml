@@ -69,6 +69,12 @@ jobs:
       - name: Licence-line check
         run: python3 scripts/check-spdx.py
 
+      # The scripts of the macOS package (design 7.2): the syntax of every shell file under sh and
+      # dash, shellcheck, the greps of the root scripts, and the rules of macos-pkg.yml. The package
+      # itself is built and tested on a Mac by macos-pkg.yml.
+      - name: Scripts of the macOS package
+        run: sh packaging/macos/test/run-tests.sh scripts
+
       # The list comes from a repository secret, through the environment. It is never printed.
       # Pushes to the repository itself and pull requests from its own branches require it.
       - name: Privacy scan, list required

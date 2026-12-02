@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<installer-gui-script minSpecVersion="2">
+  <title>Wren</title>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+  <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+  <volume-check><allowed-os-versions><os-version min="13.0"/></allowed-os-versions></volume-check>
+  <choices-outline><line choice="default"><line choice="com.wrendns.wren.pkg"/></line></choices-outline>
+  <choice id="default"/>
+  <choice id="com.wrendns.wren.pkg" visible="false"><pkg-ref id="com.wrendns.wren.pkg"/></choice>
+  <pkg-ref id="com.wrendns.wren.pkg" version="@VERSION@" onConclusion="none">wren-component.pkg</pkg-ref>
+</installer-gui-script>

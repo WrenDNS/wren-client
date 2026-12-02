@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!--
+  Info.plist of Wren.app (design sections 6 and 7.2). The build (packaging/macos/build.sh) fills
+  the two @...@ tokens; the bundle identifier is fixed for the life of the product.
+  No copyright string: it would name a person. No URL schemes or document types (design 10.1).
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Wren</string>
+	<key>CFBundleExecutable</key>
+	<string>wren</string>
+	<key>CFBundleIconFile</key>
+	<string>Wren</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.wrendns.wren</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Wren</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@SHORT_VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@BUNDLE_VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSUIElement</key>
+	<true/>
+</dict>
+</plist>

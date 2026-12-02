@@ -6,7 +6,9 @@
 //!   section 16.6, with the reason code of a failed check. It never prints anything from the file.
 //! - `wren --tray` runs the tray of this session (Windows and macOS): the icon, the menu, the notice.
 //!   On macOS launchd starts it at each sign-in (design 5.1); there is no watcher there.
-//! - `wren` with no argument is the watcher (Windows): it starts `wren --tray` and restarts it.
+//! - `wren` with no argument is the watcher (Windows): it starts `wren --tray` and restarts it. On
+//!   macOS it runs the tray, so that Finder and `open` start it; so does a single `-psn_` argument,
+//!   which older LaunchServices passed (design 5.1, 5.2).
 //!
 //! The terminal commands show no icon, take no lock, write or delete no file and open no socket.
 
@@ -41,15 +43,45 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    match args.as_slice() {
-        [flag] if flag == "--print" => print_panel(),
-        [flag] if flag == "--check" => run_check(),
-        [flag] if flag == "--tray" => run_tray(),
-        [] => run_watcher(),
-        _ => {
+    match command(&args) {
+        Command::Print => print_panel(),
+        Command::Check => run_check(),
+        Command::Tray => run_tray(),
+        #[cfg(not(target_os = "macos"))]
+        Command::Watcher => run_watcher(),
+        Command::Usage => {
             complain("usage: wren --print | wren --check | wren --tray, or wren with no argument");
             ExitCode::from(USAGE)
         }
+    }
+}
+
+/// The command the arguments ask for. It runs nothing, so the tests check every form on every
+/// system, also the forms that start a real tray.
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Print,
+    Check,
+    Tray,
+    /// macOS has no watcher: launchd does its work (design 5.1).
+    #[cfg(not(target_os = "macos"))]
+    Watcher,
+    Usage,
+}
+
+fn command(args: &[String]) -> Command {
+    match args {
+        [flag] if flag == "--print" => Command::Print,
+        [flag] if flag == "--check" => Command::Check,
+        [flag] if flag == "--tray" => Command::Tray,
+        // Finder and `open` pass no argument. Older LaunchServices passed one `-psn_` argument.
+        #[cfg(target_os = "macos")]
+        [] => Command::Tray,
+        #[cfg(target_os = "macos")]
+        [arg] if arg.starts_with("-psn_") => Command::Tray,
+        #[cfg(not(target_os = "macos"))]
+        [] => Command::Watcher,
+        _ => Command::Usage,
     }
 }
 
@@ -81,8 +113,8 @@ fn run_tray() -> ExitCode {
     ExitCode::from(NO_NATIVE_LAYER)
 }
 
-/// See [`run_tray`].
-#[cfg(not(any(windows, target_os = "linux")))]
+/// See [`run_tray`]. macOS has no watcher: no argument runs the tray there.
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn run_watcher() -> ExitCode {
     complain("usage: wren --print | wren --check | wren --tray");
     ExitCode::from(USAGE)
@@ -312,6 +344,48 @@ mod tests {
     use wren_core::time::parse_utc;
 
     use crate::render::{check_lines, print_lines, windows_check_lines};
+    use crate::{Command, command};
+
+    fn command_of(args: &[&str]) -> Command {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        command(&args)
+    }
+
+    #[test]
+    fn the_commands_and_their_usage_errors_are_the_same_on_every_system() {
+        assert_eq!(command_of(&["--print"]), Command::Print);
+        assert_eq!(command_of(&["--check"]), Command::Check);
+        assert_eq!(command_of(&["--tray"]), Command::Tray);
+        for args in [
+            &["--bogus"][..],
+            &["--print", "extra"],
+            &["--tray", "--tray"],
+            &["-psn_0_12345", "--print"],
+            &["--tray", "-psn_0_1"],
+            &["-psn"],
+            &["-PSN_0_1"],
+        ] {
+            assert_eq!(command_of(args), Command::Usage, "{args:?}");
+        }
+    }
+
+    /// Finder and `open` pass no argument, older LaunchServices one `-psn_` argument: both run the
+    /// tray on macOS (design 5.1, 5.2).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn no_argument_or_a_single_psn_argument_runs_the_tray_on_macos() {
+        assert_eq!(command_of(&[]), Command::Tray);
+        assert_eq!(command_of(&["-psn_0_12345"]), Command::Tray);
+    }
+
+    /// With no argument the program is the watcher on Windows and Linux (design 5.1). A `-psn_`
+    /// argument means nothing there.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn no_argument_is_the_watcher_and_a_psn_argument_a_usage_error_elsewhere() {
+        assert_eq!(command_of(&[]), Command::Watcher);
+        assert_eq!(command_of(&["-psn_0_12345"]), Command::Usage);
+    }
 
     const NOW: &str = "2026-11-30T09:00:00Z";
     const FOLDER: &str = "/run/homexdr";

@@ -24,7 +24,8 @@ HDR_RS = "// SPDX-License-Identifier: AGPL-3.0-or-later\n"
 class Scope(unittest.TestCase):
     def test_licence_extensions_in_scope(self):
         for path in ["crates/a/src/x.rs", "a.js", "s.sh", "t.py", "Cargo.toml", ".github/workflows/ci.yml",
-                     "docs/x.yaml", "scripts/run.ps1"]:
+                     "docs/x.yaml", "scripts/run.ps1", "packaging/macos/payload/Info.plist",
+                     "packaging/macos/distribution.xml"]:
             self.assertTrue(spdx.in_scope(path), path)
         for path in ["README.md", "ui/x.css", "x.html", "x.json", "ui/src/A.svelte", "ui/x.ts", "Cargo.lock",
                      "LICENSE"]:
@@ -53,6 +54,13 @@ class Scope(unittest.TestCase):
         self.assertTrue(spdx.has_header(HDR_RS + "fn main() {}\n"))
         self.assertTrue(spdx.has_header("#!/bin/sh\n# SPDX-License-Identifier: AGPL-3.0-or-later\n"))
         self.assertTrue(spdx.has_header("<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->\n<script>\n"))
+        self.assertTrue(spdx.has_header(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            "<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->\n<plist version=\"1.0\"/>\n"))
+        self.assertFalse(spdx.has_header(
+            '<?xml version="1.0"?>\n<!-- x -->\n<!-- y -->\n<!-- z -->\n<!-- w -->\n'
+            "<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->\n"))
         self.assertFalse(spdx.has_header("// SPDX-License-Identifier: MIT\n"))
         self.assertFalse(spdx.has_header("\n" * 6 + HDR_RS))
 
@@ -113,6 +121,22 @@ class Repo(unittest.TestCase):
         for name in ["old.toml", "old.yml", "old.yaml", "old.ps1"]:
             self.assertIn(name, res.stdout)
         self.assertNotIn("ok.toml", res.stdout)
+
+    def test_licence_plist_and_xml_need_the_header(self):
+        xml_head = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN">\n'
+        self.write("ok.plist", xml_head + "<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->\n<plist/>\n")
+        self.write("ok.xml", xml_head + "<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->\n<root/>\n")
+        self.write("old.plist", xml_head + "<plist/>\n")
+        self.write("old.xml", '<?xml version="1.0"?>\n<root/>\n')
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        res = self.run_check()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("old.plist", res.stdout)
+        self.assertIn("old.xml", res.stdout)
+        self.assertNotIn("ok.plist", res.stdout)
+        self.assertNotIn("ok.xml", res.stdout)
+        self.assertIn("2 file(s) lack", res.stdout)
 
     def test_licence_untracked_file_without_header_fails(self):
         self.write("ok.rs", HDR_RS + "fn ok() {}\n")

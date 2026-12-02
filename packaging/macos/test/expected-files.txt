@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The files of the macOS package: mode, owner:group, path (design 7.2). build.sh compares the staged tree
+# (mode and path) with this list before pkgbuild, and the content test compares the Bom (lsbom -p MUGsf)
+# with all three columns. Comment lines start with a hash sign.
+755 root:wheel .
+755 root:wheel ./Applications
+755 root:wheel ./Applications/Wren.app
+755 root:wheel ./Applications/Wren.app/Contents
+644 root:wheel ./Applications/Wren.app/Contents/Info.plist
+755 root:wheel ./Applications/Wren.app/Contents/MacOS
+755 root:wheel ./Applications/Wren.app/Contents/MacOS/wren
+755 root:wheel ./Applications/Wren.app/Contents/Resources
+644 root:wheel ./Applications/Wren.app/Contents/Resources/LICENSE
+644 root:wheel ./Applications/Wren.app/Contents/Resources/Wren.icns
+755 root:wheel ./Applications/Wren.app/Contents/Resources/uninstall
+755 root:wheel ./Library
+755 root:wheel ./Library/LaunchAgents
+644 root:wheel ./Library/LaunchAgents/com.wrendns.wren.plist
