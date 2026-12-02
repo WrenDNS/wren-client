@@ -6,7 +6,9 @@
 //!   section 16.6, with the reason code of a failed check. It never prints anything from the file.
 //! - `wren --tray` runs the tray of this session (Windows and macOS): the icon, the menu, the notice.
 //!   On macOS launchd starts it at each sign-in (design 5.1); there is no watcher there.
-//! - `wren` with no argument is the watcher (Windows): it starts `wren --tray` and restarts it.
+//! - `wren` with no argument is the watcher (Windows): it starts `wren --tray` and restarts it. On
+//!   macOS it runs the tray, so that Finder and `open` start it; so does a single `-psn_` argument,
+//!   which older LaunchServices passed (design 5.1, 5.2).
 //!
 //! The terminal commands show no icon, take no lock, write or delete no file and open no socket.
 
@@ -45,6 +47,12 @@ fn main() -> ExitCode {
         [flag] if flag == "--print" => print_panel(),
         [flag] if flag == "--check" => run_check(),
         [flag] if flag == "--tray" => run_tray(),
+        // Finder and `open` pass no argument. Older LaunchServices passed one `-psn_` argument.
+        #[cfg(target_os = "macos")]
+        [] => run_tray(),
+        #[cfg(target_os = "macos")]
+        [arg] if arg.starts_with("-psn_") => run_tray(),
+        #[cfg(not(target_os = "macos"))]
         [] => run_watcher(),
         _ => {
             complain("usage: wren --print | wren --check | wren --tray, or wren with no argument");
@@ -81,8 +89,8 @@ fn run_tray() -> ExitCode {
     ExitCode::from(NO_NATIVE_LAYER)
 }
 
-/// See [`run_tray`].
-#[cfg(not(any(windows, target_os = "linux")))]
+/// See [`run_tray`]. macOS has no watcher: no argument runs the tray there.
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn run_watcher() -> ExitCode {
     complain("usage: wren --print | wren --check | wren --tray");
     ExitCode::from(USAGE)

@@ -23,14 +23,27 @@ fn an_unknown_argument_is_a_usage_error() {
     }
 }
 
-/// With no argument, the program is the watcher on Windows (design 5.1), and a usage error elsewhere
-/// in this build. Only the usage case runs here.
-#[cfg(not(any(windows, target_os = "linux")))]
+/// With no argument, the program is the watcher on Windows (design 5.1), the tray on macOS (design
+/// 5.2) and the watcher on Linux. On any other system it is a usage error, which runs here.
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 #[test]
 fn no_argument_is_a_usage_error_on_this_system() {
     let out = wren(&[]);
     assert_eq!(out.status.code(), Some(64));
     assert!(String::from_utf8_lossy(&out.stderr).contains("usage"));
+}
+
+/// On macOS only a single `-psn_` argument counts as no argument. Any other use of it is a usage
+/// error. The valid forms start a real tray, so they are not run here.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_psn_argument_with_anything_else_is_a_usage_error_on_macos() {
+    for args in [vec!["-psn_0_12345", "--print"], vec!["--tray", "-psn_0_1"]] {
+        let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| std::ffi::OsStr::new(*a)).collect();
+        let out = wren(&args);
+        assert_eq!(out.status.code(), Some(64));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("usage"));
+    }
 }
 
 #[cfg(unix)]
