@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!--
+  Launch agent of the tray (design sections 5.1 and 5.3), installed as
+  /Library/LaunchAgents/com.wrendns.wren.plist, so every user gets it at sign-in. It is limited to
+  the Aqua (GUI) session. KeepAlive restarts the tray after an end; a stop is a bootout (SIGTERM).
+  Keys that would change the stop or the restart (UserName, Disabled, EnableTransactions,
+  ThrottleInterval and the others) are left out on purpose.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.wrendns.wren</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Applications/Wren.app/Contents/MacOS/wren</string>
+		<string>--tray</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>com.wrendns.wren</string>
+	</array>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!--
+  Component settings of the package (design sections 7.2 and 7.4), read by the component-plist option of pkgbuild.
+  The bundle is placed at Applications/Wren.app and is not relocatable. Every key is written out,
+  so the result does not depend on the macOS version that builds the package.
+  Versions are not checked: an earlier package installs over a newer one (rollback, design 7.4).
+  The upgrade action replaces the bundle as a whole and removes its old paths.
+-->
+<plist version="1.0">
+<array>
+	<dict>
+		<key>RootRelativeBundlePath</key>
+		<string>Applications/Wren.app</string>
+		<key>BundleIsRelocatable</key>
+		<false/>
+		<key>BundleIsVersionChecked</key>
+		<false/>
+		<key>BundleHasStrictIdentifier</key>
+		<true/>
+		<key>BundleOverwriteAction</key>
+		<string>upgrade</string>
+	</dict>
+</array>
+</plist>
