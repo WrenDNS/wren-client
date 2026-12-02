@@ -18,6 +18,9 @@ IFS=$(printf ' \t\n_')
 IFS=${IFS%_}
 umask 022
 unset ENV BASH_ENV CDPATH
+# No file name expansion: every unquoted expansion here is a list of numbers or
+# of fixed paths, and a pattern in one must not match a file.
+set -f
 set -u
 
 # The tests replace everything between the next two marker lines.
@@ -79,7 +82,8 @@ gui_uids() {
 # "pid uid" for each process whose program file is exactly PROG. The name of a
 # process (argv[0]) can be faked by anyone, so it is never used. One lsof call
 # lists the text files of every process; the first one of a process is its
-# program file.
+# program file. A pid is a number above 1, so a kill never reaches a process
+# group or launchd.
 tray_pids() {
   "$LSOF" -nP -w -d txt -Fpun 2>/dev/null | "$AWK" -v p="$PROG" '
     /^p/ { pid = substr($0, 2); uid = ""; seen = 0; next }
@@ -87,7 +91,7 @@ tray_pids() {
     /^n/ {
       if (!seen) {
         seen = 1
-        if (substr($0, 2) == p && pid ~ /^[0-9]+$/ && uid ~ /^[0-9]+$/) print pid, uid
+        if (substr($0, 2) == p && pid ~ /^[1-9][0-9]*$/ && pid != "1" && uid ~ /^[0-9]+$/) print pid, uid
       }
     }'
 }
@@ -109,7 +113,7 @@ wait_session_clear() {
   return 0
 }
 
-# Stop the agent in one session. Exit 0 is removed; 3 (no such process), 36
+# Stop the agent in one session. Exit 0 means removed; 3 (no such process), 36
 # (in progress) and 113 (not loaded) are fine. Any other code is logged.
 stop_session() {
   valid_uid "$1" || { log "bad session id: refused"; return 0; }
