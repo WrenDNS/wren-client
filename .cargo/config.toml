@@ -2,6 +2,7 @@
 # Every build for a Windows MSVC target links the C runtime statically: a clean Windows install
 # does not ship VCRUNTIME140.dll, so neither wren.exe nor the installer's custom-action DLL may
 # need it (packaging/windows/README.md). A RUSTFLAGS value in the environment replaces this
-# setting, so the workflows set no RUSTFLAGS for a Windows build.
+# setting. The release build adds its flags with `cargo --config`
+# (packaging/repro/build-programs.sh), which merges with this table.
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
