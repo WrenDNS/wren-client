@@ -275,6 +275,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wren-msi-ca"
+version = "0.0.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "wren-sys-linux"
 version = "0.0.0"
 dependencies = [
