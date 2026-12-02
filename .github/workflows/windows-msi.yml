@@ -61,13 +61,12 @@ jobs:
         run: |
           cargo build -p wren -p wren-msi-ca --release --locked
           if ($LASTEXITCODE -ne 0) { throw 'build failed' }
-          # An imported DLL's name is plain ASCII in the file, so a text search of the bytes finds it.
-          foreach ($name in @('wren.exe', 'wren_msi_ca.dll')) {
-            $path = (Resolve-Path (Join-Path 'target\release' $name)).Path
-            $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($path))
-            if ($text -match '(?i)vcruntime\d+|msvcp\d+') { throw "$name needs the Visual C++ runtime ($($Matches[0]))" }
-            Write-Output "$name has no Visual C++ runtime import"
-            Write-Output "$name SHA-256 $((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash)"
+          # The import and delay-load tables of both files must name no Visual C++ runtime DLL.
+          $paths = @('wren.exe', 'wren_msi_ca.dll' | ForEach-Object { (Resolve-Path (Join-Path 'target\release' $_)).Path })
+          & (Join-Path $PWD 'packaging\windows\check-imports.ps1') -Path $paths
+          if ($LASTEXITCODE -ne 0) { throw 'a file needs the Visual C++ runtime' }
+          foreach ($path in $paths) {
+            Write-Output "$(Split-Path -Leaf $path) SHA-256 $((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash)"
           }
 
       # Two MSIs of the same program and two versions (design 7.1: a major upgrade from A to B).

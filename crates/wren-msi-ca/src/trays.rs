@@ -21,8 +21,8 @@ use crate::Failure;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::System::Threading::NtOpenEvent;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, LUID,
-    LocalFree, STILL_ACTIVE, UNICODE_STRING,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NOT_ALL_ASSIGNED,
+    GetLastError, HANDLE, LUID, LocalFree, STILL_ACTIVE, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows_sys::Win32::Security::{
@@ -30,7 +30,7 @@ use windows_sys::Win32::Security::{
     LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PSID, SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+use windows_sys::Win32::Storage::FileSystem::{GetLongPathNameW, GetShortPathNameW};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -62,18 +62,36 @@ const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
 /// running after the fallback. `log` writes one line to the installer's log.
 pub fn stop_all(program: &str, log: &dyn Fn(&str)) -> Result<(), Failure> {
     let program = program.to_lowercase();
-    if !program.ends_with("\\wren.exe") || !program.as_bytes().get(1).is_some_and(|b| *b == b':') {
+    // A path with U+FFFD in it is refused: an image path that is not valid UTF-16 is read with
+    // U+FFFD in its place, and must not match the program.
+    if !program.ends_with("\\wren.exe")
+        || !program.as_bytes().get(1).is_some_and(|b| *b == b':')
+        || program.contains('\u{FFFD}')
+    {
+        return Err(Failure::at(line!(), 0));
+    }
+    let program = Program::new(&program);
+    // An image path that does not fit in the buffer must be longer than every form of the program,
+    // so that it can be taken as "not the program" (see `after_failed_image_read`).
+    if program.longest() >= PATH_CHARS {
         return Err(Failure::at(line!(), 0));
     }
     // The action runs as SYSTEM, whose token holds the debug privilege but does not have it on.
     // With it on, the image of a tray of any user can be read. This is best effort: without it the
-    // rule of `trays` still holds, and a live wren.exe that cannot be read fails the action.
-    match enable_debug_privilege() {
-        Ok(()) => log("stop: debug privilege on"),
-        Err(code) => log(&format!(
-            "stop: debug privilege not on, error {code}; going on without it"
-        )),
-    }
+    // rule of `trays` still holds, and a live wren.exe that cannot be read fails the action. The
+    // privilege is put back as it was when `_debug` is dropped, on every way out of this function.
+    let _debug = match enable_debug_privilege() {
+        Ok(privilege) => {
+            log("stop: debug privilege on until the stop ends");
+            Some(privilege)
+        }
+        Err(code) => {
+            log(&format!(
+                "stop: debug privilege not on, error {code}; going on without it"
+            ));
+            None
+        }
+    };
     let before = trays(&program, log)?;
     if before.is_empty() {
         log("stop: no tray runs");
@@ -128,7 +146,7 @@ fn outcome_line(pids: &[u32], what: &str) -> String {
 /// Waits until no process of the program runs, up to `limit`. Gives the processes still running
 /// at the end: none when all have ended.
 fn wait_until_stopped(
-    program: &str,
+    program: &Program,
     limit: Duration,
     log: &dyn Fn(&str),
 ) -> Result<Vec<u32>, Failure> {
@@ -163,8 +181,8 @@ enum Step {
     Image,
 }
 
-/// The process ids whose image is `program` (lower case, as the caller passes it).
-fn trays(program: &str, log: &dyn Fn(&str)) -> Result<Vec<u32>, Failure> {
+/// The process ids whose image is `program`.
+fn trays(program: &Program, log: &dyn Fn(&str)) -> Result<Vec<u32>, Failure> {
     // SAFETY: a process snapshot with no process id: all processes. Closed below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot.is_null() || snapshot as isize == -1 {
@@ -186,7 +204,7 @@ fn trays(program: &str, log: &dyn Fn(&str)) -> Result<Vec<u32>, Failure> {
         let pid = entry.th32ProcessID;
         match look(pid) {
             Look::Image(image) => {
-                if image == program {
+                if program.matches(&image) {
                     found.push(pid);
                 }
             }
@@ -279,7 +297,9 @@ fn exit_code(process: HANDLE) -> Result<u32, u32> {
     Ok(code)
 }
 
-/// The image path read on an open process handle, lower case, or the Win32 error code.
+/// The image path read on an open process handle, lower case, or the Win32 error code. The path
+/// is only compared with the program; it is never looked up on disk. A user picks that path (a
+/// network path too), and a look-up as SYSTEM would connect to the host it names.
 fn image_on(process: HANDLE) -> Result<String, u32> {
     let mut buffer = vec![0u16; PATH_CHARS];
     let mut length = PATH_CHARS as u32;
@@ -287,33 +307,151 @@ fn image_on(process: HANDLE) -> Result<String, u32> {
     let ok = unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) };
     if ok == 0 {
         // SAFETY: GetLastError only reads the error code of this thread, right after the call.
-        return Err(unsafe { GetLastError() });
+        return after_failed_image_read(unsafe { GetLastError() });
     }
     buffer.truncate(length as usize);
-    // A path that is not valid UTF-16 cannot be the program's path; it is reported with code 0.
-    let text = String::from_utf16(&buffer).map_err(|_| 0u32)?;
-    // The kernel may report the 8.3 form of the path (PROGRA~1): both sides are compared in long form.
-    Ok(long_path(&text).unwrap_or(text).to_lowercase())
+    Ok(image_text(&buffer))
 }
 
-/// The long form of a path, when Windows can give it.
-fn long_path(path: &str) -> Option<String> {
+/// The text of an image path, lower case. A part that is not valid UTF-16 becomes U+FFFD, which
+/// the program's path does not hold (`stop_all` checks it), so such a path is read but never
+/// matches the program.
+fn image_text(units: &[u16]) -> String {
+    String::from_utf16_lossy(units).to_lowercase()
+}
+
+/// What a failed image read means. A path too long for the buffer is longer than every form of
+/// the program (`stop_all` checks it), so it is not the program: it is given as an empty path,
+/// which matches nothing. Any other error leaves the image unknown.
+fn after_failed_image_read(error: u32) -> Result<String, u32> {
+    if error == ERROR_INSUFFICIENT_BUFFER {
+        Ok(String::new())
+    } else {
+        Err(error)
+    }
+}
+
+/// The installed program's path in the forms a process image may give it, lower case: for each
+/// part of the path, its long name and its short (8.3) name, such as `program files` and
+/// `progra~1`. Windows can report an image in either form, part by part. The forms come from the
+/// program's own path, in a folder only administrators can change.
+struct Program {
+    parts: Vec<Vec<String>>,
+}
+
+impl Program {
+    /// The forms of `program` (lower case): the path as given, and its long and short forms when
+    /// Windows can give them.
+    fn new(program: &str) -> Program {
+        let mut forms = vec![program.to_string()];
+        forms.extend(other_form(program, Form::Long).map(|form| form.to_lowercase()));
+        forms.extend(other_form(program, Form::Short).map(|form| form.to_lowercase()));
+        Program::from_forms(&forms)
+    }
+
+    /// The names each part may have, from whole paths. A form with another number of parts than
+    /// the first one is left out.
+    fn from_forms(forms: &[String]) -> Program {
+        let mut parts: Vec<Vec<String>> =
+            forms[0].split('\\').map(|p| vec![p.to_string()]).collect();
+        for form in &forms[1..] {
+            let names: Vec<&str> = form.split('\\').collect();
+            if names.len() != parts.len() {
+                continue;
+            }
+            for (choices, name) in parts.iter_mut().zip(names) {
+                if !choices.iter().any(|c| c == name) {
+                    choices.push(name.to_string());
+                }
+            }
+        }
+        Program { parts }
+    }
+
+    /// Whether an image path (lower case) names the program.
+    fn matches(&self, image: &str) -> bool {
+        let names: Vec<&str> = image.split('\\').collect();
+        names.len() == self.parts.len()
+            && self
+                .parts
+                .iter()
+                .zip(names)
+                .all(|(choices, name)| choices.iter().any(|c| c == name))
+    }
+
+    /// The length of the longest form, in UTF-16 units.
+    fn longest(&self) -> usize {
+        let names: usize = self
+            .parts
+            .iter()
+            .map(|choices| {
+                choices
+                    .iter()
+                    .map(|c| c.encode_utf16().count())
+                    .max()
+                    .unwrap_or(0)
+            })
+            .sum();
+        names + self.parts.len().saturating_sub(1)
+    }
+}
+
+/// Which form of a path to ask Windows for.
+#[derive(Clone, Copy)]
+enum Form {
+    Long,
+    Short,
+}
+
+/// The long or the short form of the program's path, when Windows can give it.
+fn other_form(path: &str, form: Form) -> Option<String> {
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
     let mut buffer = vec![0u16; PATH_CHARS];
     // SAFETY: the input is a NUL-terminated wide string and the buffer holds PATH_CHARS characters;
     // both live for the call.
-    let n = unsafe { GetLongPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), PATH_CHARS as u32) };
+    let n = unsafe {
+        match form {
+            Form::Long => GetLongPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), PATH_CHARS as u32),
+            Form::Short => GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), PATH_CHARS as u32),
+        }
+    };
     if n == 0 || n as usize >= PATH_CHARS {
         return None;
     }
     String::from_utf16(&buffer[..n as usize]).ok()
 }
 
-/// Switches on the debug privilege in the token of this process, when the token holds it. Gives
-/// the Win32 error code when it could not be switched on. The deferred action runs in a process
-/// of its own that the installer starts for custom actions, so nothing else of the installer
-/// gets the privilege from this.
-fn enable_debug_privilege() -> Result<(), u32> {
+/// The debug privilege, switched on in the token of this process while this value lives. When it
+/// is dropped, the privilege is put back as it was, so the actions that the installer runs later
+/// in the same process do not get it. A failed stop and a panic drop it too.
+struct DebugPrivilege {
+    token: HANDLE,
+    previous: TOKEN_PRIVILEGES,
+}
+
+impl Drop for DebugPrivilege {
+    fn drop(&mut self) {
+        // SAFETY: the token is open with the adjust right, and the previous state is the one
+        // AdjustTokenPrivileges gave when the privilege was switched on. When the privilege was
+        // on before, that state names no privilege and nothing changes.
+        unsafe {
+            AdjustTokenPrivileges(
+                self.token,
+                0,
+                &self.previous,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: the token came from OpenProcessToken and is closed once.
+        unsafe { CloseHandle(self.token) };
+    }
+}
+
+/// Switches on the debug privilege in the token of this process, when the token holds it, until
+/// the value given back is dropped. Gives the Win32 error code when it could not be switched on.
+fn enable_debug_privilege() -> Result<DebugPrivilege, u32> {
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: the pseudo handle of this process needs no closing; the token is closed below.
     let opened = unsafe {
@@ -327,13 +465,18 @@ fn enable_debug_privilege() -> Result<(), u32> {
         // SAFETY: GetLastError only reads the error code of this thread, right after the call.
         return Err(unsafe { GetLastError() });
     }
-    let outcome = enable_debug_on(token);
-    // SAFETY: the token came from OpenProcessToken and is closed once.
-    unsafe { CloseHandle(token) };
-    outcome
+    match enable_debug_on(token) {
+        Ok(previous) => Ok(DebugPrivilege { token, previous }),
+        Err(error) => {
+            // SAFETY: the token came from OpenProcessToken and is closed once.
+            unsafe { CloseHandle(token) };
+            Err(error)
+        }
+    }
 }
 
-fn enable_debug_on(token: HANDLE) -> Result<(), u32> {
+/// Switches the debug privilege on and gives the state it had before.
+fn enable_debug_on(token: HANDLE) -> Result<TOKEN_PRIVILEGES, u32> {
     let mut luid = LUID {
         LowPart: 0,
         HighPart: 0,
@@ -350,26 +493,39 @@ fn enable_debug_on(token: HANDLE) -> Result<(), u32> {
             Attributes: SE_PRIVILEGE_ENABLED,
         }],
     };
-    // SAFETY: the token is open with the adjust right; the new state lives for the call and no
-    // previous state is asked for.
+    // Room for one privilege: the call changes only the debug privilege, so the previous state
+    // names at most that one.
+    let mut previous = TOKEN_PRIVILEGES {
+        PrivilegeCount: 0,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: LUID {
+                LowPart: 0,
+                HighPart: 0,
+            },
+            Attributes: 0,
+        }],
+    };
+    let mut returned = 0u32;
+    // SAFETY: the token is open with the adjust and query rights; the new state, the previous
+    // state buffer (of the size given) and the length live for the call.
     let ok = unsafe {
         AdjustTokenPrivileges(
             token,
             0,
             &wanted,
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
+            &mut previous,
+            &mut returned,
         )
     };
     // The call also succeeds when the token does not hold the privilege; the error code then says
-    // ERROR_NOT_ALL_ASSIGNED.
+    // ERROR_NOT_ALL_ASSIGNED, and nothing was changed.
     // SAFETY: GetLastError only reads the error code of this thread, right after the call.
     let error = unsafe { GetLastError() };
     if ok == 0 || error == ERROR_NOT_ALL_ASSIGNED {
         return Err(error);
     }
-    Ok(())
+    Ok(previous)
 }
 
 /// The session a process runs in.
@@ -382,7 +538,7 @@ fn session_of(pid: u32) -> Option<u32> {
 
 /// Ends one process when it still runs and its image, read on the same handle, is `program`. Exit
 /// code 0: a clean end, so the watcher does not start the tray again (design 5.3).
-fn terminate(pid: u32, program: &str) {
+fn terminate(pid: u32, program: &Program) {
     // SAFETY: a handle with query and terminate rights only; closed below.
     let process = unsafe {
         OpenProcess(
@@ -394,7 +550,8 @@ fn terminate(pid: u32, program: &str) {
     if process.is_null() {
         return;
     }
-    if on_handle(image_on(process), exit_code(process)) == Look::Image(program.to_string()) {
+    if matches!(on_handle(image_on(process), exit_code(process)), Look::Image(image) if program.matches(&image))
+    {
         // SAFETY: the handle has the terminate right.
         unsafe { TerminateProcess(process, 0) };
     }
@@ -570,12 +727,130 @@ mod tests {
         );
     }
 
+    fn program() -> Program {
+        Program::from_forms(&[
+            "c:\\program files\\wren\\wren.exe".to_string(),
+            "c:\\progra~1\\wren\\wren.exe".to_string(),
+        ])
+    }
+
+    #[test]
+    fn the_program_matches_in_long_short_and_mixed_form() {
+        let program = program();
+        assert!(program.matches("c:\\program files\\wren\\wren.exe"));
+        assert!(program.matches("c:\\progra~1\\wren\\wren.exe"));
+        let two = Program::from_forms(&[
+            "c:\\program files\\wren app\\wren.exe".to_string(),
+            "c:\\progra~1\\wrenap~1\\wren.exe".to_string(),
+        ]);
+        assert!(two.matches("c:\\progra~1\\wren app\\wren.exe"));
+        assert!(two.matches("c:\\program files\\wrenap~1\\wren.exe"));
+        assert_eq!(program.longest(), "c:\\program files\\wren\\wren.exe".len());
+    }
+
+    #[test]
+    fn another_path_does_not_match_the_program() {
+        let program = program();
+        assert!(!program.matches("c:\\users\\x\\wren.exe"));
+        assert!(!program.matches("\\\\host\\share\\wren\\wren.exe"));
+        assert!(!program.matches("c:\\program files\\wren\\wren.exe\\x"));
+        assert!(!program.matches("c:\\program files\\wren"));
+        assert!(!program.matches(""));
+    }
+
+    #[test]
+    fn a_form_with_another_number_of_parts_is_left_out() {
+        let program = Program::from_forms(&[
+            "c:\\program files\\wren\\wren.exe".to_string(),
+            "c:\\wren.exe".to_string(),
+        ]);
+        assert!(!program.matches("c:\\wren.exe"));
+    }
+
+    #[test]
+    fn an_image_path_too_long_for_the_buffer_is_not_the_program() {
+        let image = after_failed_image_read(ERROR_INSUFFICIENT_BUFFER).expect("read as a path");
+        assert!(!program().matches(&image));
+        assert_eq!(after_failed_image_read(PARTIAL_COPY), Err(PARTIAL_COPY));
+    }
+
+    #[test]
+    fn an_image_path_that_is_not_valid_utf16_is_read_but_is_not_the_program() {
+        // "c:\program files\wren\wren.exe" with an unpaired surrogate in place of the "w" of the
+        // folder name.
+        let mut units: Vec<u16> = "c:\\program files\\wren\\wren.exe".encode_utf16().collect();
+        units[17] = 0xD800;
+        let image = image_text(&units);
+        assert_eq!(image, "c:\\program files\\\u{FFFD}ren\\wren.exe");
+        assert!(!program().matches(&image));
+    }
+
     #[test]
     fn this_test_process_is_seen_as_running_with_its_own_image() {
         let own = std::env::current_exe().expect("the test program's path");
-        let expected = long_path(&own.to_string_lossy())
-            .unwrap_or_else(|| own.to_string_lossy().into_owned())
-            .to_lowercase();
-        assert_eq!(look(std::process::id()), Look::Image(expected));
+        let own = Program::new(&own.to_string_lossy().to_lowercase());
+        match look(std::process::id()) {
+            Look::Image(image) => assert!(own.matches(&image), "image {image}"),
+            other => panic!("look gave {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_debug_privilege_is_put_back_when_dropped() {
+        // A test process of a standard user does not hold the privilege; an elevated one does.
+        // Either way, the state after the drop is the state before.
+        let before = debug_privilege_on();
+        if let Ok(privilege) = enable_debug_privilege() {
+            assert!(debug_privilege_on());
+            drop(privilege);
+        }
+        assert_eq!(debug_privilege_on(), before);
+    }
+
+    /// Whether the debug privilege is on in the token of this process.
+    fn debug_privilege_on() -> bool {
+        use windows_sys::Win32::Security::TokenPrivileges;
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: the pseudo handle needs no closing; the token is closed below.
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        assert_ne!(opened, 0);
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        // SAFETY: the name is a NUL-terminated constant and the out pointer is valid for one LUID.
+        let found = unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_DEBUG_NAME, &mut luid) };
+        assert_ne!(found, 0);
+        let mut needed = 0u32;
+        // SAFETY: a size query with no buffer; the call reports the size needed.
+        unsafe {
+            GetTokenInformation(token, TokenPrivileges, std::ptr::null_mut(), 0, &mut needed)
+        };
+        // A buffer of pointer-sized words keeps the TOKEN_PRIVILEGES structure aligned.
+        let mut buffer = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+        // SAFETY: the buffer is at least `needed` bytes and stays alive for the call.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenPrivileges,
+                buffer.as_mut_ptr() as *mut c_void,
+                needed,
+                &mut needed,
+            )
+        };
+        // SAFETY: the token came from OpenProcessToken and is closed once.
+        unsafe { CloseHandle(token) };
+        assert_ne!(ok, 0);
+        let list = buffer.as_ptr() as *const TOKEN_PRIVILEGES;
+        // SAFETY: the buffer holds a TOKEN_PRIVILEGES written by the call, with PrivilegeCount
+        // entries one after the other.
+        let entries = unsafe {
+            std::slice::from_raw_parts((*list).Privileges.as_ptr(), (*list).PrivilegeCount as usize)
+        };
+        entries.iter().any(|e| {
+            e.Luid.LowPart == luid.LowPart
+                && e.Luid.HighPart == luid.HighPart
+                && e.Attributes & SE_PRIVILEGE_ENABLED != 0
+        })
     }
 }

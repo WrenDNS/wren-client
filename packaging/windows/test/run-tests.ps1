@@ -113,8 +113,11 @@ function Invoke-Limited([string]$FilePath, [string[]]$Arguments, [int]$Seconds, 
     $out = Join-Path $Work ($Name + '-out.txt')
     $err = Join-Path $Work ($Name + '-err.txt')
     $start = @{ FilePath = $FilePath; PassThru = $true; WindowStyle = 'Hidden'; RedirectStandardOutput = $out; RedirectStandardError = $err }
+    # Start-Process joins the arguments with spaces and does not quote them, so an argument with a
+    # space in it (a path under TEMP of a user whose name has one) is put in double quotes here.
+    $quoted = @($Arguments | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } })
     # Start-Process refuses an empty argument list, so it is passed only when there is one.
-    if (@($Arguments).Count -gt 0) { $start.ArgumentList = $Arguments }
+    if ($quoted.Count -gt 0) { $start.ArgumentList = $quoted }
     $p = Start-Process @start
     if (-not $p.WaitForExit($Seconds * 1000)) {
         try { $p.Kill() } catch { }
@@ -185,12 +188,15 @@ $DeleteOnlyMask = 0x10000 -bor 0x40
 
 # The allow rules of a file, folder or registry key that give a non-administrator a right that
 # changes it. Inherited and explicit rules count alike. Deny rules and the owner's rights do not.
-# With -Shortcut, an inherited rule whose rights are only DELETE and/or DELETE_CHILD is given back
-# as a note, not a fault. Windows 11 puts such a rule on the all-users Start Menu Programs folder
-# for the accounts made during its first setup, and the shortcut inherits it; the MSI does not set
-# it. Such an account can delete the shortcut (toasts then lose their application ID until a
-# repair puts it back), but it cannot change or replace it: it has no right to write the file or to
-# add a file to the folder. Any other write right, or a rule that is not inherited, is a fault.
+# With -Shortcut, an inherited rule whose rights are only DELETE and/or DELETE_CHILD, given to one
+# account (an account SID S-1-5-21-...-RID with a RID of 1000 or more, not a group such as Users,
+# Everyone or Authenticated Users), is given back as a note, not a fault. Windows 11 puts such a
+# rule on the all-users Start Menu Programs folder for the accounts made during its first setup,
+# and the shortcut inherits it; the MSI does not set it. Such an account can delete the shortcut
+# (toasts then lose their application ID until a repair puts it back). It cannot change the file,
+# and it cannot put another one in its place only while it has no right to add a file to the
+# folder: Add-ProtectionResult reads the folder's rules to check that. Any other write right, a
+# rule that is not inherited, or a rule for a group, is a fault.
 function Get-WriteViolations([string]$Path, [string]$Kind, [switch]$Shortcut) {
     $acl = Get-Acl -LiteralPath $Path
     $mask = if ($Kind -eq 'key') { $KeyWriteMask } else { $FileWriteMask }
@@ -202,14 +208,39 @@ function Get-WriteViolations([string]$Path, [string]$Kind, [switch]$Shortcut) {
         if (($sid -in $AdminSids) -or ($sid -eq $CreatorOwnerSid) -or ($sid -eq $RunnerSid)) { continue }
         $rights = if ($Kind -eq 'key') { [int]$rule.RegistryRights } else { [int]$rule.FileSystemRights }
         if (($rights -band $mask) -eq 0) { continue }
-        $text = '{0} 0x{1:X}' -f $rule.IdentityReference.Value, $rights
-        if ($Shortcut -and $rule.IsInherited -and (($rights -band (-bnot $DeleteOnlyMask)) -eq 0)) {
+        $text = '{0} ({1}) 0x{2:X}' -f $rule.IdentityReference.Value, $sid, $rights
+        if ($Shortcut -and $rule.IsInherited -and (($rights -band (-bnot $DeleteOnlyMask)) -eq 0) -and (Test-AccountSid $sid)) {
             $notes += "$text (inherited, delete only)"
         } else {
             $bad += $text
         }
     }
     return [pscustomobject]@{ Bad = $bad; Notes = $notes }
+}
+
+# Whether a SID names one account of this machine or of a domain (S-1-5-21-a-b-c-RID with a RID of
+# 1000 or more), not a well-known group or a built-in account.
+function Test-AccountSid([string]$Sid) {
+    $m = [regex]::Match($Sid, '^S-1-5-21-\d+-\d+-\d+-(\d+)$')
+    return ($m.Success -and ([int64]$m.Groups[1].Value -ge 1000))
+}
+
+# The rules of a folder that let a non-administrator add a file to it or change its rules: add
+# file (0x2), add subfolder (0x4), write permissions, take ownership, generic write and generic
+# all. Rules that only pass down to the items in the folder (inherit only) are left out: they give
+# no right on the folder itself.
+$FolderAddMask = 0x2 -bor 0x4 -bor 0x40000 -bor 0x80000 -bor 0x40000000 -bor 0x10000000
+function Get-FolderAddViolations([string]$Folder) {
+    $bad = @()
+    foreach ($rule in (Get-Acl -LiteralPath $Folder).Access) {
+        if ($rule.AccessControlType -ne 'Allow') { continue }
+        if (($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }
+        $sid = Get-SidText $rule.IdentityReference
+        if (($sid -in $AdminSids) -or ($sid -eq $CreatorOwnerSid) -or ($sid -eq $RunnerSid)) { continue }
+        $rights = [int]$rule.FileSystemRights
+        if (($rights -band $FolderAddMask) -ne 0) { $bad += ('{0} ({1}) 0x{2:X}' -f $rule.IdentityReference.Value, $sid, $rights) }
+    }
+    return $bad
 }
 
 # The same check for the discretionary list of a raw security descriptor (a task's or a folder's).
@@ -234,8 +265,17 @@ function Add-ProtectionResult([string]$Label, [string]$Path, [string]$Kind, [swi
         Add-Result "owner is an administrator: $Label" ($owner -in $AdminSids) "owner SID $owner"
         $detail = if ($bad.Count -eq 0) { 'none' } else { $bad -join '; ' }
         Add-Result "no write right for non-administrators: $Label" ($bad.Count -eq 0) $detail
-        foreach ($note in @($found.Notes)) {
-            Add-Note "delete right set by Windows on the all-users Start Menu: $Label" "$note; can delete the shortcut, cannot change or replace it"
+        $notes = @($found.Notes)
+        if ($notes.Count -gt 0) {
+            # The note holds only while no such account can add a file to the shortcut's folder;
+            # otherwise it could delete the shortcut and put another one of the same name there.
+            $folder = Split-Path -Parent $Path
+            $addBad = @(Get-FolderAddViolations $folder)
+            $addDetail = if ($addBad.Count -eq 0) { 'none' } else { $addBad -join '; ' }
+            Add-Result "no right to add a file to the shortcut's folder for non-administrators: $Label" ($addBad.Count -eq 0) "$folder`: $addDetail"
+            foreach ($note in $notes) {
+                Add-Note "delete right set by Windows on the all-users Start Menu: $Label" "$note; can delete the shortcut; cannot change it, and cannot replace it while the folder check above passes"
+            }
         }
     } catch {
         Add-Result "protected: $Label" $false $_.Exception.Message
@@ -482,8 +522,13 @@ Write-Output '== Upgrade A to B'
 $codeB = Get-ProductCode $MsiB
 $r = Invoke-Msi @('/i', $MsiB) 'upgrade-a-to-b.log'
 Add-Result 'upgrade A to B' ($r.Code -eq 0) "exit code $($r.Code) (log $($r.Log))"
-$stillRunning = @(Get-TrayProcesses | Where-Object { $pidsBefore -contains $_.Id })
-Add-Result 'trays of A stopped by the upgrade' ($stillRunning.Count -eq 0) "trays before the upgrade: $($pidsBefore.Count); still running from before: $($stillRunning.Count)"
+# With no tray before the upgrade there is nothing to stop, so the check is skipped, not passed.
+if ($pidsBefore.Count -eq 0) {
+    Add-Skip 'trays of A stopped by the upgrade' 'no tray ran before the upgrade (see the tray start check)'
+} else {
+    $stillRunning = @(Get-TrayProcesses | Where-Object { $pidsBefore -contains $_.Id })
+    Add-Result 'trays of A stopped by the upgrade' ($stillRunning.Count -eq 0) "trays before the upgrade: $($pidsBefore.Count); still running from before: $($stillRunning.Count)"
+}
 $hashB = if (Test-Path -LiteralPath $Program) { (Get-FileHash -LiteralPath $Program -Algorithm SHA256).Hash } else { '' }
 Add-Result 'program bytes match the build after upgrade' ($hashB -eq $ProgramSha256) "installed $hashB"
 $logB = Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue

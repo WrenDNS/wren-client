@@ -21,7 +21,9 @@ WiX Toolset 3.14 (`candle.exe` and `light.exe`), from the release archive
 `VCRUNTIME140.dll`. `.cargo/config.toml` sets `-C target-feature=+crt-static` for every
 `windows-msvc` target, so every MSVC build of the workspace gets it. A `RUSTFLAGS` value in the
 environment replaces that setting, so the workflows set none for a Windows build. The MSI workflow
-searches both files for a `vcruntime`/`msvcp` DLL name and fails when it finds one.
+reads the import and delay-load tables of both files with `check-imports.ps1` and fails when one
+names a DLL of the Visual C++ redistributable (`vcruntime*`, `msvcp*`, `msvcr*`, `concrt*`,
+`vcomp*`). The Universal C runtime is part of Windows 10 and later and is not refused.
 
 ## Contents
 
@@ -57,8 +59,13 @@ command line cannot move it. The shortcut belongs to the program's component and
 registry value. The stop of the trays is not undone on a failed uninstall (a reading: they come
 back at the next sign-in or with the task).
 
-The stop of the trays first switches on the debug privilege in its own token (it runs as SYSTEM,
-which holds it; when that fails it goes on without it). A process that has ended, or ends while
+The stop of the trays first switches on the debug privilege in the token of its process (it runs
+as SYSTEM, which holds it; when that fails it goes on without it). The installer can run later
+actions in the same process, so the privilege is put back as it was when the stop ends, also when
+it fails. The image path of another process is only compared with the program's path, in its long
+and its short (8.3) form; it is never looked up on disk, so a network path a user started a program
+from makes the action connect nowhere. An image path that is too long to read, or that is not
+valid UTF-16, is not the program. A process that has ended, or ends while
 it is looked at (it is gone at open, or its exit code is no longer `STILL_ACTIVE`), is no tray: a
 tray that is ending after the stop event can still be in the process list for a moment. Only a
 live process named `wren.exe` that cannot be opened, or whose image cannot be read, fails the
@@ -66,6 +73,11 @@ action; each case fails at its own source line with the Win32 error code, and a 
 the process. The outcome goes to the MSI log as `stop: N tray(s) ended after the stop event,
 process ids ...` and, when the fallback was needed, `stop: M tray(s) ended by the fallback,
 process ids ...`.
+
+A limit: these lines say what one look at the process list found. Nothing keeps a person from
+starting `wren.exe` again by hand right after the stop. Such a tray holds the old file, so the
+installer replaces it only at the next restart (or the uninstall fails when a tray is found in each
+of the five fallback rounds).
 
 The install-side actions need `NOT Installed` as well as `NOT REINSTALL`, so a repair and a
 maintenance run of the same product (`msiexec /i` with no property) run none of them. An existing
@@ -92,17 +104,21 @@ notes.
 One exception on the shortcut: Windows 11 gives the accounts made during its first setup an
 inherited DELETE and DELETE_CHILD right on the all-users Start Menu Programs folder; the MSI does not
 set it. Such a standard user can delete the all-users shortcut, which takes away the toasts'
-application ID until a repair puts the shortcut back, but cannot change or replace it (no right to
-write the file or to add one to the folder). The test reports such an inherited, delete-only rule
-as a NOTE line; any other write right on the shortcut, or one that is not inherited, fails.
+application ID until a repair puts the shortcut back, but cannot change it. It cannot put another
+shortcut in its place only while it has no right to add a file to the folder, so the test then
+reads the folder's rules and fails when a non-administrator may add a file there or change its
+rules. The test reports an inherited, delete-only rule for one account (an account SID, not a
+group such as Users or Everyone) as a NOTE line; any other write right on the shortcut, one that is
+not inherited, or one for a group, fails.
 
 The tray checks need a user signed in on the machine. When one is (an `explorer.exe` outside
 session 0, or `quser` lists a session), the test waits for the task's tray, records each tray's
 session, owner SID and whether the owner is a member of Administrators, and after the upgrade reads
 the stop lines of the MSI log: it fails when a tray of a standard user needed the fallback and
 passes when every tray ended after the stop event. With a standard user signed in this proves the
-gentle stop of that user's tray. With nobody signed in, the tray start and gentle stop checks are
-skipped, and the summary says so.
+gentle stop of that user's tray. With nobody signed in, the tray start check is skipped. With no
+tray before the upgrade (nobody signed in, or the start check failed), the tray stop and gentle
+stop checks are skipped. The summary lists the skipped checks.
 
 ### Checks by hand
 
