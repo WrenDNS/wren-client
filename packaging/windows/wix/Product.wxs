@@ -29,20 +29,49 @@
          7.1, V40). The installer's own message is used; the design gives no other text. -->
     <!-- The old program is removed after InstallInitialize, so that the stop of the trays (before
          it) falls between the two actions the installer's rules name (ICE77). -->
+    <!-- Two builds of the same three-number version replace each other, in either order (owner
+         decision of 2026-12-02). Windows Installer compares only the first three numbers of a
+         version, so without this a second build of one version would be a second product beside
+         the first. With it, WiX marks the upgrade row's highest version as included
+         (msidbUpgradeAttributesVersionMaxInclusive), and the installed build of the same three
+         numbers is removed like an older release. A lower fourth number then replaces a higher one
+         too, since the installer does not see it. light reports this as the warning ICE61 ("should
+         remove only older versions of itself"); it is expected, and the build does not treat
+         warnings as errors. A higher three-number version installed is still refused. -->
     <MajorUpgrade Schedule="afterInstallInitialize"
+                  AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
 
-    <!-- No run of this package restarts the computer by itself. A run that could not replace a
-         file in use ends with 3010 (a restart is needed) and shows no restart prompt; the file is
-         replaced at the next restart. msiexec does not turn /norestart into this property on a
-         repair (/f), and a silent repair with a file in use then restarted a test machine with
-         1641. An administrator who wants a restart can still pass REBOOT=Force; for any other
-         user the action WrenNoRestartWithoutAdministrator sets it back. -->
-    <Property Id="REBOOT" Value="ReallySuppress" />
+    <!-- Restarts (owner decisions of 2026-12-02). The package never restarts a computer by itself.
+         A run that could not replace a file in use ends with 3010 (a restart is needed), and the
+         file is replaced at the next restart. Only a run with the full window (UILevel 5), by an
+         administrator who is not SYSTEM, with no REBOOTPROMPT, may show the installer's own prompt
+         ("restart now or later"); nothing restarts unless that person answers yes. SYSTEM is left
+         out because a run as SYSTEM (a deployment tool, a scheduled task) has nobody to answer the
+         prompt, even with the full window. Every other run keeps REBOOT=ReallySuppress: no window
+         (2), the basic window (3, also /passive, which is /qb!- with REBOOTPROMPT=S and so
+         restarts with no prompt), and the reduced window (4). The basic window cannot be told
+         apart from /qb- or /passive by UILevel, so it is never allowed. A REBOOT given on the
+         command line (REBOOT=Force too, and /forcerestart, which is REBOOT=Force) is set back to
+         ReallySuppress in every run without the full window, for every user, administrators
+         included: always in the installer service (the execute sequence), and in msiexec only
+         where msiexec runs the UI sequence, which is with the reduced window (4). With no window
+         (2) and the basic window (3) msiexec runs no sequence of the package and keeps the REBOOT
+         of its command line; nothing in the package can change that copy. The decision then holds
+         only if the service is the process that decides about the restart (an assumption, not
+         documented; check by hand 6 runs /qn and /qb with REBOOT=Force and a file in use).
+
+         The value here is the safe default for every run and every process of it. Windows
+         Installer reads only its first character, R, which is ReallySuppress. Its exact text tells
+         the package's default from a REBOOT given on a command line (msiexec /norestart gives
+         ReallySuppress): only the default is ever cleared, by WrenAllowRestartPrompt. msiexec does
+         not turn /norestart into REBOOT on a repair (/f), and a silent repair with a file in use
+         once restarted a test machine with 1641 when the package had no REBOOT of its own. -->
+    <Property Id="REBOOT" Value="ReallySuppressByPackage" />
 
     <!-- AdminUser is set from the real rights of the user who started the run. Without this
          property the installer sets AdminUser for every user of a per-machine package, and the
-         two actions below could not tell a standard user from an administrator. -->
+         actions below could not tell a standard user from an administrator. -->
     <Property Id="MSIUSEREALADMINDETECTION" Value="1" />
 
     <!-- The package's own step stops the trays with the stop event (design 5.3) on an uninstall,
@@ -109,12 +138,23 @@
       Three kinds of run start Wren actions, and each kind has its own action ids, so that no
       action runs on two kinds of run:
       - first install or upgrade (NOT Installed): register the task after the files, then start it;
-      - repair (REINSTALL given, product installed, nothing removed): stop the trays before the
-        files are replaced, register the task again after them, then start it;
-      - uninstall (REMOVE="ALL"): stop the trays before the files are removed, then remove the task.
-      A maintenance run of the same product with no REINSTALL and no REMOVE (msiexec /i) runs none.
-      Two immediate actions run only for a user who is not an administrator (see below); they start
-      no program and run nothing as SYSTEM.
+        a build of the same three-number version over another is an upgrade too;
+      - repair (REINSTALL given, product installed, nothing removed): check the task folder,
+        disable the task, stop the trays before the files are replaced, register the task again
+        after them (which enables it), then start it;
+      - uninstall (REMOVE="ALL", no REINSTALL): disable the task, stop the trays before the files
+        are removed, then remove the task.
+      The three conditions never hold together: the install and the repair need NOT REMOVE, the
+      uninstall REMOVE="ALL"; the install and the uninstall need NOT REINSTALL, the repair
+      REINSTALL. A maintenance run of the same product with no REINSTALL and no REMOVE (msiexec /i)
+      runs none. A run that gives both REINSTALL and REMOVE is refused before anything is done
+      (WrenRefuseReinstallWithRemove): the installer evaluates REINSTALL after REMOVE, and a later
+      one of these properties resets what an earlier one set (REMOVE property page), so such a run
+      may reinstall the product rather than remove it, and neither the uninstall nor the repair
+      actions would then be right for it.
+      Four immediate actions decide about restarts and refuse a repair by a user who is not an
+      administrator or a run with both REINSTALL and REMOVE (see below); they start no program and
+      run nothing as SYSTEM.
     -->
     <Binary Id="WrenMsiCa" SourceFile="$(var.CustomActionPath)" />
 
@@ -154,12 +194,45 @@
     <CustomAction Id="WrenRollbackRemoveTask" BinaryKey="WrenMsiCa" DllEntry="WrenRollbackRemoveTask"
                   Execute="rollback" Impersonate="no" Return="ignore" />
 
-    <!-- Repair (owner decision of 2026-12-01). The same entry points as above, under their own ids.
+    <!-- The task is disabled before the stop (owner decision of 2026-12-02), so that a sign-in
+         between the stop and the end of the run starts no tray that holds the old file. A missing
+         task or folder is no error, and a folder \Wren that is not the package's is left as it is.
+         The rollback enables the task again, so a failed uninstall that is rolled back leaves it
+         enabled; on a failed uninstall that got past the removal, WrenRollbackRemoveTask registers
+         it again, enabled. Only a rollback enables it, so the task is not disabled when rollback is
+         off (RollbackDisabled, set by the installer from the DisableRollback policy): nothing
+         could enable it again. A run that is cut short (the installer process ended, the power
+         lost) runs no rollback either, and leaves the task disabled until a repair.
+         An upgrade runs the OLD package's uninstall, so these actions take part in an upgrade
+         only when the old package has them. -->
+    <CustomAction Id="SetWrenRemoveEnableRollback" Property="WrenRemoveEnableRollback"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenRemoveEnableRollback" BinaryKey="WrenMsiCa" DllEntry="WrenEnableTask"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+
+    <CustomAction Id="SetWrenDisableTaskRemove" Property="WrenDisableTaskRemove"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenDisableTaskRemove" BinaryKey="WrenMsiCa" DllEntry="WrenDisableTask"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
+    <!-- Repair (owner decisions of 2026-12-01 and 2026-12-02). The same entry points as above,
+         under their own ids. The task folder is checked first: a folder \Wren that is not the
+         package's fails the repair before anything is changed (the registration after the files
+         would fail on it anyway, with the trays already stopped). The task is disabled next, as on
+         an uninstall; the registration after the files makes it again, enabled, before the start.
          The stop is the stop of the uninstall: when a tray cannot be stopped, the repair fails and
          rolls back, so it never replaces wren.exe under a running tray. The task is registered
-         again, as a repair puts back what is broken; the folder rule of the install applies (a
-         folder \Wren that is not the package's fails the repair). The start is not fatal, as on an
-         install. -->
+         again, as a repair puts back what is broken. The start is not fatal, as on an install. -->
+    <CustomAction Id="SetWrenCheckTaskFolderRepair" Property="WrenCheckTaskFolderRepair"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenCheckTaskFolderRepair" BinaryKey="WrenMsiCa" DllEntry="WrenCheckTaskFolder"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
+    <CustomAction Id="SetWrenDisableTaskRepair" Property="WrenDisableTaskRepair"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenDisableTaskRepair" BinaryKey="WrenMsiCa" DllEntry="WrenDisableTask"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
     <CustomAction Id="SetWrenStopTraysRepair" Property="WrenStopTraysRepair"
                   Value="[ProgramFiles64Folder]Wren\wren.exe" />
     <CustomAction Id="WrenStopTraysRepair" BinaryKey="WrenMsiCa" DllEntry="WrenStopTrays"
@@ -178,10 +251,17 @@
     <!-- Rollbacks of a failed repair, which run in the reverse order: the trays the repair started
          are stopped, the task is registered again (the repair deletes it before it registers it,
          so a failure between the two must not leave it missing), the installer puts the old files
-         back, and then the trays are started again, because the repair stopped them. -->
+         back, the task is enabled again, and then the trays are started again, because the
+         repair stopped them. The enable must come before that start: a disabled task does not
+         run. -->
     <CustomAction Id="SetWrenRepairStartRollback" Property="WrenRepairStartRollback"
                   Value="[ProgramFiles64Folder]Wren\wren.exe" />
     <CustomAction Id="WrenRepairStartRollback" BinaryKey="WrenMsiCa" DllEntry="WrenStartTask"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+
+    <CustomAction Id="SetWrenRepairEnableRollback" Property="WrenRepairEnableRollback"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenRepairEnableRollback" BinaryKey="WrenMsiCa" DllEntry="WrenEnableTask"
                   Execute="rollback" Impersonate="no" Return="ignore" />
 
     <CustomAction Id="SetWrenRepairRegisterRollback" Property="WrenRepairRegisterRollback"
@@ -194,14 +274,49 @@
     <CustomAction Id="WrenRepairStopRollback" BinaryKey="WrenMsiCa" DllEntry="WrenStopTrays"
                   Execute="rollback" Impersonate="no" Return="ignore" />
 
+    <!-- Restarts (see REBOOT above). WrenSuppressRestart sets REBOOT=ReallySuppress, after the
+         command line, on every run that may not prompt: a REBOOT given on the command line
+         (REBOOT=Force too) is set back in every run without the full window, for every user, so
+         such a run only ever returns 3010. WrenAllowRestartPrompt clears the package's default,
+         and only that, on a run that may prompt; a REBOOT an administrator's command line gave to
+         such a run stays. An empty value removes a property, and [WrenNoValue] is a private
+         property that is never set, so it gives an empty value.
+
+         Both run in the execute sequence (in the installer service) and in the UI sequence (in
+         msiexec, which runs it with the reduced and the full window only). Which of the two
+         processes decides about the restart prompt is not documented, so each process loosens
+         REBOOT only for an administrator. The service sets back a REBOOT=Force that a user who is
+         not an administrator gives, in every run. msiexec does so only with the reduced and the
+         full window: with no window and the basic window (/qn, /quiet, /qb, /passive) it runs no
+         sequence of the package and keeps the REBOOT of its command line, so there the decision
+         rests on the service being the one that decides (check by hand 6). In msiexec,
+         WrenSuppressRestart leaves the package's default as it is: that value already suppresses
+         there (its first character is R), and a REBOOT that msiexec sets is passed to the service
+         (REBOOT is on the list of restricted public properties), where a plain ReallySuppress could
+         no longer be told from a command line's and so could never be cleared. msiexec runs
+         without elevation, so AdminUser may not be set there even for an administrator; the
+         service then decides from its own AdminUser. MSIUSEREALADMINDETECTION is a public
+         property, so the msiexec side is defence only; the service side is the one a user who is
+         not an administrator cannot change. UserSID S-1-5-18 is SYSTEM; a UserSID that is not set
+         counts as not allowed, so the unknown falls to the suppress side. -->
+    <CustomAction Id="WrenSuppressRestart" Property="REBOOT" Value="ReallySuppress" />
+    <CustomAction Id="WrenAllowRestartPrompt" Property="REBOOT" Value="[WrenNoValue]" />
+
     <!-- A repair asks for an administrator (owner decision of 2026-12-01). The prompt comes from
          Windows, and a policy of the computer can switch it off, so the package checks it as
          well: a repair by a user who is not an administrator ends with this error before any
-         action that runs as SYSTEM. Such a user may also not make this package restart the
-         computer: REBOOT is set back here, after the command line, for every kind of run. -->
-    <CustomAction Id="WrenNoRestartWithoutAdministrator" Property="REBOOT" Value="ReallySuppress" />
+         action that runs as SYSTEM. -->
     <CustomAction Id="WrenRefuseRepairWithoutAdministrator"
                   Error="A repair of [ProductName] needs an administrator." />
+
+    <!-- A run that gives both REINSTALL and REMOVE is refused, for every user, before any action
+         that runs as SYSTEM. Which of the two the installer carries out is not shown: REINSTALL is
+         evaluated after REMOVE and may reset it, so the run may be a repair whose REMOVE property
+         still reads ALL. The package does not guess: it refuses, and an administrator runs a
+         repair or an uninstall on its own. Both are public properties that a standard user may
+         give, so the refusal holds for everyone. -->
+    <CustomAction Id="WrenRefuseReinstallWithRemove"
+                  Error="[ProductName] cannot be repaired and removed in one run. Run a repair or an uninstall on its own." />
 
     <!--
       Sequence. A rollback action must stand in the script BEFORE the deferred action it undoes, so
@@ -213,11 +328,17 @@
            go; nothing may sit between InstallInitialize and RemoveExistingProducts (MSI error 2613,
            ICE63), so this package adds no action there. -->
 
-      <!-- A user who is not an administrator: no restart by this package on any run, and no
-           repair. Both come before the costing, long before the first deferred action. AdminUser
-           is a private property, so no command line can set it. -->
-      <Custom Action="WrenNoRestartWithoutAdministrator" Before="WrenRefuseRepairWithoutAdministrator">NOT AdminUser</Custom>
-      <Custom Action="WrenRefuseRepairWithoutAdministrator" Before="CostInitialize">REINSTALL AND Installed AND NOT REMOVE AND NOT AdminUser</Custom>
+      <!-- Restarts, then the refusal of a repair by a user who is not an administrator, then the
+           refusal of a run with both REINSTALL and REMOVE. All come before the costing, long
+           before the first deferred action. AdminUser, UserSID and UILevel are set by the
+           installer and no command line can set them. The two restart conditions never hold
+           together; a UILevel that is not set compares as not 5, and a UserSID that is not set
+           fails "UserSID AND", which both suppress. The refusal of a repair has no NOT REMOVE, so
+           that it covers a run with REMOVE as well; a real uninstall has no REINSTALL. -->
+      <Custom Action="WrenSuppressRestart" Before="WrenAllowRestartPrompt">NOT (UILevel = 5 AND AdminUser AND UserSID AND UserSID &lt;&gt; "S-1-5-18" AND NOT REBOOTPROMPT)</Custom>
+      <Custom Action="WrenAllowRestartPrompt" Before="WrenRefuseRepairWithoutAdministrator">UILevel = 5 AND AdminUser AND UserSID AND UserSID &lt;&gt; "S-1-5-18" AND NOT REBOOTPROMPT AND REBOOT = "ReallySuppressByPackage"</Custom>
+      <Custom Action="WrenRefuseRepairWithoutAdministrator" Before="WrenRefuseReinstallWithRemove">REINSTALL AND Installed AND NOT AdminUser</Custom>
+      <Custom Action="WrenRefuseReinstallWithRemove" Before="CostInitialize">REINSTALL AND REMOVE</Custom>
 
       <!-- Install and upgrade: rollback of the task, the task after the files, then the rollback of
            the start, then one start of it. -->
@@ -229,10 +350,17 @@
       <Custom Action="SetWrenStartTask" After="WrenStopTraysRollback">NOT REMOVE AND NOT REINSTALL AND NOT Installed</Custom>
       <Custom Action="WrenStartTask" After="SetWrenStartTask">NOT REMOVE AND NOT REINSTALL AND NOT Installed</Custom>
 
-      <!-- Uninstall: stop the trays before the files go; after the files, the rollback of the removal,
-           then the removal of the task. -->
-      <Custom Action="WrenStopTraysRemove" Before="RemoveFiles">REMOVE="ALL" AND NOT REINSTALL</Custom>
+      <!-- Uninstall: the rollback that enables the task, the disable, then the stop of the trays,
+           all before the files go; after the files, the rollback of the removal, then the removal
+           of the task. NOT REINSTALL as well: a run with both is refused before the costing
+           (WrenRefuseReinstallWithRemove), and should it get this far, it may be a repair in
+           fact, on which these rows would remove the task of a product that stays installed. -->
+      <Custom Action="SetWrenRemoveEnableRollback" Before="WrenRemoveEnableRollback">REMOVE="ALL" AND NOT REINSTALL AND NOT RollbackDisabled</Custom>
+      <Custom Action="WrenRemoveEnableRollback" Before="SetWrenDisableTaskRemove">REMOVE="ALL" AND NOT REINSTALL AND NOT RollbackDisabled</Custom>
+      <Custom Action="SetWrenDisableTaskRemove" Before="WrenDisableTaskRemove">REMOVE="ALL" AND NOT REINSTALL AND NOT RollbackDisabled</Custom>
+      <Custom Action="WrenDisableTaskRemove" Before="SetWrenStopTraysRemove">REMOVE="ALL" AND NOT REINSTALL AND NOT RollbackDisabled</Custom>
       <Custom Action="SetWrenStopTraysRemove" Before="WrenStopTraysRemove">REMOVE="ALL" AND NOT REINSTALL</Custom>
+      <Custom Action="WrenStopTraysRemove" Before="RemoveFiles">REMOVE="ALL" AND NOT REINSTALL</Custom>
 
       <Custom Action="SetWrenRollbackRemoveTask" After="RemoveFiles">REMOVE="ALL" AND NOT REINSTALL</Custom>
       <Custom Action="WrenRollbackRemoveTask" After="SetWrenRollbackRemoveTask">REMOVE="ALL" AND NOT REINSTALL</Custom>
@@ -243,10 +371,19 @@
            RemoveExistingProducts as well (which does nothing on a repair) and right before
            InstallFiles, so that the copy of wren.exe follows it closely. The in-use check of
            InstallValidate comes before any deferred action and still sees the trays; with the
-           Restart Manager off it only writes that to the log. First the rollback that starts the
-           trays again, then the stop. -->
+           Restart Manager off it only writes that to the log. First the check of the task folder,
+           before any rollback is recorded, so that its failure starts nothing and stops nothing;
+           then the rollback that starts the trays again, then the rollback that enables the task
+           (rollbacks run in the reverse order, so the task is enabled before that start), then
+           the disable, then the stop. -->
+      <Custom Action="SetWrenCheckTaskFolderRepair" Before="WrenCheckTaskFolderRepair">REINSTALL AND Installed AND NOT REMOVE</Custom>
+      <Custom Action="WrenCheckTaskFolderRepair" Before="SetWrenRepairStartRollback">REINSTALL AND Installed AND NOT REMOVE</Custom>
       <Custom Action="SetWrenRepairStartRollback" Before="WrenRepairStartRollback">REINSTALL AND Installed AND NOT REMOVE</Custom>
-      <Custom Action="WrenRepairStartRollback" Before="SetWrenStopTraysRepair">REINSTALL AND Installed AND NOT REMOVE</Custom>
+      <Custom Action="WrenRepairStartRollback" Before="SetWrenRepairEnableRollback">REINSTALL AND Installed AND NOT REMOVE</Custom>
+      <Custom Action="SetWrenRepairEnableRollback" Before="WrenRepairEnableRollback">REINSTALL AND Installed AND NOT REMOVE AND NOT RollbackDisabled</Custom>
+      <Custom Action="WrenRepairEnableRollback" Before="SetWrenDisableTaskRepair">REINSTALL AND Installed AND NOT REMOVE AND NOT RollbackDisabled</Custom>
+      <Custom Action="SetWrenDisableTaskRepair" Before="WrenDisableTaskRepair">REINSTALL AND Installed AND NOT REMOVE AND NOT RollbackDisabled</Custom>
+      <Custom Action="WrenDisableTaskRepair" Before="SetWrenStopTraysRepair">REINSTALL AND Installed AND NOT REMOVE AND NOT RollbackDisabled</Custom>
       <Custom Action="SetWrenStopTraysRepair" Before="WrenStopTraysRepair">REINSTALL AND Installed AND NOT REMOVE</Custom>
       <Custom Action="WrenStopTraysRepair" Before="InstallFiles">REINSTALL AND Installed AND NOT REMOVE</Custom>
 
@@ -262,6 +399,17 @@
       <Custom Action="SetWrenStartTaskRepair" After="WrenRepairStopRollback">REINSTALL AND Installed AND NOT REMOVE</Custom>
       <Custom Action="WrenStartTaskRepair" After="SetWrenStartTaskRepair">REINSTALL AND Installed AND NOT REMOVE</Custom>
     </InstallExecuteSequence>
+
+    <!-- The restart actions in msiexec as well (see WrenSuppressRestart). This sequence runs only
+         with the reduced and the full window. WrenAllowRestartPrompt has the condition of the
+         execute sequence. WrenSuppressRestart has it too, and leaves the package's default alone:
+         that value suppresses here already, and a plain ReallySuppress handed on from here would
+         keep the service from clearing it. A REBOOT from the command line is still set back here
+         when the run may not prompt. -->
+    <InstallUISequence>
+      <Custom Action="WrenSuppressRestart" Before="WrenAllowRestartPrompt">NOT (UILevel = 5 AND AdminUser AND UserSID AND UserSID &lt;&gt; "S-1-5-18" AND NOT REBOOTPROMPT) AND REBOOT &lt;&gt; "ReallySuppressByPackage"</Custom>
+      <Custom Action="WrenAllowRestartPrompt" Before="CostInitialize">UILevel = 5 AND AdminUser AND UserSID AND UserSID &lt;&gt; "S-1-5-18" AND NOT REBOOTPROMPT AND REBOOT = "ReallySuppressByPackage"</Custom>
+    </InstallUISequence>
 
   </Product>
 </Wix>

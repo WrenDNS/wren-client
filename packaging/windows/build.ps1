@@ -9,16 +9,24 @@
   the release program and the custom-action DLL built by cargo with the MSVC target, and the
   licence file. Nothing is signed here: signing is step 11 and belongs to the owner.
 
-  Every value that is the owner's has NO default and must be given: the version, the publisher
-  (Manufacturer) and the WiX folder. The script refuses a value that the MSI tables or the WiX
-  source could not carry safely.
+  Every value has NO default and must be given: the version, the publisher (Manufacturer), the
+  paths and the WiX folder. The script refuses a value that the MSI tables or the WiX source could
+  not carry safely.
 
 .PARAMETER Version
-  The product version, three numbers (major.minor.build). The version policy is the owner's.
+  The product version: major.minor.build, or major.minor.build.revision (owner decision of
+  2026-12-02: the first three from the Cargo workspace version, the fourth the CI run number).
+  Ranges: 255.255.65535.65535. Windows Installer shows the fourth number but ignores it when it
+  compares versions, so only the first three tell an upgrade from a downgrade. Two builds of the
+  same three numbers replace each other, in either order (owner decision of 2026-12-02).
+
+  light reports the warning ICE61 for every package: the upgrade row includes the package's own
+  version, so that a build of the same three numbers is removed. That is intended. Warnings do not
+  fail the build: light is run without -wx, and only its exit code is checked.
 
 .PARAMETER Manufacturer
-  The publisher name the installer shows (Add or remove programs). The owner's legal name; no
-  default. One line, no quote, no angle bracket, no ampersand, no percent sign.
+  The publisher name the installer shows (Add or remove programs): Wren (owner decision of
+  2026-12-02). One line, no quote, no angle bracket, no ampersand, no percent sign.
 
 .PARAMETER ProgramPath
   The release wren.exe (cargo build -p wren --release).
@@ -48,12 +56,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# A version the Windows Installer accepts: major and minor up to 255, build up to 65535.
-if ($Version -notmatch '^(\d{1,3})\.(\d{1,3})\.(\d{1,5})$') {
-    throw 'Version must be three numbers, major.minor.build.'
+# A version the Windows Installer accepts: major and minor up to 255, build up to 65535, and an
+# optional fourth number up to 65535, which the installer shows but does not compare.
+if ($Version -cnotmatch '^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,5})(?:\.([0-9]{1,5}))?\z') {
+    throw 'Version must be major.minor.build or major.minor.build.revision, numbers only.'
 }
-if ([int]$Matches[1] -gt 255 -or [int]$Matches[2] -gt 255 -or [int]$Matches[3] -gt 65535) {
-    throw 'Version is out of the range the Windows Installer accepts.'
+$revision = if ($Matches[4]) { [int]$Matches[4] } else { 0 }
+if ([int]$Matches[1] -gt 255 -or [int]$Matches[2] -gt 255 -or [int]$Matches[3] -gt 65535 -or $revision -gt 65535) {
+    throw 'Version is out of the range the Windows Installer accepts (255.255.65535.65535).'
 }
 
 # The publisher goes into the Product element and the uninstall entry: one line, no character
@@ -99,6 +109,7 @@ try {
     if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
         New-Item -ItemType Directory -Path $outDir | Out-Null
     }
+    # No -wx: the expected ICE61 warning (see the help above) must not fail the build.
     & $light -nologo -out $OutFile $wixobj
     if ($LASTEXITCODE -ne 0) { throw "light failed with exit code $LASTEXITCODE" }
 }
