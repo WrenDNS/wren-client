@@ -96,6 +96,36 @@ pub extern "system" fn wren_start_task(hinstall: u32) -> u32 {
     run(hinstall, "start", task::start)
 }
 
+/// Deferred: check the task folder `\Wren` first on a repair (owner decision of 2026-12-02). A
+/// folder that is not the package's fails the repair before the task is disabled or a tray is
+/// stopped; a missing folder is fine. It changes nothing, so it has no rollback.
+#[unsafe(export_name = "WrenCheckTaskFolder")]
+pub extern "system" fn wren_check_task_folder(hinstall: u32) -> u32 {
+    run(hinstall, "check", |program| {
+        task::check_folder(program, &|line| msi::log(hinstall, line))
+    })
+}
+
+/// Deferred: disable the task before the trays are stopped, on a repair and on an uninstall
+/// (owner decision of 2026-12-02), so that a sign-in in between starts no tray that holds the old
+/// file. A repair registers the task again after the files, which enables it; an uninstall removes
+/// it. Its rollback is [`wren_enable_task`].
+#[unsafe(export_name = "WrenDisableTask")]
+pub extern "system" fn wren_disable_task(hinstall: u32) -> u32 {
+    run(hinstall, "disable", |program| {
+        task::disable(program, &|line| msi::log(hinstall, line))
+    })
+}
+
+/// Rollback of [`wren_disable_task`]: enable the task again, so that a failed repair or a failed
+/// uninstall leaves it enabled.
+#[unsafe(export_name = "WrenEnableTask")]
+pub extern "system" fn wren_enable_task(hinstall: u32) -> u32 {
+    run(hinstall, "enable", |program| {
+        task::enable(program, &|line| msi::log(hinstall, line))
+    })
+}
+
 /// Rollback of a fresh install: remove the task the install made (design 7.1).
 #[unsafe(export_name = "WrenRollbackRegisterTask")]
 pub extern "system" fn wren_rollback_register_task(hinstall: u32) -> u32 {

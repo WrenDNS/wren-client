@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # The Windows MSI of the Wren program (design sections 7.1 and 12 step 9): an unsigned per-machine
-# package, built on GitHub's hosted Windows runner. The two test packages are kept as a short-lived
-# workflow artifact so that the install tests can run on a test machine. The install tests run here
-# only when the workflow is started by hand with install_tests on. Nothing here signs or publishes
-# a release.
+# package, built on GitHub's hosted Windows runner. It builds the package of this commit,
+# wren-<version>.msi, whose version is the Cargo workspace version with the run number as a fourth
+# number (owner decision of 2026-12-02), and the three test packages A, A1 and B of the upgrade
+# tests. All four are kept as a short-lived workflow artifact so that the install tests can run on a
+# test machine. The install tests run here only when the workflow is started by hand with install_tests
+# on. Nothing here signs or publishes a release.
 name: Windows MSI
 
 on:
@@ -16,6 +18,7 @@ on:
   push:
     branches:
       - p0-windows-msi
+      - p0-build
 
 permissions:
   contents: read
@@ -26,10 +29,13 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 25
     env:
-      # The test values of the build. The owner's publisher name and version policy are not
-      # decided yet, so these are test values only, and the build takes them as parameters.
-      WREN_MSI_TEST_PUBLISHER: Wren test publisher
+      # The publisher (owner decision of 2026-12-02). The build takes it as a parameter.
+      WREN_MSI_MANUFACTURER: Wren
+      # The test versions of the upgrade tests: A1 is a second build of A's three numbers, which
+      # must replace A (owner decision of 2026-12-02), and B is a major upgrade from there. They
+      # are test values only; the package of this commit takes its version from Cargo (see below).
       WREN_MSI_VERSION_A: 0.1.0
+      WREN_MSI_VERSION_A1: 0.1.0.1
       WREN_MSI_VERSION_B: 0.2.0
     steps:
       - name: Check out the repository
@@ -69,18 +75,48 @@ jobs:
             Write-Output "$(Split-Path -Leaf $path) SHA-256 $((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash)"
           }
 
-      # Two MSIs of the same program and two versions (design 7.1: a major upgrade from A to B).
-      - name: Build the MSI of version A and of version B
+      # The version of the package of this commit (owner decision of 2026-12-02): major.minor.patch
+      # from the Cargo workspace version, as cargo itself reads it, and the run number as the fourth
+      # number. Every workspace member must have that one version, and it must be three plain
+      # numbers (no pre-release or build part); anything else fails the step. build.ps1 checks the
+      # ranges. A known limit: a re-run of a workflow run keeps its run number, so it gives another
+      # package with the same four numbers (and a new product code); such packages replace each
+      # other like any two builds of one version.
+      - name: Read the package version from Cargo
+        shell: pwsh
+        run: |
+          $json = cargo metadata --format-version 1 --no-deps --locked
+          if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+          $meta = ($json -join "`n") | ConvertFrom-Json
+          $versions = @($meta.packages | ForEach-Object { [string]$_.version } | Sort-Object -Unique)
+          if ($versions.Count -ne 1) { throw "the workspace members have $($versions.Count) versions: $($versions -join ', ')" }
+          $wren = @($meta.packages | Where-Object { $_.name -eq 'wren' })
+          if ($wren.Count -ne 1) { throw "expected one package named wren, found $($wren.Count)" }
+          $cargoVersion = [string]$wren[0].version
+          if ($cargoVersion -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+\z') { throw "the Cargo version '$cargoVersion' is not three plain numbers" }
+          $run = [string]$env:GITHUB_RUN_NUMBER
+          if ($run -cnotmatch '^[0-9]+\z') { throw "the run number '$run' is not a number" }
+          $version = "$cargoVersion.$run"
+          Write-Output "Cargo version $cargoVersion, run number ${run}: package version $version"
+          "WREN_MSI_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # The MSI of this commit, and three MSIs of the same program with the test versions A, A1 and
+      # B (design 7.1: a major upgrade; owner decision of 2026-12-02: builds of one three-number
+      # version replace each other). light reports ICE61 as a warning for every package, because
+      # the upgrade row includes the package's own version; build.ps1 does not treat warnings as
+      # errors.
+      - name: Build the MSI of this commit and the test MSIs of version A, A1 and B
         shell: pwsh
         run: |
           $program = (Resolve-Path 'target\release\wren.exe').Path
           $ca = (Resolve-Path 'target\release\wren_msi_ca.dll').Path
           $wix = Join-Path $env:RUNNER_TEMP 'wix314'
           $out = Join-Path $env:RUNNER_TEMP 'msi'
-          foreach ($version in @($env:WREN_MSI_VERSION_A, $env:WREN_MSI_VERSION_B)) {
+          if (-not $env:WREN_MSI_VERSION) { throw 'the package version was not read' }
+          foreach ($version in @($env:WREN_MSI_VERSION, $env:WREN_MSI_VERSION_A, $env:WREN_MSI_VERSION_A1, $env:WREN_MSI_VERSION_B)) {
             & (Join-Path $PWD 'packaging\windows\build.ps1') `
               -Version $version `
-              -Manufacturer $env:WREN_MSI_TEST_PUBLISHER `
+              -Manufacturer $env:WREN_MSI_MANUFACTURER `
               -ProgramPath $program `
               -CustomActionPath $ca `
               -LicensePath (Join-Path $PWD 'LICENSE') `
@@ -89,15 +125,15 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "build of $version failed" }
           }
 
-      # The two unsigned test packages and the hash of the program inside them, kept for three days.
-      - name: Keep the test packages
+      # The four unsigned packages and the hash of the program inside them, kept for three days.
+      - name: Keep the packages
         shell: pwsh
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'msi'
           $program = (Resolve-Path 'target/release/wren.exe').Path
           (Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash | Set-Content -LiteralPath (Join-Path $out 'program-sha256.txt') -Encoding ascii
           Get-ChildItem -LiteralPath $out | ForEach-Object { Write-Output "$($_.Name) $($_.Length)" }
-      - name: Upload the test packages
+      - name: Upload the packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wren-test-msi
@@ -119,10 +155,11 @@ jobs:
           $hash = (Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash
           $script = (Resolve-Path 'packaging/windows/test/run-tests.ps1').Path
           $msiA = Join-Path $out_msi "wren-$env:WREN_MSI_VERSION_A.msi"
+          $msiA1 = Join-Path $out_msi "wren-$env:WREN_MSI_VERSION_A1.msi"
           $msiB = Join-Path $out_msi "wren-$env:WREN_MSI_VERSION_B.msi"
           $transcript = Join-Path $env:RUNNER_TEMP 'install-tests-output.txt'
           $errors = Join-Path $env:RUNNER_TEMP 'install-tests-errors.txt'
-          $arguments = '-NoProfile -File "{0}" -MsiA "{1}" -MsiB "{2}" -ProgramSha256 {3} -Manufacturer "{4}" -VersionA {5} -VersionB {6}' -f $script, $msiA, $msiB, $hash, $env:WREN_MSI_TEST_PUBLISHER, $env:WREN_MSI_VERSION_A, $env:WREN_MSI_VERSION_B
+          $arguments = '-NoProfile -File "{0}" -MsiA "{1}" -MsiA1 "{2}" -MsiB "{3}" -ProgramSha256 {4} -Manufacturer "{5}" -VersionA {6} -VersionA1 {7} -VersionB {8}' -f $script, $msiA, $msiA1, $msiB, $hash, $env:WREN_MSI_MANUFACTURER, $env:WREN_MSI_VERSION_A, $env:WREN_MSI_VERSION_A1, $env:WREN_MSI_VERSION_B
           $child = Start-Process -FilePath 'pwsh' -ArgumentList $arguments -PassThru -WindowStyle Hidden -RedirectStandardOutput $transcript -RedirectStandardError $errors
           $ended = $child.WaitForExit(900000)
           if (-not $ended) {

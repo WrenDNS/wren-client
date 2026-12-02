@@ -6,7 +6,7 @@
 //! - ITaskService: GetFolder 7, Connect 10;
 //! - ITaskFolder: CreateFolder 11, DeleteFolder 12, GetTask 13, DeleteTask 15, RegisterTask 16,
 //!   GetSecurityDescriptor 18;
-//! - IRegisteredTask: Run 12;
+//! - IRegisteredTask: put_Enabled 11, Run 12;
 //! - every object: Release 2.
 //!
 //! The first seven slots of each vtable are IUnknown and IDispatch.
@@ -41,6 +41,9 @@ const TASK_LOGON_GROUP: i32 = 4;
 /// `VT_EMPTY` and `VT_BSTR`.
 const VT_EMPTY: u16 = 0;
 const VT_BSTR: u16 = 8;
+/// `VARIANT_TRUE` and `VARIANT_FALSE`, the two values of a `VARIANT_BOOL`.
+const VARIANT_TRUE: i16 = -1;
+const VARIANT_FALSE: i16 = 0;
 /// `S_OK`, `S_FALSE` and `RPC_E_CHANGED_MODE`, which `CoInitializeEx` may return.
 const S_OK: HRESULT = 0;
 const S_FALSE: HRESULT = 1;
@@ -113,6 +116,7 @@ type RegisterTaskFn = unsafe extern "system" fn(
     *mut *mut c_void,
 ) -> HRESULT;
 type RunFn = unsafe extern "system" fn(*mut c_void, *const Variant, *mut *mut c_void) -> HRESULT;
+type PutEnabledFn = unsafe extern "system" fn(*mut c_void, i16) -> HRESULT;
 type GetSddlFn = unsafe extern "system" fn(*mut c_void, i32, *mut Bstr) -> HRESULT;
 type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
 
@@ -301,9 +305,13 @@ fn dacl_is_ours(dacl: &str) -> bool {
             return false;
         };
         let fields: Vec<&str> = body.split(';').collect();
+        // The count first: a short entry such as "(A)" must not be read past its end.
+        if fields.len() != 6 {
+            return false;
+        }
         // An allow entry with no flags and no object types.
         let plain = fields[1].is_empty() && fields[3].is_empty() && fields[4].is_empty();
-        if fields.len() != 6 || fields[0] != "A" || !plain {
+        if fields[0] != "A" || !plain {
             return false;
         }
         let ours = matches!(
@@ -450,6 +458,89 @@ pub fn start(data: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Checks the folder `\Wren` first on a repair (owner decision of 2026-12-02), before the task is
+/// disabled and before a tray is stopped. A folder that is there and is not this program's (see
+/// [`is_ours`]) fails the action, so the repair ends before it changes anything: the registration
+/// after the files would fail on that folder anyway, and by then the trays would be stopped with
+/// no task to start them again. A folder that is not there is fine: the registration makes it.
+/// `log` writes one line to the installer's log.
+pub fn check_folder(data: &str, log: &dyn Fn(&str)) -> Result<(), Failure> {
+    checked_program(data)?;
+    let _com = ComApartment::enter()?;
+    let service = service()?;
+    let Some(folder) = get_folder(&service, &format!("\\{FOLDER}"))? else {
+        log("check: no task folder, the registration makes it");
+        return Ok(());
+    };
+    if !is_ours(&folder)? {
+        log("check: the task folder is not the package's, the repair stops here");
+        return Err(Failure::at(line!(), 0));
+    }
+    log("check: the task folder is the package's");
+    Ok(())
+}
+
+/// Disables `\Wren\Tray` before the trays are stopped (owner decision of 2026-12-02), so that a
+/// sign-in between the stop and the start of a repair, or between the stop and the removal of an
+/// uninstall, starts no tray that holds the old file. A folder or a task that is not there is not
+/// an error: there is nothing that could start a tray. A folder `\Wren` that is not this program's
+/// (see [`is_ours`]) is left as it is, as the removal leaves it, so that such a folder cannot block
+/// an uninstall. `log` writes one line to the installer's log.
+pub fn disable(data: &str, log: &dyn Fn(&str)) -> Result<(), Failure> {
+    set_enabled(data, false, "disable", log)
+}
+
+/// Enables `\Wren\Tray` again. The rollback of [`disable`]: a failed repair or a failed uninstall
+/// leaves the task enabled. The same cases as for [`disable`] change nothing and are no error.
+pub fn enable(data: &str, log: &dyn Fn(&str)) -> Result<(), Failure> {
+    set_enabled(data, true, "enable", log)
+}
+
+/// Sets the enabled state of `\Wren\Tray`, when the task is there in this program's folder.
+fn set_enabled(data: &str, enabled: bool, what: &str, log: &dyn Fn(&str)) -> Result<(), Failure> {
+    checked_program(data)?;
+    let path = OwnedBstr::new(TASK)?;
+    let _com = ComApartment::enter()?;
+    let service = service()?;
+    let Some(folder) = get_folder(&service, &format!("\\{FOLDER}"))? else {
+        log(&format!("{what}: no task folder, nothing to change"));
+        return Ok(());
+    };
+    if !is_ours(&folder)? {
+        log(&format!(
+            "{what}: the task folder is not the package's, left as it is"
+        ));
+        return Ok(());
+    }
+    let mut task: *mut c_void = std::ptr::null_mut();
+    // SAFETY: slot 13 of ITaskFolder is GetTask; the BSTR and out pointer are valid.
+    let get_task: GetTaskFn =
+        unsafe { std::mem::transmute::<usize, GetTaskFn>(slot(folder.this(), 13)) };
+    // SAFETY: the folder is live; the BSTR and the out pointer are valid for the call.
+    let status = unsafe { get_task(folder.this(), path.0, &mut task) };
+    match status {
+        S_OK if !task.is_null() => {}
+        HRESULT_FILE_NOT_FOUND | HRESULT_PATH_NOT_FOUND => {
+            log(&format!("{what}: no task, nothing to change"));
+            return Ok(());
+        }
+        _ => return Err(Failure::at(line!(), i64::from(status))),
+    }
+    let task = Object(task);
+    let value = if enabled { VARIANT_TRUE } else { VARIANT_FALSE };
+    // SAFETY: slot 11 of IRegisteredTask is put_Enabled, which takes one VARIANT_BOOL.
+    let put_enabled: PutEnabledFn =
+        unsafe { std::mem::transmute::<usize, PutEnabledFn>(slot(task.this(), 11)) };
+    // SAFETY: the task object is live and the value is a plain VARIANT_BOOL.
+    let status = unsafe { put_enabled(task.this(), value) };
+    if status != S_OK {
+        return Err(Failure::at(line!(), i64::from(status)));
+    }
+    let state = if enabled { "enabled" } else { "disabled" };
+    log(&format!("{what}: task {state}"));
+    Ok(())
+}
+
 /// Removes `\Wren\Tray` and then its folder when it is empty (design 7.1). A task that is not
 /// there is not an error: the state the action wants already holds.
 ///
@@ -509,6 +600,16 @@ mod tests {
     }
 
     #[test]
+    fn a_registered_task_is_enabled() {
+        // The rollbacks of a repair and of an uninstall register the task again; a task registered
+        // from this definition is enabled, so a failed run that disabled it leaves it enabled.
+        let xml = task_xml(PROGRAM);
+        assert!(xml.contains("<Settings>"));
+        assert!(xml.contains("<Enabled>true</Enabled><Hidden>false</Hidden>"));
+        assert!(!xml.contains("<Enabled>false</Enabled>"));
+    }
+
+    #[test]
     fn the_security_descriptor_lets_standard_users_only_read_and_run() {
         // Full control for administrators and SYSTEM; read and execute for authenticated users.
         assert_eq!(SDDL, "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;AU)");
@@ -528,6 +629,8 @@ mod tests {
             "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FW;;;AU)",
             "D:P(A;;FA;;;BA)(A;;FA;;;SY)",
             "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;AU",
+            "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A)",
+            "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FA)",
         ] {
             assert!(!dacl_is_ours(bad), "accepted {bad:?}");
         }
