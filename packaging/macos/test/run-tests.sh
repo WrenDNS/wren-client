@@ -1000,7 +1000,9 @@ tree_hash() { # PATH: a hash of every file and mode under a folder
 parent_state() { # the four folders the package must not change
   for ps_d in / /Applications /Library /Library/LaunchAgents; do
     stat -f '%N %Sp %Su:%Sg' "$ps_d"
-    ls -lde "$ps_d"
+    # Mode string, owner, group and ACL lines only: the link count, size and time change when a
+    # file is added to the folder, which is no change of permission.
+    ls -lde "$ps_d" | awk 'NR == 1 { print $1, $3, $4; next } { print }'
   done
 }
 
