@@ -7,6 +7,7 @@ Every source file must say so in its first lines:
     // SPDX-License-Identifier: AGPL-3.0-or-later          (.rs, .js)
     # SPDX-License-Identifier: AGPL-3.0-or-later           (.py, .sh; after a shebang)
     # SPDX-License-Identifier: AGPL-3.0-or-later           (.toml, .yml, .yaml, .ps1)
+    <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->    (.plist, .xml; after the XML declaration and DOCTYPE)
 
 The check reads every file that git lists: each tracked file, and each untracked file that git
 does not ignore, so a local run catches a new file before it is committed. It needs no tag and
@@ -30,7 +31,7 @@ import sys
 from pathlib import Path
 
 HEADER = "SPDX-License-Identifier: AGPL-3.0-or-later"
-EXTENSIONS = {".rs", ".py", ".sh", ".js", ".toml", ".yml", ".yaml", ".ps1"}
+EXTENSIONS = {".rs", ".py", ".sh", ".js", ".toml", ".yml", ".yaml", ".ps1", ".plist", ".xml"}
 # Files exempt by name, whatever their extension.
 EXEMPT_NAMES = {"Cargo.lock", "LICENSE"}
 # Directory prefixes that are never checked.
