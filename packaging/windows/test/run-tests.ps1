@@ -11,14 +11,16 @@
   descriptors of the installed files, the registry key, the shortcut and the scheduled task (design
   11.4 and the "Checks by hand" section of the packaging README covers what this cannot prove).
 
-  The tray checks (a tray started by the task, and the gentle stop of the trays by the upgrade)
-  need a user signed in on the machine. With no interactive session they are skipped, and the
-  summary says so. When a tray runs, its owner is recorded, and the upgrade's log must show that
-  every tray ended after the stop event; a tray of a standard user that needed the fallback fails.
+  The tray checks (a tray started by the task, the gentle stop of the trays by the upgrade and by
+  the repair, and the start of a tray again after the repair) need a user signed in on the
+  machine. With no interactive session they are skipped, and the summary says so. When a tray
+  runs, its owner is recorded, and the log of the upgrade and of the repair must show that every
+  tray ended after the stop event; a tray of a standard user that needed the fallback fails.
 
   Installs version A, checks the installed state, upgrades A to B, tries a downgrade, repairs as
-  administrator, reads the MSI tables and uninstalls, checking that nothing is left. Every check
-  prints PASS or FAIL with its detail. The exit code is 1 when a check fails.
+  administrator, reads the MSI tables and uninstalls, checking that nothing is left. Each run's
+  log must show exactly the Wren custom actions of its kind of run. Every check prints PASS or
+  FAIL with its detail. The exit code is 1 when a check fails.
 
   Every msiexec call has a time limit and writes its own log with /l*v. The last 60 lines of a log
   are printed when the call fails or is ended by the time limit.
@@ -368,6 +370,67 @@ function Get-StopOutcomePids([string[]]$LogLines, [string]$What) {
     return $ids
 }
 
+# How the trays that ran before a run stopped (design 5.3): the stop action writes one line for the
+# trays that ended after the stop event and one for those the fallback ended. $When names the run.
+function Add-GentleStopResults([string[]]$LogLines, $Owners, [string]$When) {
+    $gentle = @(Get-StopOutcomePids $LogLines 'ended after the stop event')
+    $fallback = @(Get-StopOutcomePids $LogLines 'ended by the fallback')
+    $parts = @()
+    $standardFallback = @()
+    $notGentle = @()
+    foreach ($o in $Owners) {
+        $how = if ($gentle -contains $o.Pid) { 'stop event' } elseif ($fallback -contains $o.Pid) { 'fallback' } else { 'no line in the log' }
+        $parts += "tray $($o.Pid) (administrator: $($o.Admin)): $how"
+        if ($how -ne 'stop event') { $notGentle += $o.Pid }
+        # An owner whose group could not be read counts as a standard user here.
+        if ($how -eq 'fallback' -and $o.Admin -ne 'yes') { $standardFallback += $o.Pid }
+    }
+    Add-Result "no tray of a standard user needed the fallback ($When)" ($standardFallback.Count -eq 0) ($parts -join '; ')
+    Add-Result "every tray ended after the stop event ($When)" ($notGentle.Count -eq 0) ($parts -join '; ')
+    if (@($Owners | Where-Object { $_.Admin -ne 'yes' }).Count -eq 0) {
+        Add-Note "gentle stop of a standard user's tray not shown ($When)" 'every tray that ran belongs to an administrator; sign in a standard user to prove it'
+    }
+}
+
+# Waits up to the tool limit for the trays the task starts, and gives their process ids.
+function Wait-Trays {
+    $deadline = (Get-Date).AddSeconds($ToolLimit)
+    while ($true) {
+        $ids = @(Get-TrayProcesses | ForEach-Object { $_.Id })
+        if ($ids.Count -gt 0 -or (Get-Date) -gt $deadline) { return , $ids }
+        Start-Sleep -Seconds 2
+    }
+}
+
+# The Wren custom actions of each kind of run, as the sequence table must hold them: the
+# condition each one has, and so the only kind of run on which it runs (design 7.1).
+$CondInstall = 'NOT REMOVE AND NOT REINSTALL AND NOT Installed'
+$CondRepair = 'REINSTALL AND Installed AND NOT REMOVE'
+$CondUninstall = 'REMOVE="ALL" AND NOT REINSTALL'
+$InstallActions = @('WrenRollbackRegisterTask', 'SetWrenRegisterTask', 'WrenRegisterTask', 'SetWrenStopTraysRollback', 'WrenStopTraysRollback', 'SetWrenStartTask', 'WrenStartTask')
+$RepairActions = @('SetWrenRepairStartRollback', 'WrenRepairStartRollback', 'SetWrenStopTraysRepair', 'WrenStopTraysRepair', 'SetWrenRepairRegisterRollback', 'WrenRepairRegisterRollback', 'SetWrenRegisterTaskRepair', 'WrenRegisterTaskRepair', 'SetWrenRepairStopRollback', 'WrenRepairStopRollback', 'SetWrenStartTaskRepair', 'WrenStartTaskRepair')
+$UninstallActions = @('SetWrenStopTraysRemove', 'WrenStopTraysRemove', 'SetWrenRollbackRemoveTask', 'WrenRollbackRemoveTask', 'SetWrenRemoveTask', 'WrenRemoveTask')
+
+# The Wren actions (and their setters) a run's log shows as run, one name each, sorted. A skipped
+# action is logged as "Skipping action", so it is not counted.
+function Get-WrenActionsRun([string[]]$LogLines) {
+    $names = @()
+    foreach ($line in $LogLines) {
+        $m = [regex]::Match($line, 'Doing action: ((?:Set)?Wren\w*)')
+        if ($m.Success) { $names += $m.Groups[1].Value }
+    }
+    return , @($names | Sort-Object -Unique)
+}
+
+# Passes when the log of a run shows exactly the expected Wren actions, no more and no fewer.
+function Add-ExactActions([string]$Name, [string[]]$LogLines, [string[]]$Expected) {
+    $ran = @(Get-WrenActionsRun $LogLines)
+    $missing = @($Expected | Where-Object { $_ -notin $ran })
+    $extra = @($ran | Where-Object { $_ -notin $Expected })
+    $detail = "expected $($Expected.Count), ran $($ran.Count); missing: $($missing -join ',') ; not expected: $($extra -join ',')"
+    Add-Result $Name (($missing.Count -eq 0) -and ($extra.Count -eq 0)) $detail
+}
+
 # The protected items after an install or an upgrade (design 11.4): the folder and each file in
 # it, the shortcut, the registry key the MSI writes and the uninstall entry.
 function Test-ProtectedItems([string]$When) {
@@ -471,6 +534,7 @@ if ($foreignFolder) {
 Write-Output '== Silent install of A'
 $r = Invoke-Msi @('/i', $MsiA) 'install-a.log'
 Add-Result 'silent install A' ($r.Code -eq 0) "exit code $($r.Code) (log $($r.Log))"
+Add-ExactActions 'install ran exactly the install actions' (Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue) $InstallActions
 
 Add-Result 'program installed' (Test-Path -LiteralPath $Program -PathType Leaf) $Program
 Add-Result 'licence installed' (Test-Path -LiteralPath $License -PathType Leaf) $License
@@ -505,12 +569,7 @@ if (-not $interactive.Found) {
     Add-Skip 'tray process started by the task' 'nobody is signed in, so the task starts no tray'
 } else {
     Write-Output "   interactive session: $($interactive.Detail)"
-    $deadline = (Get-Date).AddSeconds($ToolLimit)
-    while ($true) {
-        $pidsBefore = @(Get-TrayProcesses | ForEach-Object { $_.Id })
-        if ($pidsBefore.Count -gt 0 -or (Get-Date) -gt $deadline) { break }
-        Start-Sleep -Seconds 2
-    }
+    $pidsBefore = @(Wait-Trays)
     Add-Result 'tray process started by the task (for the upgrade test)' ($pidsBefore.Count -ge 1) "pids $($pidsBefore -join ',')"
     $owners = @(Get-TrayOwners $pidsBefore)
     foreach ($o in $owners) {
@@ -536,30 +595,15 @@ $logB = Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue
 # How the trays stopped (design 5.3): the old release's uninstall, inside the upgrade, writes one
 # line for the trays that ended after the stop event and one for those the fallback ended.
 if (-not $interactive.Found) {
-    Add-Skip 'trays ended after the stop event (gentle stop)' 'nobody is signed in, so no tray ran'
+    Add-Skip 'trays ended after the stop event (gentle stop, upgrade)' 'nobody is signed in, so no tray ran'
 } elseif ($pidsBefore.Count -eq 0) {
-    Add-Skip 'trays ended after the stop event (gentle stop)' 'no tray ran before the upgrade (see the tray start check)'
+    Add-Skip 'trays ended after the stop event (gentle stop, upgrade)' 'no tray ran before the upgrade (see the tray start check)'
 } else {
-    $gentle = @(Get-StopOutcomePids $logB 'ended after the stop event')
-    $fallback = @(Get-StopOutcomePids $logB 'ended by the fallback')
-    $parts = @()
-    $standardFallback = @()
-    $notGentle = @()
-    foreach ($o in $owners) {
-        $how = if ($gentle -contains $o.Pid) { 'stop event' } elseif ($fallback -contains $o.Pid) { 'fallback' } else { 'no line in the log' }
-        $parts += "tray $($o.Pid) (administrator: $($o.Admin)): $how"
-        if ($how -ne 'stop event') { $notGentle += $o.Pid }
-        # An owner whose group could not be read counts as a standard user here.
-        if ($how -eq 'fallback' -and $o.Admin -ne 'yes') { $standardFallback += $o.Pid }
-    }
-    Add-Result 'no tray of a standard user needed the fallback' ($standardFallback.Count -eq 0) ($parts -join '; ')
-    Add-Result 'every tray ended after the stop event' ($notGentle.Count -eq 0) ($parts -join '; ')
-    if (@($owners | Where-Object { $_.Admin -ne 'yes' }).Count -eq 0) {
-        Add-Note 'gentle stop of a standard user''s tray not shown' 'every tray that ran belongs to an administrator; sign in a standard user to prove it'
-    }
+    Add-GentleStopResults $logB $owners 'upgrade'
 }
-$doing = @($logB | Select-String -Pattern 'Doing action: Wren' | ForEach-Object { $_.Line.Trim() })
-Add-Result 'upgrade ran the custom actions' ($doing.Count -ge 3) ($doing.Count.ToString() + ' Wren actions ran')
+# The upgrade runs the install actions of B and, inside RemoveExistingProducts, the uninstall
+# actions of A, whose log lines are in the same log.
+Add-ExactActions 'upgrade ran exactly the install actions of B and the uninstall actions of A' $logB ($InstallActions + $UninstallActions)
 Add-Result 'task still registered after upgrade' (Test-TaskPresent) "\$TaskFolder\$TaskName"
 $keys = @(Get-WrenUninstallKeys)
 Add-Result 'one uninstall entry after upgrade' ($keys.Count -eq 1) "entries $($keys.Count)"
@@ -574,26 +618,71 @@ Write-Output '== Maintenance run of B without REINSTALL (design 7.1: no install-
 $r = Invoke-Msi @('/i', $MsiB) 'maintenance-b.log'
 Add-Result 'maintenance run of B exits 0' ($r.Code -eq 0) "exit code $($r.Code) (log $($r.Log))"
 $maintLog = Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue
-$ranInMaintenance = @($maintLog | Select-String -Pattern 'Doing action: Wren' | ForEach-Object { $_.Line.Trim() })
-Add-Result 'maintenance run ran no Wren custom action' ($ranInMaintenance.Count -eq 0) "Wren actions in the maintenance log: $($ranInMaintenance.Count)"
+Add-ExactActions 'maintenance run ran no Wren custom action' $maintLog @()
 Add-Result 'maintenance run left the task in place' (Test-TaskPresent) "\$TaskFolder\$TaskName"
 
 Write-Output '== Downgrade attempt (design 7.1: refused by default)'
 $r = Invoke-Msi @('/i', $MsiA) 'downgrade-b-to-a.log'
 Add-Result 'downgrade attempt is refused' ($r.Code -eq 1603) "exit code $($r.Code) (log $($r.Log))"
+Add-ExactActions 'downgrade attempt ran no Wren custom action' (Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue) @()
 $hashAfterDowngrade = if (Test-Path -LiteralPath $Program) { (Get-FileHash -LiteralPath $Program -Algorithm SHA256).Hash } else { '' }
 Add-Result 'downgrade left the B files' ($hashAfterDowngrade -eq $ProgramSha256) "installed $hashAfterDowngrade"
 Add-Result 'downgrade left the product as B' ((@(Get-WrenUninstallKeys)).Count -eq 1 -and (Test-TaskPresent)) 'one uninstall entry and the task'
 
-Write-Output '== Repair as administrator (custom actions skipped)'
-$r = Invoke-Msi @('/fa', $codeB) 'repair-admin.log'
-Add-Result 'repair as administrator' ($r.Code -eq 0) "exit code $($r.Code) (log $($r.Log))"
+Write-Output '== Repair as administrator (design 7.1: the repair stops the trays and starts them again)'
+# The trays that run before the repair: those the upgrade's start began.
+$repairSession = Get-InteractiveSessions
+$pidsBeforeRepair = @()
+$ownersRepair = @()
+if ($repairSession.Found) {
+    $pidsBeforeRepair = @(Wait-Trays)
+    $ownersRepair = @(Get-TrayOwners $pidsBeforeRepair)
+    foreach ($o in $ownersRepair) {
+        Write-Output "   tray before the repair $($o.Pid): session $($o.Session), owner SID $($o.Sid), owner is an administrator: $($o.Admin)"
+    }
+}
+# REBOOT=ReallySuppress is given here as well as in the package: msiexec does not turn /norestart
+# into it on a repair, and the test machine must not restart in the middle of the run.
+$r = Invoke-Msi @('/fa', $codeB, 'REBOOT=ReallySuppress') 'repair-admin.log'
+Add-Result 'repair as administrator exits 0' ($r.Code -eq 0) "exit code $($r.Code) (3010, a restart needed, fails too; log $($r.Log))"
 $repairLog = Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue
-$ranInRepair = @($repairLog | Select-String -Pattern 'Doing action: Wren' | ForEach-Object { $_.Line.Trim() })
-Add-Result 'repair ran no Wren custom action' ($ranInRepair.Count -eq 0) "Wren actions in the repair log: $($ranInRepair.Count)"
-Add-Result 'repair left the program in place' (Test-Path -LiteralPath $Program -PathType Leaf) $Program
-Add-Result 'repair left the task in place' (Test-TaskPresent) "\$TaskFolder\$TaskName"
+Add-ExactActions 'repair ran exactly the repair actions' $repairLog $RepairActions
+$restartLines = @($repairLog | Select-String -Pattern 'requires a system restart|ReplacedInUseFiles' | ForEach-Object { $_.Line.Trim() })
+Add-Result 'repair needs no restart' ($restartLines.Count -eq 0) ($(if ($restartLines.Count) { $restartLines -join ' | ' } else { 'no restart line in the log' }))
+
+if (-not $repairSession.Found) {
+    Add-Skip 'trays stopped by the repair' "nobody is signed in, so no tray ran ($($repairSession.Detail))"
+    Add-Skip 'a tray runs again after the repair' 'nobody is signed in, so the task starts no tray'
+} else {
+    if ($pidsBeforeRepair.Count -eq 0) {
+        Add-Skip 'trays stopped by the repair' 'no tray ran before the repair (see the tray start check)'
+    } else {
+        $stillRunning = @(Get-TrayProcesses | Where-Object { $pidsBeforeRepair -contains $_.Id })
+        Add-Result 'trays stopped by the repair' ($stillRunning.Count -eq 0) "trays before the repair: $($pidsBeforeRepair.Count); still running from before: $($stillRunning.Count)"
+        Add-GentleStopResults $repairLog $ownersRepair 'repair'
+    }
+    # A tray the repair's start began: a process of the program that did not run before the repair,
+    # in each session that had a tray before it (in any session when none had).
+    $deadline = (Get-Date).AddSeconds($ToolLimit)
+    while ($true) {
+        $newPids = @(Get-TrayProcesses | Where-Object { $pidsBeforeRepair -notcontains $_.Id } | ForEach-Object { $_.Id })
+        if ($newPids.Count -gt 0 -or (Get-Date) -gt $deadline) { break }
+        Start-Sleep -Seconds 2
+    }
+    $newOwners = @(Get-TrayOwners $newPids)
+    $newSessions = @($newOwners | ForEach-Object { $_.Session } | Where-Object { $_ -ne '' } | Sort-Object -Unique)
+    $wantSessions = @($ownersRepair | ForEach-Object { $_.Session } | Where-Object { $_ -ne '' } | Sort-Object -Unique)
+    $lacking = @($wantSessions | Where-Object { $newSessions -notcontains $_ })
+    $started = @($repairLog | Select-String -Pattern 'start: done' | ForEach-Object { $_.Line.Trim() })
+    $detail = "new trays $($newPids -join ',') in session(s) $($newSessions -join ','); sessions with a tray before: $($wantSessions -join ','); without a new tray: $($lacking -join ','); start lines in the log: $($started.Count)"
+    Add-Result 'a tray runs again after the repair' (($newPids.Count -ge 1) -and ($lacking.Count -eq 0)) $detail
+}
+
+$hashRepair = if (Test-Path -LiteralPath $Program) { (Get-FileHash -LiteralPath $Program -Algorithm SHA256).Hash } else { '' }
+Add-Result 'program bytes match the build after repair' ($hashRepair -eq $ProgramSha256) "installed $hashRepair"
+Add-Result 'task registered after the repair' (Test-TaskPresent) "\$TaskFolder\$TaskName"
 Test-ProtectedItems 'repair'
+Test-TaskProtected 'repair'
 
 Write-Output '== Tables of the MSI (B)'
 $tables = @{}
@@ -610,30 +699,99 @@ foreach ($row in $tables.Shortcut) { Write-Output ("   SHORTCUT: " + ($row -join
 $fileNames = @($tables.File | ForEach-Object { $_[2] })
 Add-Result 'the File table holds the program and the licence' (($fileNames -contains 'wren.exe') -and ($fileNames -contains 'LICENSE')) "files: $($fileNames -join ', ')"
 Add-Result 'one shortcut, from the Shortcut table' ($tables.Shortcut.Count -eq 1) "shortcuts $($tables.Shortcut.Count)"
-$expectedCa = @('SetWrenStopTraysRemove', 'WrenStopTraysRemove', 'SetWrenRegisterTask', 'WrenRegisterTask', 'SetWrenStartTask', 'WrenStartTask', 'SetWrenRemoveTask', 'WrenRemoveTask', 'WrenRollbackRegisterTask', 'SetWrenStopTraysRollback', 'WrenStopTraysRollback', 'SetWrenRollbackRemoveTask', 'WrenRollbackRemoveTask')
+# Each custom action: its type, its source and its target. 51 sets a property (the program path
+# from the installer's own folder property); 3073 is a deferred DLL action that runs as SYSTEM and
+# fails the run when it fails; 3137 is the same whose result is ignored; 3393 is a rollback that
+# runs as SYSTEM, result ignored.
+$ProgramValue = '[ProgramFiles64Folder]Wren\wren.exe'
+$expectedCa = [ordered]@{
+    'SetWrenStopTraysRemove'        = @('51', 'WrenStopTraysRemove', $ProgramValue)
+    'WrenStopTraysRemove'           = @('3073', 'WrenMsiCa', 'WrenStopTrays')
+    'SetWrenRegisterTask'           = @('51', 'WrenRegisterTask', $ProgramValue)
+    'WrenRegisterTask'              = @('3073', 'WrenMsiCa', 'WrenRegisterTask')
+    'SetWrenStartTask'              = @('51', 'WrenStartTask', $ProgramValue)
+    'WrenStartTask'                 = @('3137', 'WrenMsiCa', 'WrenStartTask')
+    'SetWrenRemoveTask'             = @('51', 'WrenRemoveTask', $ProgramValue)
+    'WrenRemoveTask'                = @('3073', 'WrenMsiCa', 'WrenRemoveTask')
+    'WrenRollbackRegisterTask'      = @('3393', 'WrenMsiCa', 'WrenRollbackRegisterTask')
+    'SetWrenStopTraysRollback'      = @('51', 'WrenStopTraysRollback', $ProgramValue)
+    'WrenStopTraysRollback'         = @('3393', 'WrenMsiCa', 'WrenStopTrays')
+    'SetWrenRollbackRemoveTask'     = @('51', 'WrenRollbackRemoveTask', $ProgramValue)
+    'WrenRollbackRemoveTask'        = @('3393', 'WrenMsiCa', 'WrenRollbackRemoveTask')
+    'SetWrenStopTraysRepair'        = @('51', 'WrenStopTraysRepair', $ProgramValue)
+    'WrenStopTraysRepair'           = @('3073', 'WrenMsiCa', 'WrenStopTrays')
+    'SetWrenRegisterTaskRepair'     = @('51', 'WrenRegisterTaskRepair', $ProgramValue)
+    'WrenRegisterTaskRepair'        = @('3073', 'WrenMsiCa', 'WrenRegisterTask')
+    'SetWrenStartTaskRepair'        = @('51', 'WrenStartTaskRepair', $ProgramValue)
+    'WrenStartTaskRepair'           = @('3137', 'WrenMsiCa', 'WrenStartTask')
+    'SetWrenRepairStartRollback'    = @('51', 'WrenRepairStartRollback', $ProgramValue)
+    'WrenRepairStartRollback'       = @('3393', 'WrenMsiCa', 'WrenStartTask')
+    'SetWrenRepairRegisterRollback' = @('51', 'WrenRepairRegisterRollback', $ProgramValue)
+    'WrenRepairRegisterRollback'    = @('3393', 'WrenMsiCa', 'WrenRollbackRemoveTask')
+    'SetWrenRepairStopRollback'     = @('51', 'WrenRepairStopRollback', $ProgramValue)
+    'WrenRepairStopRollback'        = @('3393', 'WrenMsiCa', 'WrenStopTrays')
+}
 $caNames = @($tables.CustomAction | ForEach-Object { $_[0] })
-$extra = @($caNames | Where-Object { $_ -notin $expectedCa })
-Add-Result 'custom actions are exactly the design set' (($extra.Count -eq 0) -and ($caNames.Count -eq $expectedCa.Count)) "custom actions $($caNames.Count); not in the design: $($extra -join ',')"
+$extra = @($caNames | Where-Object { $_ -notin $expectedCa.Keys })
+Add-Result 'custom actions are exactly the design set' (($extra.Count -eq 0) -and ($caNames.Count -eq $expectedCa.Count)) "custom actions $($caNames.Count) of $($expectedCa.Count); not in the design: $($extra -join ',')"
+$wrongCa = @()
+foreach ($name in $expectedCa.Keys) {
+    $row = @($tables.CustomAction | Where-Object { $_[0] -eq $name })
+    $want = $expectedCa[$name]
+    if ($row.Count -ne 1) { $wrongCa += "$name missing"; continue }
+    $have = @($row[0][1], $row[0][2], $row[0][3])
+    if (($have[0] -ne $want[0]) -or ($have[1] -ne $want[1]) -or ($have[2] -ne $want[2])) { $wrongCa += "$name is $($have -join ' | ')" }
+}
+Add-Result 'every custom action has its design type, source and target' ($wrongCa.Count -eq 0) ($(if ($wrongCa.Count) { $wrongCa -join '; ' } else { 'all as expected' }))
+# No run of the package restarts the computer by itself, and the Restart Manager is not used: the
+# package's own step stops the trays (design 5.3).
+$props = Get-MsiRows $MsiB "SELECT Property, Value FROM Property WHERE Property='REBOOT' OR Property='MSIRESTARTMANAGERCONTROL'" 2
+$reboot = @($props | Where-Object { $_[0] -eq 'REBOOT' } | ForEach-Object { $_[1] })
+$rmControl = @($props | Where-Object { $_[0] -eq 'MSIRESTARTMANAGERCONTROL' } | ForEach-Object { $_[1] })
+Add-Result 'the package sets REBOOT=ReallySuppress' (($reboot.Count -eq 1) -and ($reboot[0] -eq 'ReallySuppress')) "REBOOT '$($reboot -join ',')'"
+Add-Result 'the package sets MSIRESTARTMANAGERCONTROL=Disable' (($rmControl.Count -eq 1) -and ($rmControl[0] -eq 'Disable')) "MSIRESTARTMANAGERCONTROL '$($rmControl -join ',')'"
 Add-Result 'one binary: the custom-action DLL' ($tables.Binary.Count -eq 1) "binaries: $(@($tables.Binary | ForEach-Object { $_[0] }) -join ',')"
 $uc = @($tables.Upgrade | Where-Object { $_[0] -eq '{76F2E93A-9198-4EF6-8D6D-3FEF78D0D4DB}' })
 Add-Result 'upgrade table uses the design upgrade code' ($uc.Count -ge 1) "rows for the upgrade code: $($uc.Count) of $($tables.Upgrade.Count)"
 function Get-SeqNo([string]$Action) { $row = @($tables.Sequence | Where-Object { $_[0] -eq $Action }); if ($row.Count -ne 1) { return $null } else { return [int]$row[0][1] } }
-foreach ($pair in @(@('WrenRollbackRegisterTask', 'WrenRegisterTask'), @('WrenStopTraysRollback', 'WrenStartTask'), @('WrenRollbackRemoveTask', 'WrenRemoveTask'))) {
+foreach ($pair in @(@('WrenRollbackRegisterTask', 'WrenRegisterTask'), @('WrenStopTraysRollback', 'WrenStartTask'), @('WrenRollbackRemoveTask', 'WrenRemoveTask'),
+        @('WrenRepairStartRollback', 'WrenStopTraysRepair'), @('WrenRepairRegisterRollback', 'WrenRegisterTaskRepair'), @('WrenRepairStopRollback', 'WrenStartTaskRepair'))) {
     $r1 = Get-SeqNo $pair[0]; $r2 = Get-SeqNo $pair[1]
     Add-Result "rollback $($pair[0]) is before $($pair[1])" (($null -ne $r1) -and ($null -ne $r2) -and ($r1 -lt $r2)) "sequence $r1 and $r2"
 }
-foreach ($name in @('WrenStopTraysRemove', 'WrenRegisterTask', 'WrenStartTask', 'WrenRemoveTask', 'WrenStopTraysRollback', 'WrenRollbackRemoveTask')) {
+foreach ($name in @('WrenStopTraysRemove', 'WrenRegisterTask', 'WrenStartTask', 'WrenRemoveTask', 'WrenStopTraysRollback', 'WrenRollbackRemoveTask',
+        'WrenStopTraysRepair', 'WrenRegisterTaskRepair', 'WrenStartTaskRepair', 'WrenRepairStartRollback', 'WrenRepairRegisterRollback', 'WrenRepairStopRollback')) {
     $d = Get-SeqNo $name; $set = Get-SeqNo "Set$name"
     Add-Result "setter of $name is before it" (($null -ne $d) -and ($null -ne $set) -and ($set -lt $d)) "sequence $set and $d"
 }
-$noRepair = @($tables.Sequence | Where-Object { $_[0] -like '*Wren*' -and $_[2] -notmatch 'REINSTALL' })
-Add-Result 'no condition of a Wren action lets a repair through' ($noRepair.Count -eq 0) "rows without NOT REINSTALL: $($noRepair.Count)"
-$noMaintenance = @($tables.Sequence | Where-Object { $_[0] -like '*Wren*' -and $_[2] -match '^NOT REMOVE' -and $_[2] -notmatch 'NOT Installed' })
-Add-Result 'no install-side Wren action runs on a maintenance run' ($noMaintenance.Count -eq 0) "install-side rows without NOT Installed: $($noMaintenance.Count)"
+# The repair's stop runs in the script between RemoveExistingProducts and InstallFiles; the task
+# and the start of the repair run after InstallFiles, the start last.
+$seqRep = Get-SeqNo 'RemoveExistingProducts'; $seqFiles = Get-SeqNo 'InstallFiles'
+$seqStop = Get-SeqNo 'WrenStopTraysRepair'; $seqReg = Get-SeqNo 'WrenRegisterTaskRepair'; $seqStart = Get-SeqNo 'WrenStartTaskRepair'
+$placed = ($null -ne $seqRep) -and ($null -ne $seqFiles) -and ($null -ne $seqStop) -and ($null -ne $seqReg) -and ($null -ne $seqStart) -and
+    ($seqRep -lt $seqStop) -and ($seqStop -lt $seqFiles) -and ($seqFiles -lt $seqReg) -and ($seqReg -lt $seqStart)
+Add-Result 'repair: stop after RemoveExistingProducts and before InstallFiles, task and start after InstallFiles' $placed "RemoveExistingProducts $seqRep, stop $seqStop, InstallFiles $seqFiles, task $seqReg, start $seqStart"
+# Each Wren action has exactly the condition of its kind of run, so it runs on that kind only:
+# first install and upgrade, repair, or uninstall. A maintenance run (no REINSTALL, no REMOVE) and a
+# downgrade attempt meet none of them.
+$wantCond = @{}
+foreach ($a in $InstallActions) { $wantCond[$a] = $CondInstall }
+foreach ($a in $RepairActions) { $wantCond[$a] = $CondRepair }
+foreach ($a in $UninstallActions) { $wantCond[$a] = $CondUninstall }
+$condBad = @()
+foreach ($row in @($tables.Sequence | Where-Object { $_[0] -like '*Wren*' })) {
+    if (-not $wantCond.ContainsKey($row[0])) { $condBad += "$($row[0]) is not expected in the sequence"; continue }
+    if ($row[2] -cne $wantCond[$row[0]]) { $condBad += "$($row[0]) has '$($row[2])'" }
+}
+foreach ($a in $wantCond.Keys) {
+    if (@($tables.Sequence | Where-Object { $_[0] -eq $a }).Count -ne 1) { $condBad += "$a is not in the sequence once" }
+}
+Add-Result 'each Wren action runs only on its kind of run (exact conditions)' ($condBad.Count -eq 0) ($(if ($condBad.Count) { $condBad -join '; ' } else { "install $($InstallActions.Count), repair $($RepairActions.Count), uninstall $($UninstallActions.Count) rows as expected" }))
 
 Write-Output '== Uninstall'
 $r = Invoke-Msi @('/x', $codeB) 'uninstall.log'
 Add-Result 'silent uninstall' ($r.Code -eq 0) "exit code $($r.Code) (log $($r.Log))"
+Add-ExactActions 'uninstall ran exactly the uninstall actions' (Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue) $UninstallActions
 Add-Result 'program folder removed' (-not (Test-Path -LiteralPath $ProgramDir)) $ProgramDir
 Add-Result 'shortcut removed' (-not (Test-Path -LiteralPath $ShortcutPath)) $ShortcutPath
 Add-Result 'task removed' (-not (Test-TaskPresent)) "\$TaskFolder\$TaskName"

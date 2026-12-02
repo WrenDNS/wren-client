@@ -70,9 +70,10 @@ fn run(hinstall: u32, name: &str, body: impl FnOnce(&str) -> Result<(), Failure>
 }
 
 /// Deferred: stop every tray of the program before its files are replaced or removed (design
-/// 5.3). Used at install, upgrade and uninstall; skipped on a repair (design 7.1). The stop
-/// writes its outcome to the installer's log: which trays ended after the stop event and which
-/// the fallback ended.
+/// 5.3). Used on an uninstall (also the old release's uninstall inside an upgrade) and on a
+/// repair, which starts the trays again afterwards; it is also the rollback of a start (design
+/// 7.1). The stop writes its outcome to the installer's log: which trays ended after the stop
+/// event and which the fallback ended.
 #[unsafe(export_name = "WrenStopTrays")]
 pub extern "system" fn wren_stop_trays(hinstall: u32) -> u32 {
     run(hinstall, "stop_all", |program| {
@@ -80,14 +81,16 @@ pub extern "system" fn wren_stop_trays(hinstall: u32) -> u32 {
     })
 }
 
-/// Deferred: make or replace the scheduled task `\Wren\Tray` (design 5.1, 6 and 7.1).
+/// Deferred: make or replace the scheduled task `\Wren\Tray` (design 5.1, 6 and 7.1), on an
+/// install, an upgrade and a repair.
 #[unsafe(export_name = "WrenRegisterTask")]
 pub extern "system" fn wren_register_task(hinstall: u32) -> u32 {
     run(hinstall, "register", task::register)
 }
 
 /// Deferred: start the task once, so a tray starts in each signed-in session (design 7.1, V27).
-/// Its rollback is [`wren_stop_trays`], which stops what this action started.
+/// Its rollback is [`wren_stop_trays`], which stops what this action started. It is also the
+/// rollback of the stop on a repair: a failed repair starts the trays again.
 #[unsafe(export_name = "WrenStartTask")]
 pub extern "system" fn wren_start_task(hinstall: u32) -> u32 {
     run(hinstall, "start", task::start)
@@ -105,7 +108,7 @@ pub extern "system" fn wren_remove_task(hinstall: u32) -> u32 {
     run(hinstall, "remove_ignoring_path", task::remove_ignoring_path)
 }
 
-/// Rollback of the uninstall: register the task again (design 7.1).
+/// Rollback of the uninstall and of a repair: register the task again (design 7.1).
 #[unsafe(export_name = "WrenRollbackRemoveTask")]
 pub extern "system" fn wren_rollback_remove_task(hinstall: u32) -> u32 {
     run(hinstall, "register", task::register)

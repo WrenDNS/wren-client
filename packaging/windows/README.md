@@ -52,12 +52,64 @@ following a link and checked for its owner (`crates/wren-msi-ca/src/trays.rs`).
 | `WrenStartTask` (after `WrenRegisterTask`) | install and upgrade | not fatal: a failed start is logged and the install goes on; `WrenStopTraysRollback` stops the trays if a later step fails |
 | `WrenStopTraysRemove` (before `RemoveFiles`) | uninstall | none |
 | `WrenRemoveTask` (after `RemoveFiles`) | uninstall | `WrenRollbackRemoveTask` registers the task again |
+| `WrenStopTraysRepair` (before `InstallFiles`) | repair | `WrenRepairStartRollback` starts the trays again |
+| `WrenRegisterTaskRepair` (after `InstallFiles`) | repair | `WrenRepairRegisterRollback` registers the task again |
+| `WrenStartTaskRepair` (after `WrenRegisterTaskRepair`) | repair | not fatal, as on an install; `WrenRepairStopRollback` stops the trays if a later step fails |
 
 Each rollback action stands before the deferred action it undoes in the sequence, so it is recorded
-when that action fails half way. The install folder is a private property (`WrenInstallFolder`), so a
-command line cannot move it. The shortcut belongs to the program's component and writes no
+when that action fails half way. The shortcut belongs to the program's component and writes no
 registry value. The stop of the trays is not undone on a failed uninstall (a reading: they come
 back at the next sign-in or with the task).
+
+Each deferred and rollback action gets the program path from an immediate action of the same name,
+which sets it to `[ProgramFiles64Folder]Wren\wren.exe`. `ProgramFiles64Folder` is a folder the
+installer sets from Windows: a private property, which a command line cannot set, and the values the
+installer takes from Windows come before those of a command line or a transform. The install
+folder `WrenInstallFolder` is private as well. So no caller of a repair (or any other run) can point
+the stop, the task or the start at another program.
+
+### Repair
+
+A repair (`msiexec /f...`, or the repair of Programs and Features: `REINSTALL` given, the product
+installed, nothing removed) stops the trays with the same step as the uninstall and starts them
+again after the files, so that it replaces `wren.exe` without a restart. The stop runs as SYSTEM
+after `InstallInitialize` (a deferred action must) and after `RemoveExistingProducts` (which does
+nothing on a repair; nothing may stand between `InstallInitialize` and it), right before
+`InstallFiles`. When a tray cannot be stopped, the repair fails and rolls back; it never replaces
+the program under a running tray.
+
+The repair registers the task again, since a repair is meant to put back what is broken and the
+task is the one part of the product only a custom action can put back. The folder rule of the
+install applies: a folder `\Wren` that is not the package's fails the repair, which then changes
+nothing. The task is deleted and made again, so its rollback registers it again rather than
+removing it.
+
+A failed repair rolls back in the reverse order: the trays the repair started are stopped, the task
+is registered again, the installer puts the old files back, and the trays are started again.
+
+The package is per machine, so a repair asks for an administrator. A standard user who starts one
+gets the administrator prompt, and nothing changes until an administrator accepts it. Should a
+policy of the computer let a standard user's repair run without that prompt, the actions do only
+what an administrator's repair does (stop the trays, put back the same task, start it), with the
+same fixed program path.
+
+### Restarts and the Restart Manager
+
+The package sets `REBOOT=ReallySuppress`, so no run of it restarts the computer or asks for a
+restart. msiexec does not turn `/norestart` into that property on a repair: a silent repair on a
+test machine, with a tray holding `wren.exe`, ended with 1641 and restarted the machine. A run
+that still has to replace a file in use now ends with 3010 and the file is replaced at the next
+restart. For a person who starts a repair from Settings or Programs and Features: no restart
+prompt appears and the computer is not restarted; in the rare case that a file stayed in use, the
+repair takes effect at their next restart. A caller who wants a restart can still pass
+`REBOOT=Force`.
+
+The package sets `MSIRESTARTMANAGERCONTROL=Disable`. Its own step stops the trays with the stop
+event; in the same test run the Restart Manager reported the trays as shut down, but they still
+held `wren.exe` when the files were copied, and in a silent run it would shut down any program
+that holds a file of the package. With it off, the in-use check of `InstallValidate` (which comes
+before any deferred action, so it still sees the trays) only writes the trays to the log in a
+silent run.
 
 The stop of the trays first switches on the debug privilege in the token of its process (it runs
 as SYSTEM, which holds it; when that fails it goes on without it). The installer can run later
@@ -79,11 +131,12 @@ starting `wren.exe` again by hand right after the stop. Such a tray holds the ol
 installer replaces it only at the next restart (or the uninstall fails when a tray is found in each
 of the five fallback rounds).
 
-The install-side actions need `NOT Installed` as well as `NOT REINSTALL`, so a repair and a
-maintenance run of the same product (`msiexec /i` with no property) run none of them. An existing
-folder `\Wren` is used only when its owner is an administrator or SYSTEM and its descriptor is the
-one the package gives; otherwise the install fails. Each deferred action gets its program path
-from an immediate action of the same name.
+Each kind of run has its own actions, by their condition: the install-side actions need
+`NOT REMOVE AND NOT REINSTALL AND NOT Installed` (first install and upgrade), the repair actions
+`REINSTALL AND Installed AND NOT REMOVE`, the uninstall actions `REMOVE="ALL" AND NOT REINSTALL`.
+A maintenance run of the same product (`msiexec /i` with no property) and a refused downgrade run
+none of them. An existing folder `\Wren` is used only when its owner is an administrator or SYSTEM
+and its descriptor is the one the package gives; otherwise the install or the repair fails.
 
 ## Tests
 
@@ -101,6 +154,19 @@ has a time limit and its own `/l*v` log; the last 60 lines of a failing log are 
 has a time limit of 25 minutes. The summary lists the failed checks, the skipped checks and the
 notes.
 
+The log of each run must show exactly the Wren actions of its kind: the install actions on the
+install, those and the old release's uninstall actions on the upgrade, none on the maintenance run
+and the downgrade attempt, the repair actions on the repair, the uninstall actions on the
+uninstall. The tables must hold each Wren action with exactly the condition of its kind of run,
+its type (deferred or rollback, as SYSTEM), its entry point and the fixed program path of its
+setter; each rollback before the action it undoes, each setter before its action, and the repair's
+stop between `RemoveExistingProducts` and `InstallFiles`. The Property table must hold
+`REBOOT=ReallySuppress` and `MSIRESTARTMANAGERCONTROL=Disable`.
+
+The repair is `msiexec /fa` with `REBOOT=ReallySuppress` given as well, so the test machine never
+restarts in the middle of the run. It must end with 0 (3010 fails), its log must have no restart
+line, the program must still match the build's hash, and the task must be there and protected.
+
 One exception on the shortcut: Windows 11 gives the accounts made during its first setup an
 inherited DELETE and DELETE_CHILD right on the all-users Start Menu Programs folder; the MSI does not
 set it. Such a standard user can delete the all-users shortcut, which takes away the toasts'
@@ -115,10 +181,13 @@ The tray checks need a user signed in on the machine. When one is (an `explorer.
 session 0, or `quser` lists a session), the test waits for the task's tray, records each tray's
 session, owner SID and whether the owner is a member of Administrators, and after the upgrade reads
 the stop lines of the MSI log: it fails when a tray of a standard user needed the fallback and
-passes when every tray ended after the stop event. With a standard user signed in this proves the
-gentle stop of that user's tray. With nobody signed in, the tray start check is skipped. With no
-tray before the upgrade (nobody signed in, or the start check failed), the tray stop and gentle
-stop checks are skipped. The summary lists the skipped checks.
+passes when every tray ended after the stop event. The repair is checked the same way: the trays
+that ran before it must be gone and must have ended after the stop event, and a new tray must run
+afterwards in each session that had one. With a standard user signed in this proves the gentle
+stop of that user's tray and its start again after the repair. With nobody signed in, the tray
+start check and the start after the repair are skipped. With no tray before the upgrade or the
+repair (nobody signed in, or the start check failed), its tray stop and gentle stop checks are
+skipped. The summary lists the skipped checks.
 
 ### Checks by hand
 
@@ -129,10 +198,16 @@ standard user is signed in during the run:
 
 1. Sign in as the standard user: the tray starts from the `\Wren\Tray` task.
 2. As the standard user, try to delete or change a file in `C:\Program Files\Wren`: it is refused.
-3. As the standard user, start a repair of Wren (Apps and features, or `msiexec /fa`): it asks for
-   an administrator, and the installed files and the task stay as they are.
+3. As the standard user, start a repair of Wren (Programs and Features, or `msiexec /fa`): it
+   asks for an administrator; refuse the prompt, and the installed files, the task and the
+   running tray stay as they are.
 4. Sign in as the standard user, then uninstall as an administrator: the uninstall stops that
    user's tray.
+5. Sign in as the standard user, then repair as an administrator from Programs and Features (with
+   its normal window, not silent): the tray goes away and comes back, no restart prompt appears,
+   and the computer does not restart. Note whether any window about files in use appears before
+   the progress: with the Restart Manager off and no dialog of its own, the package relies on the
+   installer's built-in window for that case.
 
 ## Parameters with no default (owner's values)
 

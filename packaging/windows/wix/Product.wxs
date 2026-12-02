@@ -32,6 +32,19 @@
     <MajorUpgrade Schedule="afterInstallInitialize"
                   DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
 
+    <!-- No run of this package restarts the computer by itself. A run that could not replace a
+         file in use ends with 3010 (a restart is needed) and shows no restart prompt; the file is
+         replaced at the next restart. msiexec does not turn /norestart into this property on a
+         repair (/f), and a silent repair with a file in use then restarted a test machine with
+         1641. A caller who wants a restart can still pass REBOOT=Force. -->
+    <Property Id="REBOOT" Value="ReallySuppress" />
+
+    <!-- The package's own step stops the trays with the stop event (design 5.3) on an uninstall,
+         inside an upgrade and on a repair. The Restart Manager is not used: on a test machine it
+         reported the trays as shut down, but they still held wren.exe when the files were copied,
+         and a silent run lets it shut down any program that holds a file of the package. -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+
     <Media Id="1" Cabinet="wren.cab" EmbedCab="yes" />
 
     <Directory Id="TARGETDIR" Name="SourceDir">
@@ -83,12 +96,17 @@
       Custom actions (design 7.1). They are compiled into wren_msi_ca.dll inside the package; each
       is deferred (it runs as SYSTEM, with the program path given through a property of the same
       name) or a rollback. Each deferred action is set by an immediate action of the same name
-      before it, as the Windows Installer requires. The install-side actions run only on a first
-      install or an upgrade: they need NOT Installed, so a repair or a maintenance run of the same
-      product (no REINSTALL given) runs none of them.
+      before it, as the Windows Installer requires. The value is always
+      [ProgramFiles64Folder]Wren\wren.exe: a folder the installer sets from Windows, a private
+      property that no command line and no transform can change.
 
-      Order on install and upgrade: register the task after the files, then start it. Order on
-      uninstall: stop the trays before the files are removed, then remove the task.
+      Three kinds of run start Wren actions, and each kind has its own action ids, so that no
+      action runs on two kinds of run:
+      - first install or upgrade (NOT Installed): register the task after the files, then start it;
+      - repair (REINSTALL given, product installed, nothing removed): stop the trays before the
+        files are replaced, register the task again after them, then start it;
+      - uninstall (REMOVE="ALL"): stop the trays before the files are removed, then remove the task.
+      A maintenance run of the same product with no REINSTALL and no REMOVE (msiexec /i) runs none.
     -->
     <Binary Id="WrenMsiCa" SourceFile="$(var.CustomActionPath)" />
 
@@ -128,6 +146,46 @@
     <CustomAction Id="WrenRollbackRemoveTask" BinaryKey="WrenMsiCa" DllEntry="WrenRollbackRemoveTask"
                   Execute="rollback" Impersonate="no" Return="ignore" />
 
+    <!-- Repair (owner decision of 2026-12-01). The same entry points as above, under their own ids.
+         The stop is the stop of the uninstall: when a tray cannot be stopped, the repair fails and
+         rolls back, so it never replaces wren.exe under a running tray. The task is registered
+         again, as a repair puts back what is broken; the folder rule of the install applies (a
+         folder \Wren that is not the package's fails the repair). The start is not fatal, as on an
+         install. -->
+    <CustomAction Id="SetWrenStopTraysRepair" Property="WrenStopTraysRepair"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenStopTraysRepair" BinaryKey="WrenMsiCa" DllEntry="WrenStopTrays"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
+    <CustomAction Id="SetWrenRegisterTaskRepair" Property="WrenRegisterTaskRepair"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenRegisterTaskRepair" BinaryKey="WrenMsiCa" DllEntry="WrenRegisterTask"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
+    <CustomAction Id="SetWrenStartTaskRepair" Property="WrenStartTaskRepair"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenStartTaskRepair" BinaryKey="WrenMsiCa" DllEntry="WrenStartTask"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+
+    <!-- Rollbacks of a failed repair, which run in the reverse order: the trays the repair started
+         are stopped, the task is registered again (the repair deletes it before it registers it,
+         so a failure between the two must not leave it missing), the installer puts the old files
+         back, and then the trays are started again, because the repair stopped them. -->
+    <CustomAction Id="SetWrenRepairStartRollback" Property="WrenRepairStartRollback"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenRepairStartRollback" BinaryKey="WrenMsiCa" DllEntry="WrenStartTask"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+
+    <CustomAction Id="SetWrenRepairRegisterRollback" Property="WrenRepairRegisterRollback"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenRepairRegisterRollback" BinaryKey="WrenMsiCa" DllEntry="WrenRollbackRemoveTask"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+
+    <CustomAction Id="SetWrenRepairStopRollback" Property="WrenRepairStopRollback"
+                  Value="[ProgramFiles64Folder]Wren\wren.exe" />
+    <CustomAction Id="WrenRepairStopRollback" BinaryKey="WrenMsiCa" DllEntry="WrenStopTrays"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+
     <!--
       Sequence. A rollback action must stand in the script BEFORE the deferred action it undoes, so
       that it is recorded when that action fails half way; each action is placed by a chain, so
@@ -157,6 +215,29 @@
       <Custom Action="WrenRollbackRemoveTask" After="SetWrenRollbackRemoveTask">REMOVE="ALL" AND NOT REINSTALL</Custom>
       <Custom Action="SetWrenRemoveTask" After="WrenRollbackRemoveTask">REMOVE="ALL" AND NOT REINSTALL</Custom>
       <Custom Action="WrenRemoveTask" After="SetWrenRemoveTask">REMOVE="ALL" AND NOT REINSTALL</Custom>
+
+      <!-- Repair. The stop is deferred, so it must stand after InstallInitialize; it stands after
+           RemoveExistingProducts as well (which does nothing on a repair) and right before
+           InstallFiles, so that the copy of wren.exe follows it closely. The in-use check of
+           InstallValidate comes before any deferred action and still sees the trays; with the
+           Restart Manager off it only writes that to the log. First the rollback that starts the
+           trays again, then the stop. -->
+      <Custom Action="SetWrenRepairStartRollback" Before="WrenRepairStartRollback">REINSTALL AND Installed AND NOT REMOVE</Custom>
+      <Custom Action="WrenRepairStartRollback" Before="SetWrenStopTraysRepair">REINSTALL AND Installed AND NOT REMOVE</Custom>
+      <Custom Action="SetWrenStopTraysRepair" Before="WrenStopTraysRepair">REINSTALL AND Installed AND NOT REMOVE</Custom>
+      <Custom Action="WrenStopTraysRepair" Before="InstallFiles">REINSTALL AND Installed AND NOT REMOVE</Custom>
+
+      <!-- After the files (chained after the install-side start, whose condition never holds on a
+           repair, so that no two actions share InstallFiles as their anchor): the rollback of the
+           task, the task, the rollback of the start, then one start. -->
+      <Custom Action="SetWrenRepairRegisterRollback" After="WrenStartTask">REINSTALL AND Installed AND NOT REMOVE</Custom>
+      <Custom Action="WrenRepairRegisterRollback" After="SetWrenRepairRegisterRollback">REINSTALL AND Installed AND NOT REMOVE</Custom>
+      <Custom Action="SetWrenRegisterTaskRepair" After="WrenRepairRegisterRollback">REINSTALL AND Installed AND NOT REMOVE</Custom>
+      <Custom Action="WrenRegisterTaskRepair" After="SetWrenRegisterTaskRepair">REINSTALL AND Installed AND NOT REMOVE</Custom>
+      <Custom Action="SetWrenRepairStopRollback" After="WrenRegisterTaskRepair">REINSTALL AND Installed AND NOT REMOVE</Custom>
+      <Custom Action="WrenRepairStopRollback" After="SetWrenRepairStopRollback">REINSTALL AND Installed AND NOT REMOVE</Custom>
+      <Custom Action="SetWrenStartTaskRepair" After="WrenRepairStopRollback">REINSTALL AND Installed AND NOT REMOVE</Custom>
+      <Custom Action="WrenStartTaskRepair" After="SetWrenStartTaskRepair">REINSTALL AND Installed AND NOT REMOVE</Custom>
     </InstallExecuteSequence>
 
   </Product>
