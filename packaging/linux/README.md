@@ -35,10 +35,38 @@ WREN_PKG_MAINTAINER='<the Maintainer value the owner gives>' packaging/linux/bui
   The build refuses any other value.
 - The output is `dist/linux/<version>/wren_<version>_amd64.unsigned.deb`,
   `dist/linux/<version>/wren-<version>-1.x86_64.unsigned.rpm` and `SHA256SUMS`. `dist/` is not in git.
-- Each step runs in a pinned container: `rust:1.99.0-slim-bookworm` (the program, glibc 2.36, older
-  than the current Ubuntu LTS's 2.39, so it runs there), `ubuntu:24.04` (deb), `fedora:45` (rpm).
+- Each step runs in a container from an image that `images.env` pins by digest: `rust:1.99.0-slim-bookworm`
+  (the program, glibc 2.36, older than the current Ubuntu LTS's 2.39, so it runs there),
+  `ubuntu:24.04` (deb), `fedora:45` (rpm). The build and the tests refuse (exit 64) any image
+  value that does not end in `@sha256:` and 64 hex digits. To update a digest, run
+  `docker buildx imagetools inspect <tag> --format '{{.Manifest.Digest}}'` and commit the new
+  value by hand. The deb and rpm tools come from the distributions' current repositories at build
+  time, so the digest does not pin them. The build logs their versions.
+- The program is built by `packaging/repro/build-programs.sh linux-x86_64`, the script every
+  system uses (design 8.3). The repository is mounted read only at `/wren-src`. The script remaps
+  the source, cargo home, rustup home and target paths out of the program. The release
+  profile in Cargo.toml strips it. The script scans the program for paths of the build machine
+  and writes `work/wren`, `work/SHA256SUMS` and `work/build-info.txt`.
+- Each package is scanned for paths of the build machine before the build ends: the deb is
+  unpacked with `dpkg-deb -R`, the rpm with `rpm2archive`, and the rpm header fields are checked
+  too. A hit fails the build. `build.sh` gives the containers the list of paths (the checkout, the
+  output folder and the home folder) as a temporary file.
+- `<output>/<version>/SHA256SUMS` lists the hashes of the two packages.
 - `SOURCE_DATE_EPOCH` is the commit time of HEAD. Set `WREN_PKG_SKIP_BUILD=1` to reuse the program
   in `dist/linux/work`.
+
+### Settings for the reproducibility test
+
+- `WREN_PKG_TARGET_VOLUME` (default `wren-pkg-target`): the Docker volume of cargo's target folder.
+- `WREN_PKG_INNER_TARGET` (default `/wren-target`): where that volume is mounted in the container.
+- `WREN_PKG_INNER_CARGO_HOME` (default `/usr/local/cargo`): `CARGO_HOME` in the container. The
+  registry volume is mounted at `<it>/registry`.
+
+A second build with other values must give the same program, deb and rpm. An inner path must be
+absolute, hold no quote, equals sign or space, and differ from `/wren-src`; the build refuses any
+other value. Pick names that are not a prefix of another path: `/src` would match the remapped
+`/cargo/registry/src/...`. The CI workflow `reproducible.yml` runs two such builds and compares
+them with `packaging/repro/compare.sh linux-x86_64`.
 
 ## Test
 
@@ -46,7 +74,8 @@ WREN_PKG_MAINTAINER='<the Maintainer value the owner gives>' packaging/linux/bui
 WREN_PKG_MAINTAINER='<value>' packaging/linux/test/run-tests.sh
 ```
 
-It builds two versions, builds the lower one a second time and compares the bytes, then runs
+It builds two versions, builds the lower one a second time from the same program and compares
+the bytes (the packaging repeats; the compile is compared by `reproducible.yml`), then runs
 `test/in-ubuntu.sh` and `test/in-fedora.sh` in the containers. The reports are in
 `dist/linux/reports/`. The tests use `apt-get`, `dnf` and `rpm` with the packages as local files;
 the rpm tests pass `--nogpgcheck` because the packages are unsigned.

@@ -5,7 +5,8 @@
 # Fedora image, started by packaging/linux/build.sh. It holds the same files as the deb.
 #
 # Environment: VERSION, MAINTAINER (the Packager value, given by the caller), SOURCE_DATE_EPOCH.
-# Mounts: /src (the repository, read only), /in (the program and the icons), /out (the output).
+# Mounts: /src (the repository, read only), /in (the program and the icons), /out (the output),
+# /needles (the paths of the build machine, one per line, read only; the package scan reads it).
 
 set -eu
 
@@ -126,3 +127,19 @@ rpmbuild -bb --quiet \
 built="$TOP/RPMS/${ARCH}/wren-${VERSION}-1.${ARCH}.rpm"
 cp "$built" "$RPM"
 echo "built $RPM"
+echo "rpmbuild: $(rpmbuild --version)"
+
+# A package that names a path of the build machine fails the build (design 8.3). The scan reads the
+# unpacked files (the payload is compressed) and the header fields that rpm fills from the build
+# host. /needles is the list build.sh made. rpm2archive -n writes the files as a tar stream without
+# compression.
+check="$(mktemp -d)"
+mkdir "$check/x"
+rpm2archive -n <"$RPM" | tar -x -C "$check/x"
+rpm -qp --qf '%{PACKAGER}\n%{BUILDHOST}\n%{SOURCERPM}\n' "$RPM" >"$check/header.txt"
+rpm -qp --changelog "$RPM" >>"$check/header.txt"
+[ -s "$check/x/usr/bin/wren" ] || { echo "the unpacked package has no /usr/bin/wren" >&2; exit 1; }
+find "$check/x" -type f -exec sh /src/packaging/repro/scan-paths.sh /needles {} +
+sh /src/packaging/repro/scan-paths.sh /needles "$check/header.txt"
+rm -rf "$check"
+echo "the package holds no path of the build machine"
