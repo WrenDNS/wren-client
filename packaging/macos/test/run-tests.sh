@@ -102,8 +102,7 @@ c07_positional() {
 }
 
 c07_greps() {
-  mkdir -p "$WORK/c07" "$WORK/c07j" || return 1
-  join_scripts "$WORK/c07j" || return 1
+  mkdir -p "$WORK/c07" || return 1
   for c_f in lib preinstall postinstall uninstall; do
     code_lines "$MAC/scripts/$c_f.sh" >"$WORK/c07/$c_f"
   done
@@ -115,11 +114,19 @@ c07_greps() {
   else
     fail "C07" "postinstall has no bootstrap gui/ after check_tree (check line '$c_chk', bootstrap line '$c_boot')"
   fi
+  # lib.sh holds bootout for all three, so the joined files always match: the check is on the
+  # function in lib.sh and on the call of it in each body (a dry-run line is not a call).
+  # shellcheck disable=SC2016
+  if sed -n '/^stop_session() {$/,/^}$/p' "$WORK/c07/lib" | grep -q '"\$LAUNCHCTL" bootout "gui/'; then
+    pass "C07" "stop_session in lib.sh runs launchctl bootout"
+  else
+    fail "C07" "stop_session in lib.sh does not run launchctl bootout"
+  fi
   for c_f in preinstall postinstall uninstall; do
-    if grep -q 'bootout' "$WORK/c07j/$c_f"; then
-      pass "C07" "$c_f has bootout"
+    if grep -qE '(^|[^A-Za-z_])stop_session "\$' "$WORK/c07/$c_f"; then
+      pass "C07" "$c_f has bootout (it calls stop_session)"
     else
-      fail "C07" "$c_f has no bootout"
+      fail "C07" "$c_f has no bootout (no call of stop_session)"
     fi
   done
   if grep -q 'lsof' "$MAC/scripts/lib.sh" && grep -q 'LC_ALL=C' "$MAC/scripts/lib.sh"; then
@@ -141,6 +148,14 @@ c07_greps() {
   c07_forbid "curl" 'curl'
   c07_forbid "/tmp" '/tmp'
   c07_forbid "rm -rf of a variable without a constant" 'rm -rf \$'
+  # The scripts call rm through "$RM", which the pattern above does not see. The one recursive
+  # rm allowed is of the constant bundle path.
+  # shellcheck disable=SC2016
+  if grep -nE '(rm|\$\{?RM\}?"?)[[:space:]]+-[A-Za-z]*[rR]' "$WORK/c07"/* | grep -vE ':[[:space:]]*"\$RM" -rf "\$APP"$' >"$WORK/c07.hit"; then
+    fail "C07" "a recursive rm of another path: $(head -n 3 "$WORK/c07.hit" | tr '\n' ' ')"
+  else
+    pass "C07" "the only recursive rm is of the constant \$APP"
+  fi
   c07_forbid "launchctl enable or load" 'launchctl (enable|load)|LAUNCHCTL"? +(enable|load)'
   c07_forbid "a caller's variable" '\$\{?(HOME|TMPDIR|USER|LOGNAME)([^A-Za-z0-9_]|$)|SUDO_|INSTALLER_TEMP|PACKAGE_PATH'
   c_pos=
@@ -572,9 +587,18 @@ c15_make_scripts() { # OWNER_UID PARENT_UID
 
 # The safety check before any replaced script runs: no path or tool of this machine is left in it.
 c15_safe() {
+  # The work folder goes into the constants unquoted: only plain path characters may be in it.
+  case $WORK in
+    *[!A-Za-z0-9/._-]*) fail "C15" "safety: the work folder path has other characters than A-Z a-z 0-9 / . _ -"; return 1 ;;
+  esac
   for sf_s in preinstall postinstall uninstall; do
     if code_lines "$WORK/c15/$sf_s" | grep -nE "/Applications/|/Library/LaunchAgents/|(^|[=[:space:]\"'])/(bin/launchctl|bin/kill|usr/sbin/lsof|usr/sbin/pkgutil)" >"$WORK/c15/safe.hit"; then
       fail "C15" "safety: $sf_s still holds a real path or tool: $(head -n 2 "$WORK/c15/safe.hit" | tr '\n' ' ')"
+      return 1
+    fi
+    # A tool called by its bare name would be the real one (the scripts set PATH).
+    if code_lines "$WORK/c15/$sf_s" | grep -nE '(^|[|;&({]|then|do|else|\$\()[[:space:]]*(launchctl|kill|lsof|pkgutil|installer|sudo)([[:space:]]|$)' >"$WORK/c15/safe.hit"; then
+      fail "C15" "safety: $sf_s calls a tool of this machine by its bare name: $(head -n 2 "$WORK/c15/safe.hit" | tr '\n' ' ')"
       return 1
     fi
     for sf_v in APP PLIST; do
@@ -1058,6 +1082,12 @@ as_user() { # COMMAND...: as the test user, in a neutral folder
 }
 
 mode_install() {
+  # Root runs this: the system tools only, never the caller's PATH or shell start files.
+  PATH=/usr/bin:/bin:/usr/sbin:/sbin
+  LC_ALL=C
+  export PATH LC_ALL
+  unset ENV BASH_ENV CDPATH
+  umask 022
   IFLAG=0
   PKG_A=
   PKG_A1=
@@ -1200,10 +1230,11 @@ mode_install() {
   # --- I04 (V17) ---
   for u in $GUI; do
     p=$(tray_pid_of "$u")
+    [ -n "$p" ] || { fail "I04" "session $u: no tray to stop"; continue; }
     kill -TERM "$p"
     wait_for 30 sh -c "[ -n \"\$(lsof -nP -w -d txt -Fpun | awk -v p='$APP_PATH/Contents/MacOS/wren' '/^p/{pid=substr(\$0,2)} /^n/{if(substr(\$0,2)==p && pid!=$p)print pid}')\" ]"
     q=$(tray_pid_of "$u")
-    if [ -n "$q" ] && [ "$q" != "$p" ]; then pass "I04" "session $u: a new tray after SIGTERM ($p -> $q)"; else fail "I04" "session $u: no new tray after SIGTERM"; fi
+    if [ -n "$q" ] && [ "$q" != "$p" ]; then pass "I04" "session $u: a new tray after SIGTERM ($p -> $q)"; else fail "I04" "session $u: no new tray after SIGTERM"; continue; fi
     kill -KILL "$q"
     wait_for 30 sh -c "[ \"\$(lsof -nP -w -d txt -Fpun | awk -v p='$APP_PATH/Contents/MacOS/wren' '/^p/{pid=substr(\$0,2)} /^n/{if(substr(\$0,2)==p && pid!=$q)n++} END{print n+0}')\" -ge 1 ]"
     r=$(tray_pid_of "$u")
@@ -1366,14 +1397,27 @@ mode_install() {
   if [ "$STD_USER" -eq 1 ]; then
     before=$(tree_hash "$APP_PATH")
     pl_before=$(stat -f '%Lp %Su %z' "$PLIST_PATH")
-    as_user rm -rf "$APP_PATH" 2>/dev/null; pass "I11" "rm -rf of the app was run as the standard user"
-    as_user mv "$APP_PATH" "$APP_PATH.moved" 2>/dev/null
-    as_user rm -f "$PLIST_PATH" 2>/dev/null
-    as_user touch "$APP_PATH/Contents/new" 2>/dev/null
-    as_user touch /Library/LaunchAgents/new.plist 2>/dev/null
-    if [ "$(tree_hash "$APP_PATH")" = "$before" ]; then pass "I11" "the bundle is unchanged after rm, mv and a write"; else fail "I11" "the bundle changed"; fi
-    if [ "$(stat -f '%Lp %Su %z' "$PLIST_PATH" 2>/dev/null)" = "$pl_before" ]; then pass "I11" "the plist is unchanged"; else fail "I11" "the plist changed or is gone"; fi
-    if [ ! -e /Library/LaunchAgents/new.plist ]; then pass "I11" "no file could be made in /Library/LaunchAgents"; else fail "I11" "a file was made in /Library/LaunchAgents"; rm -f /Library/LaunchAgents/new.plist; fi
+    # Names that do not exist yet, so a failed refusal never touches a file of the machine.
+    i11_moved=$APP_PATH.wren-test-moved.$$
+    i11_new=/Library/LaunchAgents/wren-test-new.$$.plist
+    if [ -e "$i11_moved" ] || [ -L "$i11_moved" ] || [ -e "$i11_new" ] || [ -L "$i11_new" ]; then
+      fail "I11" "a scratch name of the test exists already; the write attempts were not run"
+    else
+      as_user rm -rf "$APP_PATH" 2>/dev/null
+      as_user mv "$APP_PATH" "$i11_moved" 2>/dev/null
+      if [ -e "$i11_moved" ] || [ -L "$i11_moved" ]; then
+        fail "I11" "the standard user could move the app"
+        [ -e "$APP_PATH" ] || mv "$i11_moved" "$APP_PATH"
+      else
+        pass "I11" "the standard user cannot move the app"
+      fi
+      as_user rm -f "$PLIST_PATH" 2>/dev/null
+      as_user touch "$APP_PATH/Contents/new" 2>/dev/null
+      as_user touch "$i11_new" 2>/dev/null
+      if [ "$(tree_hash "$APP_PATH")" = "$before" ]; then pass "I11" "the bundle is unchanged after rm, mv and a write"; else fail "I11" "the bundle changed"; fi
+      if [ "$(stat -f '%Lp %Su %z' "$PLIST_PATH" 2>/dev/null)" = "$pl_before" ]; then pass "I11" "the plist is unchanged"; else fail "I11" "the plist changed or is gone"; fi
+      if [ ! -e "$i11_new" ]; then pass "I11" "no file could be made in /Library/LaunchAgents"; else fail "I11" "a file was made in /Library/LaunchAgents"; rm -f "$i11_new"; fi
+    fi
     as_user "$APP_PATH/Contents/Resources/uninstall" >/dev/null 2>&1
     if [ $? -eq 77 ]; then pass "I11" "the uninstall as the standard user exits 77"; else fail "I11" "the uninstall as the standard user did not exit 77"; fi
     if [ "$(tree_hash "$APP_PATH")" = "$before" ]; then pass "I11" "the bundle is unchanged after the uninstall attempt"; else fail "I11" "the bundle changed after the uninstall attempt"; fi

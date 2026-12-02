@@ -1,3 +1,4 @@
+#!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Helpers shared by the modes of run-tests.sh (design 7.2, 11.3). This file is sourced, not run.
 # POSIX sh. Every check prints one line: PASS, FAIL, SKIP or NOTE, then its name and a detail.
