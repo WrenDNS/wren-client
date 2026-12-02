@@ -9,3 +9,11 @@ edition = "2024"
 rust-version = "1.99.0"
 license = "AGPL-3.0-or-later"
 publish = false
+
+# Release builds are reproducible and carry no symbols (design 8.3). panic stays "unwind":
+# the trays and the MSI custom actions catch panics (design 3.2).
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "unwind"
+strip = "symbols"
