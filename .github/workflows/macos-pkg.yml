@@ -1,0 +1,145 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The unsigned macOS package of the Wren program (design sections 7.2 and 12 step 9): it builds the
+# universal program, then five packages on a hosted macOS runner, and runs the content tests on
+# them. The five are the package of this commit, and four test packages: A (the version of the test
+# A), a second build of A (same version, same source date), A1 (the second number set of A, which
+# must replace A) and B (an upgrade). Every package is built from the same program. Nothing here
+# signs, notarises or publishes. The install tests do not run here (design 11.3): they need a
+# disposable test machine, not a hosted runner.
+name: macOS package
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - p0-macos-pkg
+      - p0-build
+
+permissions:
+  contents: read
+
+jobs:
+  pkg:
+    name: Build the package and run its content tests
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The developer tools of the build. The version is the one the runner image installs.
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      # The test versions (test values only). A1 is a second build of A's three numbers, and B is a
+      # later version. The package of this commit takes its version from Cargo (see below).
+      WREN_PKG_VERSION_A: 0.1.0
+      WREN_PKG_VERSION_A1: 0.1.0.1
+      WREN_PKG_VERSION_B: 0.2.0
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      # Evidence only, for the notes of the run: the user, the launchd manager, the GUI session of
+      # the user, and whether a login window runs. Nothing depends on the output.
+      - name: Record the login session
+        run: |
+          id || true
+          launchctl managername || true
+          launchctl print "gui/$(id -u)" | head -5 || true
+          pgrep -lx loginwindow || true
+
+      # The release program of the macOS build: arm64 and x86_64 joined into one file. The shared
+      # build script gives the same flags as every other build, and writes SHA256SUMS and
+      # build-info.txt into the folder given.
+      - name: Build the universal program
+        run: sh packaging/repro/build-programs.sh macos-universal "$RUNNER_TEMP/programs"
+
+      # The version of the package of this commit: X.Y.Z from the Cargo workspace version, as cargo
+      # reads it, and the run number as the fourth number (design 7.2). Every workspace member must
+      # have that one version, and it must be three plain numbers. build.sh checks the whole string.
+      - name: Read the package version from Cargo
+        run: |
+          cargo metadata --format-version 1 --no-deps --locked >"$RUNNER_TEMP/metadata.json"
+          cargo_version=$(python3 -c '
+          import json, re, sys
+          meta = json.load(open(sys.argv[1]))
+          versions = sorted({p["version"] for p in meta["packages"]})
+          if len(versions) != 1:
+              sys.exit("the workspace members have %d versions" % len(versions))
+          wren = [p for p in meta["packages"] if p["name"] == "wren"]
+          if len(wren) != 1:
+              sys.exit("expected one package named wren, found %d" % len(wren))
+          v = wren[0]["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", v):
+              sys.exit("the Cargo version is not three plain numbers")
+          print(v)
+          ' "$RUNNER_TEMP/metadata.json")
+          if ! [[ "$GITHUB_RUN_NUMBER" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+            echo "the run number is not a plain number"
+            exit 1
+          fi
+          echo "WREN_PKG_VERSION=$cargo_version.$GITHUB_RUN_NUMBER" >>"$GITHUB_ENV"
+          echo "package version $cargo_version.$GITHUB_RUN_NUMBER"
+
+      # Each package has its own folder under the runner's temporary folder, which must be empty
+      # when build.sh starts. build.sh writes the package and SHA256SUMS there.
+      - name: Build the five packages
+        run: |
+          build() {
+            WREN_PKG_OUT="$RUNNER_TEMP/pkg/$1" WREN_PKG_PROGRAMS="$RUNNER_TEMP/programs" packaging/macos/build.sh "$2"
+          }
+          build a "$WREN_PKG_VERSION_A"
+          build a-again "$WREN_PKG_VERSION_A"
+          build a1 "$WREN_PKG_VERSION_A1"
+          build b "$WREN_PKG_VERSION_B"
+          build run "$WREN_PKG_VERSION"
+
+      # The content tests (design 11.3, the content mode of the test script) open each package and
+      # check it against the program. Two more runs compare A with a second build of A (same version)
+      # and with A1 (a newer version). Each run's log is kept with the packages, and each run must
+      # end with no failed and no skipped check.
+      - name: Content tests of the packages
+        run: |
+          content() {
+            local name=$1
+            shift
+            local log="$RUNNER_TEMP/pkg/content-$name.txt"
+            mkdir -p "$RUNNER_TEMP/pkg"
+            if sh packaging/macos/test/run-tests.sh content "$@" >"$log" 2>&1; then
+              cat "$log"
+            else
+              local rc=$?
+              cat "$log"
+              exit "$rc"
+            fi
+            grep -q '^checks [0-9]*, failed 0, skipped 0, notes ' "$log" || { echo "content $name: not every check ran"; exit 1; }
+          }
+          pkg="$RUNNER_TEMP/pkg"
+          programs="$RUNNER_TEMP/programs"
+          content a --pkg "$pkg/a/wren-$WREN_PKG_VERSION_A.unsigned.pkg" --version "$WREN_PKG_VERSION_A" --programs "$programs"
+          content a-again --pkg "$pkg/a-again/wren-$WREN_PKG_VERSION_A.unsigned.pkg" --version "$WREN_PKG_VERSION_A" --programs "$programs"
+          content a1 --pkg "$pkg/a1/wren-$WREN_PKG_VERSION_A1.unsigned.pkg" --version "$WREN_PKG_VERSION_A1" --programs "$programs"
+          content b --pkg "$pkg/b/wren-$WREN_PKG_VERSION_B.unsigned.pkg" --version "$WREN_PKG_VERSION_B" --programs "$programs"
+          content run --pkg "$pkg/run/wren-$WREN_PKG_VERSION.unsigned.pkg" --version "$WREN_PKG_VERSION" --programs "$programs"
+          content a-same --pkg "$pkg/a/wren-$WREN_PKG_VERSION_A.unsigned.pkg" --version "$WREN_PKG_VERSION_A" --programs "$programs" \
+            --pkg-same "$pkg/a-again/wren-$WREN_PKG_VERSION_A.unsigned.pkg"
+          content a-next --pkg "$pkg/a/wren-$WREN_PKG_VERSION_A.unsigned.pkg" --version "$WREN_PKG_VERSION_A" --programs "$programs" \
+            --pkg-next "$pkg/a1/wren-$WREN_PKG_VERSION_A1.unsigned.pkg" --version-next "$WREN_PKG_VERSION_A1"
+
+      # The records of the build, kept with the packages: the hashes of the programs, the build
+      # record of the program build, and the hash of the universal program itself.
+      - name: Keep the records of the build
+        run: |
+          cp "$RUNNER_TEMP/programs/SHA256SUMS" "$RUNNER_TEMP/pkg/programs-SHA256SUMS.txt"
+          cp "$RUNNER_TEMP/programs/build-info.txt" "$RUNNER_TEMP/pkg/programs-build-info.txt"
+          shasum -a 256 "$RUNNER_TEMP/programs/wren" | awk '{ print $1 }' >"$RUNNER_TEMP/pkg/program-sha256.txt"
+
+      # Three days, as the Windows package. A missing file fails the step.
+      - name: Upload the packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wren-test-macos-pkg
+          path: ${{ runner.temp }}/pkg
+          retention-days: 3
+          if-no-files-found: error
