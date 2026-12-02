@@ -53,28 +53,22 @@ jobs:
           Write-Output "WiX binaries in $wix"
 
       # The release program and the custom-action DLL, built with the MSVC target. The toolchain is the
-      # one rust-toolchain.toml pins; the lock file is used as it is.
+      # one rust-toolchain.toml pins; the lock file is used as it is. Both link the C runtime
+      # statically through .cargo/config.toml (a clean Windows install does not ship
+      # VCRUNTIME140.dll); a RUSTFLAGS value in the environment would replace that, so none is set.
       - name: Build the program and the custom-action DLL
         shell: pwsh
         run: |
-          cargo build -p wren --release --locked
-          if ($LASTEXITCODE -ne 0) { throw 'program build failed' }
-          # The DLL links the C runtime statically: a clean Windows install does not ship
-          # VCRUNTIME140.dll, and Windows Installer could not load the DLL there.
-          $env:RUSTFLAGS = '-C target-feature=+crt-static'
-          cargo build -p wren-msi-ca --release --locked
-          $caExit = $LASTEXITCODE
-          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
-          if ($caExit -ne 0) { throw 'custom-action build failed' }
-          $program = Resolve-Path 'target\release\wren.exe'
-          $ca = Resolve-Path 'target\release\wren_msi_ca.dll'
-          $caPath = (Resolve-Path 'target\release\wren_msi_ca.dll').Path
-          $caText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($caPath))
-          if ($caText -match '(?i)vcruntime140|msvcp140') { throw 'custom-action DLL imports the Visual C++ runtime' }
-          Write-Output 'custom-action DLL has no Visual C++ runtime import'
-          Write-Output "program $program"
-          Write-Output "custom action $ca"
-          Write-Output "program SHA-256 $((Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash)"
+          cargo build -p wren -p wren-msi-ca --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+          # An imported DLL's name is plain ASCII in the file, so a text search of the bytes finds it.
+          foreach ($name in @('wren.exe', 'wren_msi_ca.dll')) {
+            $path = (Resolve-Path (Join-Path 'target\release' $name)).Path
+            $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($path))
+            if ($text -match '(?i)vcruntime\d+|msvcp\d+') { throw "$name needs the Visual C++ runtime ($($Matches[0]))" }
+            Write-Output "$name has no Visual C++ runtime import"
+            Write-Output "$name SHA-256 $((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash)"
+          }
 
       # Two MSIs of the same program and two versions (design 7.1: a major upgrade from A to B).
       - name: Build the MSI of version A and of version B

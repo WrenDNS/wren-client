@@ -2,14 +2,19 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Install tests of the Wren MSI, run on GitHub's hosted Windows runner (design sections 7.1 and
-  11.3 check 7). The runner is a throwaway elevated machine. Never run this on a computer of a person.
+  Install tests of the Wren MSI (design sections 7.1 and 11.3 check 7). Run them only on a
+  throwaway elevated Windows machine (the hosted runner or a test VM), never on a person's computer.
 
 .DESCRIPTION
-  Runs in the foreground of its workflow step, as the administrator the runner already is. It does
+  Runs as an administrator (on the hosted runner, the administrator the runner already is). It does
   not log on as any other account: the standard-user property is proved by reading the security
   descriptors of the installed files, the registry key, the shortcut and the scheduled task (design
   11.4 and the "Checks by hand" section of the packaging README covers what this cannot prove).
+
+  The tray checks (a tray started by the task, and the gentle stop of the trays by the upgrade)
+  need a user signed in on the machine. With no interactive session they are skipped, and the
+  summary says so. When a tray runs, its owner is recorded, and the upgrade's log must show that
+  every tray ended after the stop event; a tray of a standard user that needed the fallback fails.
 
   Installs version A, checks the installed state, upgrades A to B, tries a downgrade, repairs as
   administrator, reads the MSI tables and uninstalls, checking that nothing is left. Every check
@@ -55,7 +60,9 @@ $TaskFolder = 'Wren'
 $TaskName = 'Tray'
 $AppId = 'Wren.Client'
 $TaskFolderFile = 'C:\Windows\System32\Tasks\Wren'
-$Work = Join-Path $env:RUNNER_TEMP 'wren-install-tests'
+# The hosted runner gives RUNNER_TEMP; on a test machine the folder is under TEMP.
+$TempBase = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+$Work = Join-Path $TempBase 'wren-install-tests'
 New-Item -ItemType Directory -Path $Work -Force | Out-Null
 
 # Time limits, in seconds, for every outside process of the test.
@@ -80,6 +87,8 @@ $FileWriteMask = 0x2 -bor 0x4 -bor 0x40 -bor 0x100 -bor 0x200 -bor 0x10000 -bor 
 $KeyWriteMask = 0x2 -bor 0x4 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x40000000 -bor 0x10000000
 
 $script:Results = New-Object System.Collections.Generic.List[object]
+$script:Skipped = New-Object System.Collections.Generic.List[object]
+$script:Notes = New-Object System.Collections.Generic.List[object]
 
 function Add-Result([string]$Name, [bool]$Pass, [string]$Detail) {
     $script:Results.Add([pscustomobject]@{ Name = $Name; Pass = $Pass; Detail = $Detail }) | Out-Null
@@ -87,12 +96,26 @@ function Add-Result([string]$Name, [bool]$Pass, [string]$Detail) {
     Write-Output ("{0} {1}: {2}" -f $tag, $Name, $Detail)
 }
 
+# A check that did not run. It neither passes nor fails, and the summary lists it.
+function Add-Skip([string]$Name, [string]$Reason) {
+    $script:Skipped.Add([pscustomobject]@{ Name = $Name; Detail = $Reason }) | Out-Null
+    Write-Output ("SKIP {0}: {1}" -f $Name, $Reason)
+}
+
+# A finding that does not fail the run but must be read. The summary lists it.
+function Add-Note([string]$Name, [string]$Detail) {
+    $script:Notes.Add([pscustomobject]@{ Name = $Name; Detail = $Detail }) | Out-Null
+    Write-Output ("NOTE {0}: {1}" -f $Name, $Detail)
+}
+
 # Starts a program with its output in files of the test folder and waits at most $Seconds.
 function Invoke-Limited([string]$FilePath, [string[]]$Arguments, [int]$Seconds, [string]$Name) {
     $out = Join-Path $Work ($Name + '-out.txt')
     $err = Join-Path $Work ($Name + '-err.txt')
-    $p = Start-Process -FilePath $FilePath -ArgumentList $Arguments -PassThru -WindowStyle Hidden `
-        -RedirectStandardOutput $out -RedirectStandardError $err
+    $start = @{ FilePath = $FilePath; PassThru = $true; WindowStyle = 'Hidden'; RedirectStandardOutput = $out; RedirectStandardError = $err }
+    # Start-Process refuses an empty argument list, so it is passed only when there is one.
+    if (@($Arguments).Count -gt 0) { $start.ArgumentList = $Arguments }
+    $p = Start-Process @start
     if (-not $p.WaitForExit($Seconds * 1000)) {
         try { $p.Kill() } catch { }
         return [pscustomobject]@{ Code = -1; TimedOut = $true; Text = '' }
@@ -156,20 +179,37 @@ function Get-SidText($Identity) {
     try { return $Identity.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { return $Identity.Value }
 }
 
+# The rights of the one rule Windows itself may put on the all-users Start Menu: DELETE (0x10000)
+# and DELETE_CHILD (0x40).
+$DeleteOnlyMask = 0x10000 -bor 0x40
+
 # The allow rules of a file, folder or registry key that give a non-administrator a right that
 # changes it. Inherited and explicit rules count alike. Deny rules and the owner's rights do not.
-function Get-WriteViolations([string]$Path, [string]$Kind) {
+# With -Shortcut, an inherited rule whose rights are only DELETE and/or DELETE_CHILD is given back
+# as a note, not a fault. Windows 11 puts such a rule on the all-users Start Menu Programs folder
+# for the accounts made during its first setup, and the shortcut inherits it; the MSI does not set
+# it. Such an account can delete the shortcut (toasts then lose their application ID until a
+# repair puts it back), but it cannot change or replace it: it has no right to write the file or to
+# add a file to the folder. Any other write right, or a rule that is not inherited, is a fault.
+function Get-WriteViolations([string]$Path, [string]$Kind, [switch]$Shortcut) {
     $acl = Get-Acl -LiteralPath $Path
     $mask = if ($Kind -eq 'key') { $KeyWriteMask } else { $FileWriteMask }
     $bad = @()
+    $notes = @()
     foreach ($rule in $acl.Access) {
         if ($rule.AccessControlType -ne 'Allow') { continue }
         $sid = Get-SidText $rule.IdentityReference
         if (($sid -in $AdminSids) -or ($sid -eq $CreatorOwnerSid) -or ($sid -eq $RunnerSid)) { continue }
-        $rights =if ($Kind -eq 'key') { [int]$rule.RegistryRights } else { [int]$rule.FileSystemRights }
-        if (($rights -band $mask) -ne 0) { $bad += ('{0} 0x{1:X}' -f $rule.IdentityReference.Value, $rights) }
+        $rights = if ($Kind -eq 'key') { [int]$rule.RegistryRights } else { [int]$rule.FileSystemRights }
+        if (($rights -band $mask) -eq 0) { continue }
+        $text = '{0} 0x{1:X}' -f $rule.IdentityReference.Value, $rights
+        if ($Shortcut -and $rule.IsInherited -and (($rights -band (-bnot $DeleteOnlyMask)) -eq 0)) {
+            $notes += "$text (inherited, delete only)"
+        } else {
+            $bad += $text
+        }
     }
-    return $bad
+    return [pscustomobject]@{ Bad = $bad; Notes = $notes }
 }
 
 # The same check for the discretionary list of a raw security descriptor (a task's or a folder's).
@@ -185,20 +225,26 @@ function Get-DaclViolations($Sd) {
     return $bad
 }
 
-function Add-ProtectionResult([string]$Label, [string]$Path, [string]$Kind) {
+function Add-ProtectionResult([string]$Label, [string]$Path, [string]$Kind, [switch]$Shortcut) {
     if (-not (Test-Path -LiteralPath $Path)) { Add-Result "protected: $Label" $false "missing: $Path"; return }
     try {
         $owner = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-        $bad = @(Get-WriteViolations $Path $Kind)
+        $found = Get-WriteViolations $Path $Kind -Shortcut:$Shortcut
+        $bad = @($found.Bad)
         Add-Result "owner is an administrator: $Label" ($owner -in $AdminSids) "owner SID $owner"
         $detail = if ($bad.Count -eq 0) { 'none' } else { $bad -join '; ' }
         Add-Result "no write right for non-administrators: $Label" ($bad.Count -eq 0) $detail
+        foreach ($note in @($found.Notes)) {
+            Add-Note "delete right set by Windows on the all-users Start Menu: $Label" "$note; can delete the shortcut, cannot change or replace it"
+        }
     } catch {
         Add-Result "protected: $Label" $false $_.Exception.Message
     }
 }
 
-# The uninstall entries of this product (DisplayName Wren), as registry keys.
+# The uninstall entries of this product (DisplayName Wren), as registry keys. They are written to
+# the output one by one, so a caller's @(...) holds one item per key and its Count is the number
+# of keys (none gives an empty array).
 function Get-WrenUninstallKeys {
     $keys = @()
     foreach ($root in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')) {
@@ -208,11 +254,78 @@ function Get-WrenUninstallKeys {
             if ($name -eq 'Wren') { $keys += $key }
         }
     }
-    return , $keys
+    return $keys
 }
 
 function Get-TrayProcesses {
     return @(Get-Process -Name 'wren' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Program })
+}
+
+# The sessions a user is signed in to: those that run explorer.exe (session 0 is the services'
+# session and has none). When none is found, quser is asked as well; it lists signed-in users and
+# exits with a non-zero code when there are none.
+function Get-InteractiveSessions {
+    $ids = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'explorer.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.SessionId -ne 0 } | ForEach-Object { [int]$_.SessionId } | Sort-Object -Unique)
+    if ($ids.Count -gt 0) { return [pscustomobject]@{ Found = $true; Detail = "explorer.exe in session(s) $($ids -join ',')" } }
+    $quser = Join-Path $env:SystemRoot 'System32\quser.exe'
+    if (Test-Path -LiteralPath $quser) {
+        $r = Invoke-Limited $quser @() $ToolLimit 'quser'
+        $lines = @(([string]$r.Text) -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
+        if ((-not $r.TimedOut) -and ($r.Code -eq 0) -and ($lines.Count -gt 1)) {
+            return [pscustomobject]@{ Found = $true; Detail = "quser lists $($lines.Count - 1) session(s), no explorer.exe seen" }
+        }
+        return [pscustomobject]@{ Found = $false; Detail = "no explorer.exe outside session 0; quser exit code $($r.Code)" }
+    }
+    return [pscustomobject]@{ Found = $false; Detail = 'no explorer.exe outside session 0; no quser on this machine' }
+}
+
+# The SIDs that are direct members of the local Administrators group (S-1-5-32-544). A member
+# through a nested group is not seen; on a test machine the accounts are local ones. $null when the
+# group cannot be read.
+function Get-AdministratorSids {
+    try {
+        $name = (New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544').Translate([System.Security.Principal.NTAccount]).Value.Split('\')[-1]
+        $group = [ADSI]"WinNT://./$name,group"
+        $sids = @()
+        foreach ($member in @($group.Invoke('Members'))) {
+            $bytes = [byte[]]$member.GetType().InvokeMember('objectSid', 'GetProperty', $null, $member, $null)
+            $sids += (New-Object System.Security.Principal.SecurityIdentifier -ArgumentList @($bytes, 0)).Value
+        }
+        return , $sids
+    } catch {
+        return $null
+    }
+}
+
+# For each tray: its process id, session, owner SID and whether the owner is an administrator
+# ('yes', 'no' or 'unknown'). Only SIDs are printed, no account names.
+function Get-TrayOwners([int[]]$Pids) {
+    $admins = Get-AdministratorSids
+    $owners = @()
+    foreach ($id in $Pids) {
+        $sid = ''
+        $session = ''
+        try {
+            $proc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $id" -ErrorAction Stop
+            $session = [string]$proc.SessionId
+            $sid = [string](Invoke-CimMethod -InputObject $proc -MethodName GetOwnerSid -ErrorAction Stop).Sid
+        } catch { }
+        $admin = if ($sid -eq '' -or $null -eq $admins) { 'unknown' } elseif ($sid -in $admins) { 'yes' } else { 'no' }
+        $owners += [pscustomobject]@{ Pid = $id; Session = $session; Sid = $sid; Admin = $admin }
+    }
+    return $owners
+}
+
+# The process ids an outcome line of the stop action names in an MSI log, for example
+# "stop: 2 tray(s) ended after the stop event, process ids 5260 5464".
+function Get-StopOutcomePids([string[]]$LogLines, [string]$What) {
+    $ids = @()
+    foreach ($line in $LogLines) {
+        $m = [regex]::Match($line, 'stop: \d+ tray\(s\) ' + [regex]::Escape($What) + ', process ids ([0-9 ]+)')
+        if ($m.Success) { $ids += @($m.Groups[1].Value.Trim() -split ' +' | ForEach-Object { [int]$_ }) }
+    }
+    return $ids
 }
 
 # The protected items after an install or an upgrade (design 11.4): the folder and each file in
@@ -223,7 +336,7 @@ function Test-ProtectedItems([string]$When) {
     foreach ($item in @(Get-ChildItem -LiteralPath $ProgramDir -Recurse -Force -ErrorAction SilentlyContinue)) {
         Add-ProtectionResult "$($item.FullName) ($When)" $item.FullName 'file'
     }
-    Add-ProtectionResult "shortcut $ShortcutPath ($When)" $ShortcutPath 'file'
+    Add-ProtectionResult "shortcut $ShortcutPath ($When)" $ShortcutPath 'file' -Shortcut
     if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Wren') {
         Add-ProtectionResult "registry key HKLM Software\Wren ($When)" 'HKLM:\SOFTWARE\Wren' 'key'
     } else {
@@ -343,15 +456,27 @@ Add-Result 'task exists after install' (Test-TaskPresent) "\$TaskFolder\$TaskNam
 Test-ProtectedItems 'install of A'
 Test-TaskProtected 'install of A'
 
-Write-Output '== Tray started by the task (the runner has a signed-in session)'
-$deadline = (Get-Date).AddSeconds($ToolLimit)
+Write-Output '== Tray started by the task (needs a user signed in on the machine)'
+$interactive = Get-InteractiveSessions
 $pidsBefore = @()
-while ($true) {
-    $pidsBefore = @(Get-TrayProcesses | ForEach-Object { $_.Id })
-    if ($pidsBefore.Count -gt 0 -or (Get-Date) -gt $deadline) { break }
-    Start-Sleep -Seconds 2
+$owners = @()
+if (-not $interactive.Found) {
+    Add-Note 'no interactive session' "$($interactive.Detail); the tray checks are skipped"
+    Add-Skip 'tray process started by the task' 'nobody is signed in, so the task starts no tray'
+} else {
+    Write-Output "   interactive session: $($interactive.Detail)"
+    $deadline = (Get-Date).AddSeconds($ToolLimit)
+    while ($true) {
+        $pidsBefore = @(Get-TrayProcesses | ForEach-Object { $_.Id })
+        if ($pidsBefore.Count -gt 0 -or (Get-Date) -gt $deadline) { break }
+        Start-Sleep -Seconds 2
+    }
+    Add-Result 'tray process started by the task (for the upgrade test)' ($pidsBefore.Count -ge 1) "pids $($pidsBefore -join ',')"
+    $owners = @(Get-TrayOwners $pidsBefore)
+    foreach ($o in $owners) {
+        Write-Output "   tray $($o.Pid): session $($o.Session), owner SID $($o.Sid), owner is an administrator: $($o.Admin)"
+    }
 }
-Add-Result 'tray process started by the task (for the upgrade test)' ($pidsBefore.Count -ge 1) "pids $($pidsBefore -join ',')"
 
 Write-Output '== Upgrade A to B'
 $codeB = Get-ProductCode $MsiB
@@ -362,6 +487,32 @@ Add-Result 'trays of A stopped by the upgrade' ($stillRunning.Count -eq 0) "tray
 $hashB = if (Test-Path -LiteralPath $Program) { (Get-FileHash -LiteralPath $Program -Algorithm SHA256).Hash } else { '' }
 Add-Result 'program bytes match the build after upgrade' ($hashB -eq $ProgramSha256) "installed $hashB"
 $logB = Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue
+
+# How the trays stopped (design 5.3): the old release's uninstall, inside the upgrade, writes one
+# line for the trays that ended after the stop event and one for those the fallback ended.
+if (-not $interactive.Found) {
+    Add-Skip 'trays ended after the stop event (gentle stop)' 'nobody is signed in, so no tray ran'
+} elseif ($pidsBefore.Count -eq 0) {
+    Add-Skip 'trays ended after the stop event (gentle stop)' 'no tray ran before the upgrade (see the tray start check)'
+} else {
+    $gentle = @(Get-StopOutcomePids $logB 'ended after the stop event')
+    $fallback = @(Get-StopOutcomePids $logB 'ended by the fallback')
+    $parts = @()
+    $standardFallback = @()
+    $notGentle = @()
+    foreach ($o in $owners) {
+        $how = if ($gentle -contains $o.Pid) { 'stop event' } elseif ($fallback -contains $o.Pid) { 'fallback' } else { 'no line in the log' }
+        $parts += "tray $($o.Pid) (administrator: $($o.Admin)): $how"
+        if ($how -ne 'stop event') { $notGentle += $o.Pid }
+        # An owner whose group could not be read counts as a standard user here.
+        if ($how -eq 'fallback' -and $o.Admin -ne 'yes') { $standardFallback += $o.Pid }
+    }
+    Add-Result 'no tray of a standard user needed the fallback' ($standardFallback.Count -eq 0) ($parts -join '; ')
+    Add-Result 'every tray ended after the stop event' ($notGentle.Count -eq 0) ($parts -join '; ')
+    if (@($owners | Where-Object { $_.Admin -ne 'yes' }).Count -eq 0) {
+        Add-Note 'gentle stop of a standard user''s tray not shown' 'every tray that ran belongs to an administrator; sign in a standard user to prove it'
+    }
+}
 $doing = @($logB | Select-String -Pattern 'Doing action: Wren' | ForEach-Object { $_.Line.Trim() })
 Add-Result 'upgrade ran the custom actions' ($doing.Count -ge 3) ($doing.Count.ToString() + ' Wren actions ran')
 Add-Result 'task still registered after upgrade' (Test-TaskPresent) "\$TaskFolder\$TaskName"
@@ -449,7 +600,9 @@ Add-Result 'no tray left after uninstall' ($trays.Count -eq 0) "processes $($tra
 
 Write-Output '== Summary'
 $failed = @($script:Results | Where-Object { -not $_.Pass })
-Write-Output ("checks {0}, failed {1}" -f $script:Results.Count, $failed.Count)
+Write-Output ("checks {0}, failed {1}, skipped {2}, notes {3}" -f $script:Results.Count, $failed.Count, $script:Skipped.Count, $script:Notes.Count)
 foreach ($f in $failed) { Write-Output ("FAILED: " + $f.Name + ": " + $f.Detail) }
+foreach ($s in $script:Skipped) { Write-Output ("SKIPPED (not proved by this run): " + $s.Name + ": " + $s.Detail) }
+foreach ($n in $script:Notes) { Write-Output ("NOTE: " + $n.Name + ": " + $n.Detail) }
 if ($failed.Count -gt 0) { exit 1 }
 exit 0

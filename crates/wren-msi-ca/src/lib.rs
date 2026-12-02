@@ -42,7 +42,7 @@ const FAILURE: u32 = 1603;
 /// Runs one action with the program path from its CustomActionData. A panic is caught here: it
 /// must not cross the installer's call, and it fails the action instead. The outcome goes to the
 /// installer's verbose log, where a failure shows the line and the code that gave up.
-fn run(hinstall: u32, name: &str, body: fn(&str) -> Result<(), Failure>) -> u32 {
+fn run(hinstall: u32, name: &str, body: impl FnOnce(&str) -> Result<(), Failure>) -> u32 {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let data = msi::custom_action_data(hinstall)?;
         body(&data)
@@ -70,10 +70,14 @@ fn run(hinstall: u32, name: &str, body: fn(&str) -> Result<(), Failure>) -> u32 
 }
 
 /// Deferred: stop every tray of the program before its files are replaced or removed (design
-/// 5.3). Used at install, upgrade and uninstall; skipped on a repair (design 7.1).
+/// 5.3). Used at install, upgrade and uninstall; skipped on a repair (design 7.1). The stop
+/// writes its outcome to the installer's log: which trays ended after the stop event and which
+/// the fallback ended.
 #[unsafe(export_name = "WrenStopTrays")]
 pub extern "system" fn wren_stop_trays(hinstall: u32) -> u32 {
-    run(hinstall, "stop_all", trays::stop_all)
+    run(hinstall, "stop_all", |program| {
+        trays::stop_all(program, &|line| msi::log(hinstall, line))
+    })
 }
 
 /// Deferred: make or replace the scheduled task `\Wren\Tray` (design 5.1, 6 and 7.1).
