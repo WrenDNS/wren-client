@@ -171,9 +171,9 @@ cases.
 | UI level (`UILevel`) | How it is started | Restart prompt | Why |
 |---|---|---|---|
 | 2, none | `/qn`, `/quiet` | never, ends with 3010 | silent runs stay silent |
-| 3, basic | `/qb`, `/passive`, likely Settings and Programs and Features | never, ends with 3010 | `/passive` is `/qb!-` with `REBOOTPROMPT=S`, which makes any restart automatic, and the level alone cannot tell `/qb` from it |
+| 3, basic | `/qb`, `/passive`, and every repair with no `/q` (`msiexec /f`, shown on a test machine) | never, ends with 3010 | `/passive` is `/qb!-` with `REBOOTPROMPT=S`, which makes any restart automatic, and the level alone cannot tell `/qb` from it |
 | 4, reduced | `/qr` | never, ends with 3010 | only the full window is allowed |
-| 5, full | expected: double-click on the MSI, `msiexec /i` or `/f` with no `/q` (not yet shown for a package with no dialogs; check by hand 6) | yes, when an administrator who is not SYSTEM runs it and `REBOOTPROMPT` is not set | the decision |
+| 5, full | `msiexec /i` with no `/q` (shown on a test machine), a double-click on the MSI | yes, when an administrator who is not SYSTEM runs it and `REBOOTPROMPT` is not set | the decision |
 
 How it is made. The Property table sets `REBOOT=ReallySuppressByPackage`. Windows Installer reads
 only the first character of `REBOOT`, `R`, which is `ReallySuppress`, so this is the safe default of
@@ -222,15 +222,27 @@ msiexec does not turn `/norestart` into `REBOOT` on a repair (`/f`), and a silen
 machine with a tray holding `wren.exe` once ended with 1641 and restarted the machine, when the
 package had no `REBOOT` of its own; the default and `WrenSuppressRestart` cover that case now.
 
-Not yet shown on a test machine (checks by hand 5 to 8): that a double-click or a run with no `/q`
+Shown on a test machine on 2026-12-02 (Windows 11, an elevated administrator signed in on the
+console, a file of the package held open by another program):
+
+- `msiexec /i` of a newer version with no `/q` runs with `UILevel` 5 in msiexec and in the service,
+  `WrenAllowRestartPrompt` runs in both, and the installer's built-in window asks "You must restart
+  your system for the configuration changes made to Wren to take effect", with Yes and No. The
+  computer does not restart while the window waits.
+- `msiexec /fa` with no `/q` runs with `UILevel` 3. Windows Installer gives a repair the basic
+  window, so a repair shows no prompt and ends with 3010. The owner accepted this on 2026-12-02: a
+  repair stays quiet.
+- With no window, `/fa /qn REBOOT=Force` and `/fa /qn /forcerestart` end with 3010 and no restart;
+  the service sets `REBOOT` back and it is the service that decides. `UserSID` is set.
+- A run started from a remote shell with no desktop gets `UILevel` 2 whatever `/q` option it has.
+
+Not yet shown on a test machine (checks by hand 5 to 8): that a plain double-click
 gets `UILevel` 5 at all (the package has no dialogs of its own, and the documentation does not say
 what level such a package gets; if it is 3, the decision of 2026-12-02 is not delivered and the
 lead must be told), that the full window then shows the prompt (the installer's built-in message),
 that a repair or an uninstall from Settings runs with the basic window and so shows no prompt, and
 that `AdminUser` is set in the service for an administrator whose msiexec runs without elevation.
-Should it not be set there, the full window shows no prompt either, which is the safe side. Nor is
-it shown that a full-window run with a file in use shows the prompt rather than restarting with no
-prompt; check 6 names that outcome a failed decision.
+Should it not be set there, the full window shows no prompt either, which is the safe side.
 
 3010 means "not yet applied": the old `wren.exe` stays on disk, and after the run the task starts
 it in every session, until the computer restarts. A deployment must treat it so. With the task
