@@ -70,7 +70,10 @@ OUT=$(cd "$OUT" && pwd -P)
 if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
   SDE=$SOURCE_DATE_EPOCH
 else
-  SDE=$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null) || die "no SOURCE_DATE_EPOCH and no git commit time"
+  # The commit must be this checkout's own: git would otherwise find a repository in a parent folder.
+  TOP=$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null) || die "no SOURCE_DATE_EPOCH and no git commit time"
+  [ "$(cd "$TOP" && pwd -P)" = "$(cd "$ROOT" && pwd -P)" ] || die "no SOURCE_DATE_EPOCH, and $ROOT is not the top of a git checkout"
+  SDE=$(git -C "$ROOT" log -1 --format=%ct) || die "no SOURCE_DATE_EPOCH and no git commit time"
 fi
 case $SDE in '' | *[!0-9]*) die "SOURCE_DATE_EPOCH must be digits" ;; esac
 
@@ -81,24 +84,9 @@ else
   SOURCE_DATE_EPOCH=$SDE sh "$ROOT/packaging/repro/build-programs.sh" macos-universal "$PROGRAMS"
 fi
 PROGRAMS=$(cd "$PROGRAMS" && pwd -P) || die "no programs folder"
-[ -f "$PROGRAMS/wren" ] && [ -f "$PROGRAMS/SHA256SUMS" ] || die "the programs folder has no wren or SHA256SUMS"
-
-# The program must be the one the shared build made, byte for byte.
-WANT=$(awk '$2 == "wren" { print $1 }' "$PROGRAMS/SHA256SUMS")
-[ "$(printf '%s\n' "$WANT" | wc -l | tr -d ' ')" = 1 ] && [ "${#WANT}" -eq 64 ] || die "no single wren line in SHA256SUMS"
-HAVE=$(hash_of "$PROGRAMS/wren") || die "cannot hash the program"
-[ "$HAVE" = "$WANT" ] || die "the program hash does not match SHA256SUMS"
-
-ARCHS=$(lipo -archs "$PROGRAMS/wren" | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ')
-[ "$ARCHS" = "arm64 x86_64 " ] || die "the program must have exactly arm64 and x86_64, not: $ARCHS"
-for arch in arm64 x86_64; do
-  MINOS=$(otool -arch "$arch" -l "$PROGRAMS/wren" | awk '
-    $1 == "cmd" && $2 == "LC_BUILD_VERSION" { b = 1; next }
-    $1 == "cmd" && $2 == "LC_VERSION_MIN_MACOSX" { v = 1; next }
-    b && $1 == "minos" { print $2; b = 0 }
-    v && $1 == "version" { print $2; v = 0 }')
-  [ "$MINOS" = 13.0 ] || die "the $arch slice has minimum system '$MINOS', not 13.0"
-done
+if [ ! -f "$PROGRAMS/wren" ] || [ ! -f "$PROGRAMS/SHA256SUMS" ]; then
+  die "the programs folder has no wren or SHA256SUMS"
+fi
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -106,6 +94,28 @@ STAGE=$WORK/root
 SCRIPTS=$WORK/scripts
 APP=$STAGE/Applications/Wren.app
 MAC=$ROOT/packaging/macos
+
+# The program must be the one the shared build made, byte for byte. The checks read a private
+# copy, and that copy goes into the package, so the file cannot change between check and use.
+WANT=$(awk '$2 == "wren" { print $1 }' "$PROGRAMS/SHA256SUMS")
+if [ "$(printf '%s\n' "$WANT" | wc -l | tr -d ' ')" != 1 ] || [ "${#WANT}" -ne 64 ]; then
+  die "no single wren line in SHA256SUMS"
+fi
+PROGRAM=$WORK/wren
+cp "$PROGRAMS/wren" "$PROGRAM"
+HAVE=$(hash_of "$PROGRAM") || die "cannot hash the program"
+[ "$HAVE" = "$WANT" ] || die "the program hash does not match SHA256SUMS"
+
+ARCHS=$(lipo -archs "$PROGRAM" | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ')
+[ "$ARCHS" = "arm64 x86_64 " ] || die "the program must have exactly arm64 and x86_64, not: $ARCHS"
+for arch in arm64 x86_64; do
+  MINOS=$(otool -arch "$arch" -l "$PROGRAM" | awk '
+    $1 == "cmd" && $2 == "LC_BUILD_VERSION" { b = 1; next }
+    $1 == "cmd" && $2 == "LC_VERSION_MIN_MACOSX" { v = 1; next }
+    b && $1 == "minos" { print $2; b = 0 }
+    v && $1 == "version" { print $2; v = 0 }')
+  [ "$MINOS" = 13.0 ] || die "the $arch slice has minimum system '$MINOS', not 13.0"
+done
 
 # The icon: both tools are built from source with rustc, and no OS tool draws anything.
 rustc --edition 2024 -O -o "$WORK/make-icons" "$ROOT/packaging/linux/tools/make-icons.rs"
@@ -117,7 +127,7 @@ install -d -m 0755 "$STAGE" "$STAGE/Applications" "$APP" "$APP/Contents" "$APP/C
   "$APP/Contents/Resources" "$STAGE/Library" "$STAGE/Library/LaunchAgents" "$SCRIPTS"
 sed -e "s/@SHORT_VERSION@/$SHORT/" -e "s/@BUNDLE_VERSION@/$VERSION/" "$MAC/payload/Info.plist" >"$WORK/Info.plist"
 install -m 0644 "$WORK/Info.plist" "$APP/Contents/Info.plist"
-install -m 0755 "$PROGRAMS/wren" "$APP/Contents/MacOS/wren"
+install -m 0755 "$PROGRAM" "$APP/Contents/MacOS/wren"
 "$WORK/make-icns" "$WORK/icons" "$WORK/Wren.icns"
 install -m 0644 "$WORK/Wren.icns" "$APP/Contents/Resources/Wren.icns"
 install -m 0644 "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
@@ -160,10 +170,17 @@ pkgbuild --root "$STAGE" --component-plist "$MAC/component.plist" --scripts "$SC
 
 if [ "$APPLICATIONS_KEEP_PERMISSIONS" = 1 ]; then
   pkgutil --expand "$WORK/wren-component.pkg" "$WORK/cx"
+  grep -q 'overwrite-permissions="true"' "$WORK/cx/PackageInfo" || die "PackageInfo has no overwrite-permissions=\"true\" to change"
   sed 's/overwrite-permissions="true"/overwrite-permissions="false"/' "$WORK/cx/PackageInfo" >"$WORK/cx/PackageInfo.new"
   mv "$WORK/cx/PackageInfo.new" "$WORK/cx/PackageInfo"
   rm -f "$WORK/wren-component.pkg"
   pkgutil --flatten "$WORK/cx" "$WORK/wren-component.pkg"
+  pkgutil --expand "$WORK/wren-component.pkg" "$WORK/cx-check"
+  grep -q 'overwrite-permissions="false"' "$WORK/cx-check/PackageInfo" || die "the flattened component does not keep permissions"
+  if grep -q 'overwrite-permissions="true"' "$WORK/cx-check/PackageInfo"; then
+    die "the flattened component still overwrites permissions"
+  fi
+  rm -rf "$WORK/cx" "$WORK/cx-check"
 fi
 
 sed "s/@VERSION@/$VERSION/" "$MAC/distribution.xml" >"$WORK/distribution.xml"
@@ -172,10 +189,20 @@ productbuild --quiet --distribution "$WORK/distribution.xml" --package-path "$WO
 
 # No path of this machine may be in the payload or in the package. The needles are the checkout,
 # the output, the work folder and the home folder.
+# scan-paths.sh prints its findings on stdout, so they are kept and shown when it fails, and a
+# package that holds such a path is removed.
 printf '%s\n' "$ROOT" "$OUT" "$WORK" "$HOME" >"$WORK/needles"
-find "$STAGE" -type f -exec sh "$ROOT/packaging/repro/scan-paths.sh" "$WORK/needles" {} + >/dev/null
+scan() {
+  if ! find "$1" -type f -exec sh "$ROOT/packaging/repro/scan-paths.sh" "$WORK/needles" {} + >"$WORK/scan.txt"; then
+    grep -v '^clean: ' "$WORK/scan.txt" >&2 || true
+    rm -f "$OUT/$PKG"
+    echo "wren-pkg: a path of this machine is in $2" >&2
+    exit 1
+  fi
+}
+scan "$STAGE" "the staged files"
 pkgutil --expand-full "$OUT/$PKG" "$WORK/expanded"
-find "$WORK/expanded" -type f -exec sh "$ROOT/packaging/repro/scan-paths.sh" "$WORK/needles" {} + >/dev/null
+scan "$WORK/expanded" "the package"
 
 sums_write "$OUT" "$PKG"
 cp "$PROGRAMS/SHA256SUMS" "$OUT/programs-SHA256SUMS.txt"
