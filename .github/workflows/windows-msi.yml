@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # The Windows MSI of the Wren program (design sections 7.1 and 12 step 9): an unsigned per-machine
-# package, built and install-tested on GitHub's hosted Windows runner only. The runner is a
-# throwaway elevated machine. Nothing here signs, publishes a release or uploads a file.
+# package, built on GitHub's hosted Windows runner. The two test packages are kept as a short-lived
+# workflow artifact so that the install tests can run on a test machine. The install tests run here
+# only when the workflow is started by hand with install_tests on. Nothing here signs or publishes
+# a release.
 name: Windows MSI
 
 on:
   workflow_dispatch:
+    inputs:
+      install_tests:
+        description: Run the install tests on the runner
+        type: boolean
+        default: false
   push:
     branches:
       - p0-windows-msi
@@ -15,7 +22,7 @@ permissions:
 
 jobs:
   msi:
-    name: Build the MSI and run the install tests
+    name: Build the MSI
     runs-on: windows-2025
     timeout-minutes: 25
     env:
@@ -89,11 +96,28 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "build of $version failed" }
           }
 
+      # The two unsigned test packages and the hash of the program inside them, kept for three days.
+      - name: Keep the test packages
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'msi'
+          $program = (Resolve-Path 'target/release/wren.exe').Path
+          (Get-FileHash -LiteralPath $program -Algorithm SHA256).Hash | Set-Content -LiteralPath (Join-Path $out 'program-sha256.txt') -Encoding ascii
+          Get-ChildItem -LiteralPath $out | ForEach-Object { Write-Output "$($_.Name) $($_.Length)" }
+      - name: Upload the test packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wren-test-msi
+          path: ${{ runner.temp }}/msi
+          retention-days: 3
+          if-no-files-found: error
+
       # The install tests (design 7.1 and 11.3 check 7) run as the administrator the runner is. Every
       # msiexec call has a time limit and its own log. The tests run in a child PowerShell whose output
       # goes to files: a process a test leaves behind cannot hold this step open, and the step ends
       # within 15 minutes whatever the tests do, with the output of the run printed.
       - name: Run the install tests
+        if: github.event_name == 'workflow_dispatch' && inputs.install_tests
         shell: pwsh
         timeout-minutes: 20
         run: |
