@@ -36,8 +36,14 @@
          file in use ends with 3010 (a restart is needed) and shows no restart prompt; the file is
          replaced at the next restart. msiexec does not turn /norestart into this property on a
          repair (/f), and a silent repair with a file in use then restarted a test machine with
-         1641. A caller who wants a restart can still pass REBOOT=Force. -->
+         1641. An administrator who wants a restart can still pass REBOOT=Force; for any other
+         user the action WrenNoRestartWithoutAdministrator sets it back. -->
     <Property Id="REBOOT" Value="ReallySuppress" />
+
+    <!-- AdminUser is set from the real rights of the user who started the run. Without this
+         property the installer sets AdminUser for every user of a per-machine package, and the
+         two actions below could not tell a standard user from an administrator. -->
+    <Property Id="MSIUSEREALADMINDETECTION" Value="1" />
 
     <!-- The package's own step stops the trays with the stop event (design 5.3) on an uninstall,
          inside an upgrade and on a repair. The Restart Manager is not used: on a test machine it
@@ -107,6 +113,8 @@
         files are replaced, register the task again after them, then start it;
       - uninstall (REMOVE="ALL"): stop the trays before the files are removed, then remove the task.
       A maintenance run of the same product with no REINSTALL and no REMOVE (msiexec /i) runs none.
+      Two immediate actions run only for a user who is not an administrator (see below); they start
+      no program and run nothing as SYSTEM.
     -->
     <Binary Id="WrenMsiCa" SourceFile="$(var.CustomActionPath)" />
 
@@ -186,6 +194,15 @@
     <CustomAction Id="WrenRepairStopRollback" BinaryKey="WrenMsiCa" DllEntry="WrenStopTrays"
                   Execute="rollback" Impersonate="no" Return="ignore" />
 
+    <!-- A repair asks for an administrator (owner decision of 2026-12-01). The prompt comes from
+         Windows, and a policy of the computer can switch it off, so the package checks it as
+         well: a repair by a user who is not an administrator ends with this error before any
+         action that runs as SYSTEM. Such a user may also not make this package restart the
+         computer: REBOOT is set back here, after the command line, for every kind of run. -->
+    <CustomAction Id="WrenNoRestartWithoutAdministrator" Property="REBOOT" Value="ReallySuppress" />
+    <CustomAction Id="WrenRefuseRepairWithoutAdministrator"
+                  Error="A repair of [ProductName] needs an administrator." />
+
     <!--
       Sequence. A rollback action must stand in the script BEFORE the deferred action it undoes, so
       that it is recorded when that action fails half way; each action is placed by a chain, so
@@ -195,6 +212,12 @@
       <!-- The old release's own uninstall (in RemoveExistingProducts) stops its trays before its files
            go; nothing may sit between InstallInitialize and RemoveExistingProducts (MSI error 2613,
            ICE63), so this package adds no action there. -->
+
+      <!-- A user who is not an administrator: no restart by this package on any run, and no
+           repair. Both come before the costing, long before the first deferred action. AdminUser
+           is a private property, so no command line can set it. -->
+      <Custom Action="WrenNoRestartWithoutAdministrator" Before="WrenRefuseRepairWithoutAdministrator">NOT AdminUser</Custom>
+      <Custom Action="WrenRefuseRepairWithoutAdministrator" Before="CostInitialize">REINSTALL AND Installed AND NOT REMOVE AND NOT AdminUser</Custom>
 
       <!-- Install and upgrade: rollback of the task, the task after the files, then the rollback of
            the start, then one start of it. -->

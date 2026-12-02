@@ -411,25 +411,58 @@ $InstallActions = @('WrenRollbackRegisterTask', 'SetWrenRegisterTask', 'WrenRegi
 $RepairActions = @('SetWrenRepairStartRollback', 'WrenRepairStartRollback', 'SetWrenStopTraysRepair', 'WrenStopTraysRepair', 'SetWrenRepairRegisterRollback', 'WrenRepairRegisterRollback', 'SetWrenRegisterTaskRepair', 'WrenRegisterTaskRepair', 'SetWrenRepairStopRollback', 'WrenRepairStopRollback', 'SetWrenStartTaskRepair', 'WrenStartTaskRepair')
 $UninstallActions = @('SetWrenStopTraysRemove', 'WrenStopTraysRemove', 'SetWrenRollbackRemoveTask', 'WrenRollbackRemoveTask', 'SetWrenRemoveTask', 'WrenRemoveTask')
 
-# The Wren actions (and their setters) a run's log shows as run, one name each, sorted. A skipped
-# action is logged as "Skipping action", so it is not counted.
+# The Wren actions (and their setters) a run's log shows as run, one name per "Doing action" line,
+# so an action that ran twice is there twice. A skipped action is logged as "Skipping action", so it
+# is not counted.
 function Get-WrenActionsRun([string[]]$LogLines) {
     $names = @()
     foreach ($line in $LogLines) {
         $m = [regex]::Match($line, 'Doing action: ((?:Set)?Wren\w*)')
         if ($m.Success) { $names += $m.Groups[1].Value }
     }
-    return , @($names | Sort-Object -Unique)
+    return , $names
 }
 
-# Passes when the log of a run shows exactly the expected Wren actions, no more and no fewer.
-function Add-ExactActions([string]$Name, [string[]]$LogLines, [string[]]$Expected) {
-    $ran = @(Get-WrenActionsRun $LogLines)
+# Passes when the log of a run shows each expected Wren action exactly once and no other. $Marker
+# names a standard action the log must show as run as well, so that a missing or empty log does not
+# pass a run that expects no Wren action.
+function Add-ExactActions([string]$Name, [string[]]$LogLines, [string[]]$Expected, [string]$Marker = 'InstallInitialize') {
+    $lines = @($LogLines)
+    $markerLines = @($lines | Where-Object { $_ -match ('Doing action: ' + [regex]::Escape($Marker) + '\b') })
+    if ($markerLines.Count -eq 0) {
+        Add-Result $Name $false "the log has no line 'Doing action: $Marker' ($($lines.Count) lines read): it is missing or the run did not get that far"
+        return
+    }
+    $ran = @(Get-WrenActionsRun $lines)
     $missing = @($Expected | Where-Object { $_ -notin $ran })
-    $extra = @($ran | Where-Object { $_ -notin $Expected })
-    $detail = "expected $($Expected.Count), ran $($ran.Count); missing: $($missing -join ',') ; not expected: $($extra -join ',')"
-    Add-Result $Name (($missing.Count -eq 0) -and ($extra.Count -eq 0)) $detail
+    $extra = @($ran | Where-Object { $_ -notin $Expected } | Sort-Object -Unique)
+    $twice = @($ran | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { "$($_.Name) x$($_.Count)" })
+    $detail = "expected $($Expected.Count), ran $($ran.Count); missing: $($missing -join ',') ; not expected: $($extra -join ',') ; more than once: $($twice -join ',')"
+    Add-Result $Name (($missing.Count -eq 0) -and ($extra.Count -eq 0) -and ($twice.Count -eq 0)) $detail
 }
+
+# Sets the last-write time of a file through FILE_WRITE_ATTRIBUTES only, which a running program's
+# file allows. Gives 0 or the Win32 error code.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class WrenTestFileTime {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileTime(SafeFileHandle file, IntPtr creation, IntPtr lastAccess, ref long lastWrite);
+    public static int SetLastWrite(string path, DateTime utc) {
+        // FILE_WRITE_ATTRIBUTES; share read, write and delete; open an existing file.
+        using (SafeFileHandle file = CreateFileW(path, 0x100, 7, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            if (file.IsInvalid) { return Marshal.GetLastWin32Error(); }
+            long time = utc.ToFileTimeUtc();
+            if (!SetFileTime(file, IntPtr.Zero, IntPtr.Zero, ref time)) { return Marshal.GetLastWin32Error(); }
+            return 0;
+        }
+    }
+}
+'@
 
 # The protected items after an install or an upgrade (design 11.4): the folder and each file in
 # it, the shortcut, the registry key the MSI writes and the uninstall entry.
@@ -624,7 +657,8 @@ Add-Result 'maintenance run left the task in place' (Test-TaskPresent) "\$TaskFo
 Write-Output '== Downgrade attempt (design 7.1: refused by default)'
 $r = Invoke-Msi @('/i', $MsiA) 'downgrade-b-to-a.log'
 Add-Result 'downgrade attempt is refused' ($r.Code -eq 1603) "exit code $($r.Code) (log $($r.Log))"
-Add-ExactActions 'downgrade attempt ran no Wren custom action' (Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue) @()
+# The refusal comes before InstallInitialize, so the log must show FindRelatedProducts instead.
+Add-ExactActions 'downgrade attempt ran no Wren custom action' (Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue) @() 'FindRelatedProducts'
 $hashAfterDowngrade = if (Test-Path -LiteralPath $Program) { (Get-FileHash -LiteralPath $Program -Algorithm SHA256).Hash } else { '' }
 Add-Result 'downgrade left the B files' ($hashAfterDowngrade -eq $ProgramSha256) "installed $hashAfterDowngrade"
 Add-Result 'downgrade left the product as B' ((@(Get-WrenUninstallKeys)).Count -eq 1 -and (Test-TaskPresent)) 'one uninstall entry and the task'
@@ -641,14 +675,24 @@ if ($repairSession.Found) {
         Write-Output "   tray before the repair $($o.Pid): session $($o.Session), owner SID $($o.Sid), owner is an administrator: $($o.Admin)"
     }
 }
-# REBOOT=ReallySuppress is given here as well as in the package: msiexec does not turn /norestart
-# into it on a repair, and the test machine must not restart in the middle of the run.
-$r = Invoke-Msi @('/fa', $codeB, 'REBOOT=ReallySuppress') 'repair-admin.log'
+# The installed program gets an old last-write time first, so the checks after the repair show
+# that the repair copied wren.exe again (a copy put off to the next restart leaves the old time).
+$MarkerTime = [datetime]::SpecifyKind([datetime]'2001-01-01T00:00:00', 'Utc')
+$markCode = [WrenTestFileTime]::SetLastWrite($Program, $MarkerTime)
+Add-Result 'old last-write time put on wren.exe before the repair' ($markCode -eq 0) "Win32 code $markCode"
+# REBOOT is not given on the command line: the repair must rely on the package's own
+# REBOOT=ReallySuppress, as a repair started from Settings does (msiexec does not turn /norestart
+# into it on a repair). Should the package's value not work, this throwaway machine restarts here,
+# and the run ends without a summary: that is a failure.
+$r = Invoke-Msi @('/fa', $codeB) 'repair-admin.log'
 Add-Result 'repair as administrator exits 0' ($r.Code -eq 0) "exit code $($r.Code) (3010, a restart needed, fails too; log $($r.Log))"
 $repairLog = Get-Content -LiteralPath $r.Log -ErrorAction SilentlyContinue
 Add-ExactActions 'repair ran exactly the repair actions' $repairLog $RepairActions
 $restartLines = @($repairLog | Select-String -Pattern 'requires a system restart|ReplacedInUseFiles' | ForEach-Object { $_.Line.Trim() })
 Add-Result 'repair needs no restart' ($restartLines.Count -eq 0) ($(if ($restartLines.Count) { $restartLines -join ' | ' } else { 'no restart line in the log' }))
+# The repair's own task action wrote its outcome; its rollback did not run, so there is one line.
+$registered = @($repairLog | Select-String -Pattern '\bregister: done' | ForEach-Object { $_.Line.Trim() })
+Add-Result 'repair registered the task (one "register: done" line)' ($registered.Count -eq 1) "lines $($registered.Count)"
 
 if (-not $repairSession.Found) {
     Add-Skip 'trays stopped by the repair' "nobody is signed in, so no tray ran ($($repairSession.Detail))"
@@ -673,13 +717,16 @@ if (-not $repairSession.Found) {
     $newSessions = @($newOwners | ForEach-Object { $_.Session } | Where-Object { $_ -ne '' } | Sort-Object -Unique)
     $wantSessions = @($ownersRepair | ForEach-Object { $_.Session } | Where-Object { $_ -ne '' } | Sort-Object -Unique)
     $lacking = @($wantSessions | Where-Object { $newSessions -notcontains $_ })
-    $started = @($repairLog | Select-String -Pattern 'start: done' | ForEach-Object { $_.Line.Trim() })
+    $started = @($repairLog | Select-String -Pattern '\bstart: done' | ForEach-Object { $_.Line.Trim() })
     $detail = "new trays $($newPids -join ',') in session(s) $($newSessions -join ','); sessions with a tray before: $($wantSessions -join ','); without a new tray: $($lacking -join ','); start lines in the log: $($started.Count)"
     Add-Result 'a tray runs again after the repair' (($newPids.Count -ge 1) -and ($lacking.Count -eq 0)) $detail
+    Add-Result 'repair started the task (one "start: done" line)' ($started.Count -eq 1) "lines $($started.Count)"
 }
 
 $hashRepair = if (Test-Path -LiteralPath $Program) { (Get-FileHash -LiteralPath $Program -Algorithm SHA256).Hash } else { '' }
 Add-Result 'program bytes match the build after repair' ($hashRepair -eq $ProgramSha256) "installed $hashRepair"
+$timeRepair = if (Test-Path -LiteralPath $Program) { (Get-Item -LiteralPath $Program).LastWriteTimeUtc } else { $MarkerTime }
+Add-Result 'repair copied wren.exe again (the old last-write time is gone)' (($markCode -eq 0) -and ($timeRepair -ne $MarkerTime)) "last-write time $($timeRepair.ToString('o')) (marker $($MarkerTime.ToString('o')))"
 Add-Result 'task registered after the repair' (Test-TaskPresent) "\$TaskFolder\$TaskName"
 Test-ProtectedItems 'repair'
 Test-TaskProtected 'repair'
@@ -730,6 +777,9 @@ $expectedCa = [ordered]@{
     'WrenRepairRegisterRollback'    = @('3393', 'WrenMsiCa', 'WrenRollbackRemoveTask')
     'SetWrenRepairStopRollback'     = @('51', 'WrenRepairStopRollback', $ProgramValue)
     'WrenRepairStopRollback'        = @('3393', 'WrenMsiCa', 'WrenStopTrays')
+    # 51 that sets REBOOT back, and 19 that ends the run with an error: immediate, as no one.
+    'WrenNoRestartWithoutAdministrator'    = @('51', 'REBOOT', 'ReallySuppress')
+    'WrenRefuseRepairWithoutAdministrator' = @('19', '', 'A repair of [ProductName] needs an administrator.')
 }
 $caNames = @($tables.CustomAction | ForEach-Object { $_[0] })
 $extra = @($caNames | Where-Object { $_ -notin $expectedCa.Keys })
@@ -745,11 +795,14 @@ foreach ($name in $expectedCa.Keys) {
 Add-Result 'every custom action has its design type, source and target' ($wrongCa.Count -eq 0) ($(if ($wrongCa.Count) { $wrongCa -join '; ' } else { 'all as expected' }))
 # No run of the package restarts the computer by itself, and the Restart Manager is not used: the
 # package's own step stops the trays (design 5.3).
-$props = Get-MsiRows $MsiB "SELECT Property, Value FROM Property WHERE Property='REBOOT' OR Property='MSIRESTARTMANAGERCONTROL'" 2
+$props = Get-MsiRows $MsiB "SELECT Property, Value FROM Property WHERE Property='REBOOT' OR Property='MSIRESTARTMANAGERCONTROL' OR Property='MSIUSEREALADMINDETECTION'" 2
 $reboot = @($props | Where-Object { $_[0] -eq 'REBOOT' } | ForEach-Object { $_[1] })
 $rmControl = @($props | Where-Object { $_[0] -eq 'MSIRESTARTMANAGERCONTROL' } | ForEach-Object { $_[1] })
+$realAdmin = @($props | Where-Object { $_[0] -eq 'MSIUSEREALADMINDETECTION' } | ForEach-Object { $_[1] })
 Add-Result 'the package sets REBOOT=ReallySuppress' (($reboot.Count -eq 1) -and ($reboot[0] -eq 'ReallySuppress')) "REBOOT '$($reboot -join ',')'"
 Add-Result 'the package sets MSIRESTARTMANAGERCONTROL=Disable' (($rmControl.Count -eq 1) -and ($rmControl[0] -eq 'Disable')) "MSIRESTARTMANAGERCONTROL '$($rmControl -join ',')'"
+# AdminUser, which the refusal of a repair reads, must come from the user's real rights.
+Add-Result 'the package sets MSIUSEREALADMINDETECTION=1' (($realAdmin.Count -eq 1) -and ($realAdmin[0] -eq '1')) "MSIUSEREALADMINDETECTION '$($realAdmin -join ',')'"
 Add-Result 'one binary: the custom-action DLL' ($tables.Binary.Count -eq 1) "binaries: $(@($tables.Binary | ForEach-Object { $_[0] }) -join ',')"
 $uc = @($tables.Upgrade | Where-Object { $_[0] -eq '{76F2E93A-9198-4EF6-8D6D-3FEF78D0D4DB}' })
 Add-Result 'upgrade table uses the design upgrade code' ($uc.Count -ge 1) "rows for the upgrade code: $($uc.Count) of $($tables.Upgrade.Count)"
@@ -771,6 +824,11 @@ $seqStop = Get-SeqNo 'WrenStopTraysRepair'; $seqReg = Get-SeqNo 'WrenRegisterTas
 $placed = ($null -ne $seqRep) -and ($null -ne $seqFiles) -and ($null -ne $seqStop) -and ($null -ne $seqReg) -and ($null -ne $seqStart) -and
     ($seqRep -lt $seqStop) -and ($seqStop -lt $seqFiles) -and ($seqFiles -lt $seqReg) -and ($seqReg -lt $seqStart)
 Add-Result 'repair: stop after RemoveExistingProducts and before InstallFiles, task and start after InstallFiles' $placed "RemoveExistingProducts $seqRep, stop $seqStop, InstallFiles $seqFiles, task $seqReg, start $seqStart"
+# The two actions for a user who is not an administrator come before InstallInitialize, so before
+# any action that runs as SYSTEM; REBOOT is set back before the refusal ends the run.
+$seqNoRestart = Get-SeqNo 'WrenNoRestartWithoutAdministrator'; $seqRefuse = Get-SeqNo 'WrenRefuseRepairWithoutAdministrator'; $seqInit = Get-SeqNo 'InstallInitialize'
+$early = ($null -ne $seqNoRestart) -and ($null -ne $seqRefuse) -and ($null -ne $seqInit) -and ($seqNoRestart -lt $seqRefuse) -and ($seqRefuse -lt $seqInit)
+Add-Result 'no restart and refusal for a user who is not an administrator, both before InstallInitialize' $early "no restart $seqNoRestart, refusal $seqRefuse, InstallInitialize $seqInit"
 # Each Wren action has exactly the condition of its kind of run, so it runs on that kind only:
 # first install and upgrade, repair, or uninstall. A maintenance run (no REINSTALL, no REMOVE) and a
 # downgrade attempt meet none of them.
@@ -778,6 +836,9 @@ $wantCond = @{}
 foreach ($a in $InstallActions) { $wantCond[$a] = $CondInstall }
 foreach ($a in $RepairActions) { $wantCond[$a] = $CondRepair }
 foreach ($a in $UninstallActions) { $wantCond[$a] = $CondUninstall }
+# The two actions for a user who is not an administrator (owner decision of 2026-12-01).
+$wantCond['WrenNoRestartWithoutAdministrator'] = 'NOT AdminUser'
+$wantCond['WrenRefuseRepairWithoutAdministrator'] = "$CondRepair AND NOT AdminUser"
 $condBad = @()
 foreach ($row in @($tables.Sequence | Where-Object { $_[0] -like '*Wren*' })) {
     if (-not $wantCond.ContainsKey($row[0])) { $condBad += "$($row[0]) is not expected in the sequence"; continue }

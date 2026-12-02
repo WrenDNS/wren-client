@@ -55,6 +55,8 @@ following a link and checked for its owner (`crates/wren-msi-ca/src/trays.rs`).
 | `WrenStopTraysRepair` (before `InstallFiles`) | repair | `WrenRepairStartRollback` starts the trays again |
 | `WrenRegisterTaskRepair` (after `InstallFiles`) | repair | `WrenRepairRegisterRollback` registers the task again |
 | `WrenStartTaskRepair` (after `WrenRegisterTaskRepair`) | repair | not fatal, as on an install; `WrenRepairStopRollback` stops the trays if a later step fails |
+| `WrenNoRestartWithoutAdministrator` (immediate, sets `REBOOT=ReallySuppress`, before `CostInitialize`) | any run by a user who is not an administrator | none |
+| `WrenRefuseRepairWithoutAdministrator` (immediate error, before `CostInitialize`) | repair by a user who is not an administrator: the run ends with 1603 | none |
 
 Each rollback action stands before the deferred action it undoes in the sequence, so it is recorded
 when that action fails half way. The shortcut belongs to the program's component and writes no
@@ -80,18 +82,25 @@ the program under a running tray.
 
 The repair registers the task again, since a repair is meant to put back what is broken and the
 task is the one part of the product only a custom action can put back. The folder rule of the
-install applies: a folder `\Wren` that is not the package's fails the repair, which then changes
-nothing. The task is deleted and made again, so its rollback registers it again rather than
-removing it.
+install applies: a folder `\Wren` that is not the package's fails the repair. By then the repair
+has already stopped the trays, and they do not come back: the start (also the start of the
+rollback) runs no task from a folder that is not the package's, and there is no package task to
+start them at the next sign-in either. An administrator must remove that folder and repair again.
+The task is deleted and made again, so its rollback registers it again rather than removing it.
 
 A failed repair rolls back in the reverse order: the trays the repair started are stopped, the task
 is registered again, the installer puts the old files back, and the trays are started again.
 
-The package is per machine, so a repair asks for an administrator. A standard user who starts one
-gets the administrator prompt, and nothing changes until an administrator accepts it. Should a
-policy of the computer let a standard user's repair run without that prompt, the actions do only
-what an administrator's repair does (stop the trays, put back the same task, start it), with the
-same fixed program path.
+A repair asks for an administrator (owner decision of 2026-12-01). On a computer with the current
+Windows updates, a standard user who starts a repair of a per-machine package gets the
+administrator prompt; that is a behaviour of Windows, not of the package, and a policy of the
+computer can switch it off. So the package checks it itself: `WrenRefuseRepairWithoutAdministrator`
+ends a repair by a user for whom `AdminUser` is not set with error 1603, before the costing and
+so before any action that runs as SYSTEM. The package sets `MSIUSEREALADMINDETECTION=1`, so that
+`AdminUser` comes from the user's real rights; without it the installer sets `AdminUser` for every
+user of a per-machine package. `AdminUser` is a private property, which no command line sets. Not
+yet shown on a test machine: that `AdminUser` is unset in a standard user's repair that runs
+without the prompt, and set in an administrator's (check by hand 3).
 
 ### Restarts and the Restart Manager
 
@@ -101,8 +110,18 @@ test machine, with a tray holding `wren.exe`, ended with 1641 and restarted the 
 that still has to replace a file in use now ends with 3010 and the file is replaced at the next
 restart. For a person who starts a repair from Settings or Programs and Features: no restart
 prompt appears and the computer is not restarted; in the rare case that a file stayed in use, the
-repair takes effect at their next restart. A caller who wants a restart can still pass
-`REBOOT=Force`.
+repair takes effect at their next restart. An administrator who wants a restart can still pass
+`REBOOT=Force`. For any other user `WrenNoRestartWithoutAdministrator` sets `REBOOT` back to
+`ReallySuppress` after the command line, on every kind of run, so such a user cannot make this
+package restart the computer.
+
+3010 means "not yet applied": the old `wren.exe` stays on disk, and the task starts it in every
+session, until the computer restarts. A deployment must treat 3010 so. A standard user can cause
+it on purpose, by holding `C:\Program Files\Wren\wren.exe` open (users may read it) or by starting
+it again right after the stop. A run with the normal window then shows no restart prompt, only
+success. Whether a run with a window should show the installer's restart prompt in that case
+(`REBOOT=ReallySuppress` only for a silent run) is open for the owner; so is whether the stop should
+disable `\Wren\Tray` until the start, so that the logon trigger cannot bring a tray back in between.
 
 The package sets `MSIRESTARTMANAGERCONTROL=Disable`. Its own step stops the trays with the stop
 event; in the same test run the Restart Manager reported the trays as shut down, but they still
@@ -135,7 +154,8 @@ Each kind of run has its own actions, by their condition: the install-side actio
 `NOT REMOVE AND NOT REINSTALL AND NOT Installed` (first install and upgrade), the repair actions
 `REINSTALL AND Installed AND NOT REMOVE`, the uninstall actions `REMOVE="ALL" AND NOT REINSTALL`.
 A maintenance run of the same product (`msiexec /i` with no property) and a refused downgrade run
-none of them. An existing folder `\Wren` is used only when its owner is an administrator or SYSTEM
+none of them. The two actions for a user who is not an administrator need `NOT AdminUser` (and the
+refusal the repair condition as well); they run nothing as SYSTEM. An existing folder `\Wren` is used only when its owner is an administrator or SYSTEM
 and its descriptor is the one the package gives; otherwise the install or the repair fails.
 
 ## Tests
@@ -154,18 +174,27 @@ has a time limit and its own `/l*v` log; the last 60 lines of a failing log are 
 has a time limit of 25 minutes. The summary lists the failed checks, the skipped checks and the
 notes.
 
-The log of each run must show exactly the Wren actions of its kind: the install actions on the
-install, those and the old release's uninstall actions on the upgrade, none on the maintenance run
-and the downgrade attempt, the repair actions on the repair, the uninstall actions on the
-uninstall. The tables must hold each Wren action with exactly the condition of its kind of run,
+The log of each run must show exactly the Wren actions of its kind, each one exactly once: the
+install actions on the install, those and the old release's uninstall actions on the upgrade, none
+on the maintenance run and the downgrade attempt, the repair actions on the repair, the uninstall
+actions on the uninstall. The log must also show a standard action as run (`InstallInitialize`,
+or `FindRelatedProducts` for the downgrade attempt, which is refused before it), so a missing or
+empty log fails. The tables must hold each Wren action with exactly the condition of its kind of run,
 its type (deferred or rollback, as SYSTEM), its entry point and the fixed program path of its
-setter; each rollback before the action it undoes, each setter before its action, and the repair's
-stop between `RemoveExistingProducts` and `InstallFiles`. The Property table must hold
-`REBOOT=ReallySuppress` and `MSIRESTARTMANAGERCONTROL=Disable`.
+setter; each rollback before the action it undoes, each setter before its action, the repair's
+stop between `RemoveExistingProducts` and `InstallFiles`, and the two actions for a user who is not
+an administrator before `InstallInitialize`. The Property table must hold `REBOOT=ReallySuppress`,
+`MSIRESTARTMANAGERCONTROL=Disable` and `MSIUSEREALADMINDETECTION=1`. The test runs as an
+administrator, so it shows that an administrator's repair is not refused, not that another user's
+is.
 
-The repair is `msiexec /fa` with `REBOOT=ReallySuppress` given as well, so the test machine never
-restarts in the middle of the run. It must end with 0 (3010 fails), its log must have no restart
-line, the program must still match the build's hash, and the task must be there and protected.
+Before the repair the test gives the installed `wren.exe` an old last-write time. The repair is
+`msiexec /fa` with no `REBOOT` on the command line, as a repair from Settings: it relies on the
+package's own value. It must end with 0 (3010 fails), its log must have no restart line and one
+`register: done` line (one `start: done` line too when a user is signed in), the program must match
+the build's hash and no longer have the old time (so the repair copied it), and the task must be
+there and protected. Should the package's value not work, the throwaway machine restarts during
+the repair and the run ends without a summary.
 
 One exception on the shortcut: Windows 11 gives the accounts made during its first setup an
 inherited DELETE and DELETE_CHILD right on the all-users Start Menu Programs folder; the MSI does not
@@ -198,9 +227,13 @@ standard user is signed in during the run:
 
 1. Sign in as the standard user: the tray starts from the `\Wren\Tray` task.
 2. As the standard user, try to delete or change a file in `C:\Program Files\Wren`: it is refused.
-3. As the standard user, start a repair of Wren (Programs and Features, or `msiexec /fa`): it
-   asks for an administrator; refuse the prompt, and the installed files, the task and the
-   running tray stay as they are.
+3. As the standard user, start a repair of Wren (Programs and Features, or `msiexec /fa` with
+   `/l*v`): it asks for an administrator; refuse the prompt, and the installed files, the task and
+   the running tray stay as they are. Then, only on a throwaway test machine, switch the repair
+   prompt off by policy (for example `DisableLUAInRepair=1`) and run
+   `msiexec /fa {product code} /qn REBOOT=Force /l*v` as the standard user: it must end with 1603
+   and the log must show `WrenRefuseRepairWithoutAdministrator` as run, no `WrenStopTraysRepair`,
+   no restart, and the property `AdminUser` unset. Keep both logs.
 4. Sign in as the standard user, then uninstall as an administrator: the uninstall stops that
    user's tray.
 5. Sign in as the standard user, then repair as an administrator from Programs and Features (with

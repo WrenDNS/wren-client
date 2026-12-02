@@ -417,13 +417,17 @@ pub fn register(data: &str) -> Result<(), Failure> {
 
 /// Runs `\Wren\Tray` once, so a tray starts in each signed-in session (design 7.1, V27). The
 /// action is not fatal to the install: the installer ignores its result, and the log keeps the line
-/// and the code of a failure.
+/// and the code of a failure. A folder `\Wren` that is not this program's (see [`is_ours`]) fails
+/// the action, so no task in a folder a standard user may own is ever run.
 pub fn start(data: &str) -> Result<(), Failure> {
     checked_program(data)?;
     let path = OwnedBstr::new(TASK)?;
     let _com = ComApartment::enter()?;
     let service = service()?;
     let folder = get_folder(&service, &format!("\\{FOLDER}"))?.ok_or(Failure::at(line!(), 0))?;
+    if !is_ours(&folder)? {
+        return Err(Failure::at(line!(), 0));
+    }
     let mut task: *mut c_void = std::ptr::null_mut();
     // SAFETY: slot 13 of ITaskFolder is GetTask; the BSTR and out pointer are valid.
     let get_task: GetTaskFn =
