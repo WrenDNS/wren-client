@@ -1,0 +1,245 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Reproducible builds (design 8.3 and 8.4, build step 10). Every release program is built twice on
+# separate runners, variant a and variant b, and the two results are compared byte by byte. Variant
+# b uses other folders (a longer checkout path, a longer target path, a fresh cargo home), so a
+# build-machine path that leaks into a program shows up as a difference. The SBOM files are made
+# twice and compared the same way. The compare job fails when any pair differs.
+# Everything that this workflow uploads is unsigned test output. It is not a release.
+# The scripts do the work: packaging/repro/build-programs.sh, packaging/linux/build.sh,
+# packaging/repro/make-sbom.sh, packaging/repro/compare.sh and packaging/repro/scan-paths.sh.
+# No secret is used. No value from the event (branch name, title) goes into a run block.
+name: Reproducible builds
+
+on:
+  push:
+    branches:
+      - p0-build
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reproducible-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.system }} (${{ matrix.variant }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [linux-x86_64, windows-x86_64, macos-universal]
+        variant: [a, b]
+        include:
+          - system: linux-x86_64
+            os: ubuntu-24.04
+          - system: windows-x86_64
+            os: windows-2025
+          - system: macos-universal
+            os: macos-15
+          - variant: a
+            src: a
+          - variant: b
+            src: b/a-longer-folder/wren-client
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.src }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          path: ${{ matrix.src }}
+          persist-credentials: false
+
+      # Variant b differs from variant a in the target path and the cargo home, on every system.
+      # On Windows and macOS it also differs in the checkout path (the matrix does that).
+      # The rustup proxies of the image stay on PATH, so only CARGO_HOME moves.
+      - name: Paths of this variant
+        run: |
+          case "${{ matrix.system }}-${{ matrix.variant }}" in
+            linux-x86_64-a)
+              echo "WREN_PKG_TARGET_VOLUME=wren-target-a" >> "$GITHUB_ENV"
+              ;;
+            linux-x86_64-b)
+              echo "WREN_PKG_TARGET_VOLUME=wren-target-b" >> "$GITHUB_ENV"
+              echo "WREN_PKG_INNER_TARGET=/wren-target-of-variant-b" >> "$GITHUB_ENV"
+              echo "WREN_PKG_INNER_CARGO_HOME=/opt/cargo-home-b" >> "$GITHUB_ENV"
+              ;;
+            *-a)
+              echo "CARGO_TARGET_DIR=$RUNNER_TEMP/t" >> "$GITHUB_ENV"
+              ;;
+            *-b)
+              echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target-of-variant-b" >> "$GITHUB_ENV"
+              echo "CARGO_HOME=$RUNNER_TEMP/cargo-home-b" >> "$GITHUB_ENV"
+              ;;
+          esac
+
+      # GITHUB_ENV takes effect from the next step only, so this step exports the value too.
+      # Xcode 26.3 is the newest one on the macos-15 image. The test Mac runs a newer macOS, and
+      # Xcode 16.4 does not run there.
+      - name: Select Xcode
+        if: matrix.system == 'macos-universal'
+        run: |
+          export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          test -d "$DEVELOPER_DIR" && xcrun --show-sdk-version
+
+      # The Maintainer value is a literal on purpose. It is not a repository variable until the
+      # release step decides it.
+      - name: Build the programs and packages
+        run: |
+          if [ "${{ matrix.system }}" = linux-x86_64 ]; then
+            WREN_PKG_OUT="$RUNNER_TEMP/out" WREN_PKG_MAINTAINER='Wren test build <noreply@example.invalid>' bash packaging/linux/build.sh 0.0.0
+          else
+            sh packaging/repro/build-programs.sh "${{ matrix.system }}" "$RUNNER_TEMP/out"
+          fi
+
+      # runner.txt and NOT-A-RELEASE.txt are not byte-compared. runner.txt shows which image
+      # produced the build, so a difference caused by an image update is easy to see.
+      - name: Record the runner
+        run: |
+          {
+            echo "ImageOS=${ImageOS:-}"
+            echo "ImageVersion=${ImageVersion:-}"
+            echo "RUNNER_OS=${RUNNER_OS:-}"
+            echo "RUNNER_ARCH=${RUNNER_ARCH:-}"
+          } > "$RUNNER_TEMP/out/runner.txt"
+          if [ "${{ matrix.system }}" = linux-x86_64 ]; then
+            . packaging/linux/images.env
+            for img in "$RUST_IMAGE" "$UBUNTU_IMAGE" "$FEDORA_IMAGE"; do
+              docker image inspect --format '{{index .RepoDigests 0}}' "$img" >> "$RUNNER_TEMP/out/runner.txt" 2>&1 || echo "(no digest for $img)" >> "$RUNNER_TEMP/out/runner.txt"
+            done
+          fi
+          echo "Unsigned CI test output of the reproducible-build check. Not a release. Do not install." > "$RUNNER_TEMP/out/NOT-A-RELEASE.txt"
+
+      - name: Keep the build output
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-test-build-${{ matrix.system }}-${{ matrix.variant }}
+          path: ${{ runner.temp }}/out
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+      # The hash files live longer than the programs: variant a keeps them for 90 days.
+      - name: Keep the hash files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hashes-${{ matrix.system }}-${{ matrix.variant }}
+          path: |
+            ${{ runner.temp }}/out/SHA256SUMS
+            ${{ runner.temp }}/out/**/SHA256SUMS
+            ${{ runner.temp }}/out/**/build-info.txt
+            ${{ runner.temp }}/out/runner.txt
+          retention-days: ${{ matrix.variant == 'a' && 90 || 14 }}
+          if-no-files-found: error
+          overwrite: true
+
+  sbom:
+    name: SBOM (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [a, b]
+        include:
+          - variant: a
+            src: a
+          - variant: b
+            src: b/a-longer-folder/wren-client
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.src }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          path: ${{ matrix.src }}
+          persist-credentials: false
+
+      - name: Fresh cargo home for variant b
+        if: matrix.variant == 'b'
+        run: echo "CARGO_HOME=$RUNNER_TEMP/cargo-home-b" >> "$GITHUB_ENV"
+
+      - name: Make the SBOM files
+        run: sh packaging/repro/make-sbom.sh "$RUNNER_TEMP/sbom"
+
+      - name: Keep the SBOM files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ matrix.variant }}
+          path: ${{ runner.temp }}/sbom
+          retention-days: ${{ matrix.variant == 'a' && 90 || 14 }}
+          if-no-files-found: error
+          overwrite: true
+
+  # This job runs even when a build job fails (always). GitHub counts a skipped job as passing for
+  # a required check, so the first step checks the results itself.
+  compare:
+    name: Compare the two builds
+    needs: [build, sbom]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check that the build and SBOM jobs succeeded
+        run: |
+          test "${{ needs.build.result }}" = success && test "${{ needs.sbom.result }}" = success || { echo "::error::a build or SBOM job did not succeed"; exit 1; }
+
+      - name: Check out the repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Download the build output
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: unsigned-test-build-*
+          path: ${{ runner.temp }}/art
+
+      - name: Download the SBOM files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sbom-*
+          path: ${{ runner.temp }}/art
+
+      # A missing or extra artifact must fail here, not pass as a smaller comparison.
+      - name: Check the artifact names
+        run: |
+          expected=$(printf '%s\n' sbom-a sbom-b \
+            unsigned-test-build-linux-x86_64-a unsigned-test-build-linux-x86_64-b \
+            unsigned-test-build-macos-universal-a unsigned-test-build-macos-universal-b \
+            unsigned-test-build-windows-x86_64-a unsigned-test-build-windows-x86_64-b | LC_ALL=C sort)
+          found=$(ls "$RUNNER_TEMP/art" | LC_ALL=C sort)
+          if [ "$found" != "$expected" ]; then
+            echo "::error::the downloaded artifacts are not the expected 8"
+            echo "found:"
+            echo "$found"
+            exit 1
+          fi
+
+      - name: Compare variant a with variant b
+        run: |
+          fail=0
+          for s in linux-x86_64 windows-x86_64 macos-universal; do
+            sh packaging/repro/compare.sh "$s" "$RUNNER_TEMP/art/unsigned-test-build-$s-a" "$RUNNER_TEMP/art/unsigned-test-build-$s-b" || fail=1
+          done
+          sh packaging/repro/compare.sh sbom "$RUNNER_TEMP/art/sbom-a" "$RUNNER_TEMP/art/sbom-b" || fail=1
+          exit $fail
+
+      # A second scan, from this fresh checkout. It runs no cargo and no third-party code, so a
+      # build script cannot have changed the scanner. The packages are scanned unpacked, inside
+      # their containers, so they are left out here.
+      - name: Scan the files again for build-machine paths
+        run: |
+          find "$RUNNER_TEMP/art" -type f ! -name build-info.txt ! -name runner.txt ! -name SHA256SUMS ! -name '*.deb' ! -name '*.rpm' -exec sh packaging/repro/scan-paths.sh /dev/null {} +

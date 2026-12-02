@@ -23,6 +23,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Tests of the reproducible-build scripts
+        shell: bash
+        run: sh packaging/repro/test/run-tests.sh
+
       # The toolchain is the one pinned in rust-toolchain.toml; rustup installs it on first use.
       - name: Check formatting
         run: cargo fmt --all -- --check
