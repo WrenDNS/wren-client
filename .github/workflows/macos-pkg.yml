@@ -3,8 +3,11 @@
 # universal program, then five packages on a hosted macOS runner, and runs the content tests on
 # them. The five are the package of this commit, and four test packages: A (the version of the test
 # A), a second build of A (same version, same source date), A1 (the second number set of A, which
-# must replace A) and B (an upgrade). Every package is built from the same program. Nothing here
-# signs, notarises or publishes. The install tests do not run here (design 11.3): they need a
+# must replace A) and B (an upgrade). Every package is built from the same program. The only
+# signature here is an ad-hoc one (identity "-", no certificate, no credential: design 8.4 still
+# holds); nothing here notarises or publishes. packaging/macos/sign.sh adhoc signs four of the
+# packages through the same code as the real signing, and its tests run against stubs. The install
+# tests do not run here (design 11.3): they need a
 # disposable test machine, not a hosted runner.
 name: macOS package
 
@@ -14,6 +17,7 @@ on:
     branches:
       - p0-macos-pkg
       - p0-build
+      - p0-macos-sign
 
 permissions:
   contents: read
@@ -126,6 +130,69 @@ jobs:
             --pkg-same "$pkg/a-again/wren-$WREN_PKG_VERSION_A.unsigned.pkg"
           content a-next --pkg "$pkg/a/wren-$WREN_PKG_VERSION_A.unsigned.pkg" --version "$WREN_PKG_VERSION_A" --programs "$programs" \
             --pkg-next "$pkg/a1/wren-$WREN_PKG_VERSION_A1.unsigned.pkg" --version-next "$WREN_PKG_VERSION_A1"
+
+      # The ad-hoc signing (design 8.1 and step 11, without a token): sign.sh adhoc signs the program
+      # and the bundle with the identity "-", and builds the package from the signed files, through the
+      # same code as the real signing. Each result goes into its own folder. A second signing of A
+      # shows that the ad-hoc result is reproducible.
+      - name: Sign the packages ad-hoc
+        run: |
+          adhoc() {
+            WREN_SIGN_OUT="$RUNNER_TEMP/pkg/$1" packaging/macos/sign.sh adhoc --pkg "$RUNNER_TEMP/pkg/$2/wren-$3.unsigned.pkg" \
+              --version "$3" --ci-sums "$RUNNER_TEMP/programs/SHA256SUMS"
+          }
+          adhoc run-adhoc run "$WREN_PKG_VERSION"
+          adhoc a-adhoc a "$WREN_PKG_VERSION_A"
+          adhoc a-adhoc-again a "$WREN_PKG_VERSION_A"
+          adhoc a1-adhoc a1 "$WREN_PKG_VERSION_A1"
+
+      # The content tests of the ad-hoc packages, each with the unsigned package it was made from, then
+      # the comparisons of the signed A with its second signing and with A1. Each run must end with no
+      # failed and no skipped check.
+      - name: Content tests of the ad-hoc packages
+        run: |
+          content() {
+            local name=$1
+            shift
+            local log="$RUNNER_TEMP/pkg/content-$name.txt"
+            if sh packaging/macos/test/run-tests.sh content "$@" >"$log" 2>&1; then
+              cat "$log"
+            else
+              local rc=$?
+              cat "$log"
+              exit "$rc"
+            fi
+            grep -q '^checks [0-9]*, failed 0, skipped 0, notes ' "$log" || { echo "content $name: not every check ran"; exit 1; }
+          }
+          pkg="$RUNNER_TEMP/pkg"
+          programs="$RUNNER_TEMP/programs"
+          content run-adhoc --signature adhoc --pkg "$pkg/run-adhoc/wren-$WREN_PKG_VERSION.adhoc.pkg" --version "$WREN_PKG_VERSION" --programs "$programs" \
+            --pkg-unsigned "$pkg/run/wren-$WREN_PKG_VERSION.unsigned.pkg"
+          content a-adhoc --signature adhoc --pkg "$pkg/a-adhoc/wren-$WREN_PKG_VERSION_A.adhoc.pkg" --version "$WREN_PKG_VERSION_A" --programs "$programs" \
+            --pkg-unsigned "$pkg/a/wren-$WREN_PKG_VERSION_A.unsigned.pkg"
+          content a-adhoc-again --signature adhoc --pkg "$pkg/a-adhoc-again/wren-$WREN_PKG_VERSION_A.adhoc.pkg" --version "$WREN_PKG_VERSION_A" --programs "$programs" \
+            --pkg-unsigned "$pkg/a/wren-$WREN_PKG_VERSION_A.unsigned.pkg"
+          content a1-adhoc --signature adhoc --pkg "$pkg/a1-adhoc/wren-$WREN_PKG_VERSION_A1.adhoc.pkg" --version "$WREN_PKG_VERSION_A1" --programs "$programs" \
+            --pkg-unsigned "$pkg/a1/wren-$WREN_PKG_VERSION_A1.unsigned.pkg"
+          content a-adhoc-same --signature adhoc --pkg "$pkg/a-adhoc/wren-$WREN_PKG_VERSION_A.adhoc.pkg" --version "$WREN_PKG_VERSION_A" --programs "$programs" \
+            --pkg-same "$pkg/a-adhoc-again/wren-$WREN_PKG_VERSION_A.adhoc.pkg"
+          content a-adhoc-next --signature adhoc --pkg "$pkg/a-adhoc/wren-$WREN_PKG_VERSION_A.adhoc.pkg" --version "$WREN_PKG_VERSION_A" --programs "$programs" \
+            --pkg-next "$pkg/a1-adhoc/wren-$WREN_PKG_VERSION_A1.adhoc.pkg" --version-next "$WREN_PKG_VERSION_A1"
+
+      # sign.sh against stubs (no token, no certificate, no network): the call order, the options of
+      # each call, the summary and the failure cases. It uses the unsigned package of this commit.
+      - name: Tests of sign.sh with stubs
+        run: |
+          log="$RUNNER_TEMP/pkg/sign-tests.txt"
+          if sh packaging/macos/test/sign-tests.sh --pkg "$RUNNER_TEMP/pkg/run/wren-$WREN_PKG_VERSION.unsigned.pkg" \
+            --version "$WREN_PKG_VERSION" --programs "$RUNNER_TEMP/programs" >"$log" 2>&1; then
+            cat "$log"
+          else
+            rc=$?
+            cat "$log"
+            exit "$rc"
+          fi
+          grep -q '^checks [0-9]*, failed 0, skipped 0, notes ' "$log" || { echo "sign-tests: not every check ran"; exit 1; }
 
       # The records of the build, kept with the packages: the hashes of the programs, the build
       # record of the program build, and the hash of the universal program itself.
