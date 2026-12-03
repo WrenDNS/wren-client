@@ -511,27 +511,16 @@ verify_app() {
   rec "$OUTTXT"
 }
 
-# The strip of a signature, to prove the signing changed only the signature: slice_proof SIGNED_PROG UNSIGNED_PROG.
-mask_linkedit() {
-  otool -l "$1" | awk '
-    NR == 1 { next }
-    /segname __LINKEDIT/ { seg = 1 }
-    seg && $1 == "vmsize" { print "vmsize (masked)"; seg = 0; next }
-    { print }'
-}
+# Proof that signing changed only the signature, slice by slice: slice_proof SIGNED_PROG UNSIGNED_PROG.
+# The comparison is slice_signature_only of lib-pkg.sh (it reads the Mach-O structure and does not
+# use codesign --remove-signature, whose result depends on the codesign version).
 slice_proof() {
   for _sp_a in arm64 x86_64; do
     lipo -thin "$_sp_a" "$1" -output "$WORK/sp-s-$_sp_a" || $ERRFN "lipo -thin failed on the signed program"
     lipo -thin "$_sp_a" "$2" -output "$WORK/sp-u-$_sp_a" || $ERRFN "lipo -thin failed on the unsigned program"
-    "$CODESIGN" --remove-signature "$WORK/sp-s-$_sp_a" >/dev/null 2>&1 || $ERRFN "codesign --remove-signature failed on the signed $_sp_a slice"
-    "$CODESIGN" --remove-signature "$WORK/sp-u-$_sp_a" >/dev/null 2>&1 || $ERRFN "codesign --remove-signature failed on the unsigned $_sp_a slice"
+    slice_signature_only "$WORK/sp-s-$_sp_a" "$WORK/sp-u-$_sp_a" "$WORK" || $ERRFN "the signed $_sp_a slice differs from the unsigned one beyond its signature: $PKG_ERR"
   done
-  cmp -s "$WORK/sp-s-arm64" "$WORK/sp-u-arm64" || $ERRFN "the signed arm64 slice differs from the unsigned one beyond its signature"
-  [ "$(wc -c <"$WORK/sp-s-x86_64" | tr -d ' ')" = "$(wc -c <"$WORK/sp-u-x86_64" | tr -d ' ')" ] || $ERRFN "the x86_64 slices differ in size after removing the signature"
-  mask_linkedit "$WORK/sp-s-x86_64" >"$WORK/sp-s.l"
-  mask_linkedit "$WORK/sp-u-x86_64" >"$WORK/sp-u.l"
-  cmp -s "$WORK/sp-s.l" "$WORK/sp-u.l" || $ERRFN "the x86_64 slices differ beyond the __LINKEDIT size"
-  rm -f "$WORK"/sp-*
+  rm -f "$WORK"/sp-* "$WORK"/lc-? "$WORK"/h-? "$WORK"/b-?
 }
 
 # pkg_sig_check FILE: the checks of the package signature (S8). Sets SIGTXT.

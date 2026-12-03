@@ -129,3 +129,113 @@ pkg_bom_list() {
       print mode " " $2 ":" $3 " " $NF
     }'
 }
+
+# --------------------------------------------------------------------------------------------
+# Signing changed only the signature (design 8.3): used by sign.sh (S3) and the content test C10.
+# --------------------------------------------------------------------------------------------
+# The check does not call "codesign --remove-signature": what that command leaves behind depends on
+# the version of codesign and on whether the linker had already signed the slice (a linker-signed
+# arm64 slice, an unsigned x86_64 slice). It reads the Mach-O structure with otool instead.
+#
+# Layout of a thin 64-bit slice: header (32 bytes; ncmds at 16, sizeofcmds at 20), load commands,
+# zero padding, sections, then __LINKEDIT, whose last bytes are the code signature blob, which
+# LC_CODE_SIGNATURE points to. Signing adds the command (16 bytes) or, for a linker-signed slice,
+# replaces the blob in place, and then moves the signature and sets the __LINKEDIT filesize and
+# vmsize to match.
+
+# macho_facts FILE: prints "ncmds sizeofcmds sigoff sigsize linkedit_fileoff linkedit_filesize size",
+# with sigoff and sigsize 0 when there is no LC_CODE_SIGNATURE. Prints nothing when FILE is not a
+# thin 64-bit Mach-O with a __LINKEDIT segment.
+macho_facts() {
+  { otool -h "$1" 2>/dev/null; otool -l "$1" 2>/dev/null; } | awk -v size="$(wc -c <"$1" | tr -d ' ')" '
+    $1 == "0xfeedfacf" { ncmds = $6; sizeofcmds = $7; magic = 1; next }
+    /^Load command/ { lc = ""; next }
+    $1 == "cmd" { lc = $2; next }
+    lc == "LC_CODE_SIGNATURE" && $1 == "dataoff" { so = $2 }
+    lc == "LC_CODE_SIGNATURE" && $1 == "datasize" { sz = $2 }
+    $1 == "segname" { seg = $2 }
+    seg == "__LINKEDIT" && $1 == "fileoff" { lo = $2 }
+    seg == "__LINKEDIT" && $1 == "filesize" { ls = $2; have = 1 }
+    END { if (magic && have) print ncmds, sizeofcmds, so + 0, sz + 0, lo, ls, size }'
+}
+
+# macho_commands FILE: the load commands as text, without the signature command and without the two
+# __LINKEDIT sizes that follow from the signature (filesize, vmsize).
+macho_commands() {
+  otool -l "$1" | awk '
+    NR == 1 { next }
+    /^Load command/ { skip = 0; next }
+    $1 == "cmd" && $2 == "LC_CODE_SIGNATURE" { skip = 1 }
+    skip { next }
+    $1 == "segname" { seg = $2 }
+    seg == "__LINKEDIT" && ($1 == "vmsize" || $1 == "filesize") { print $1 " (masked)"; next }
+    { print }'
+}
+
+# bytes_of FILE FROM TO: the bytes FROM (included) to TO (excluded), on standard output.
+bytes_of() {
+  tail -c +$(($2 + 1)) "$1" | head -c $(($3 - $2))
+}
+
+# slice_signature_only SIGNED_THIN UNSIGNED_THIN WORKDIR: returns 0 when the signed slice differs from
+# the unsigned one in the signature only. Otherwise returns 1 and sets PKG_ERR. It holds when:
+#   1. the header differs only in ncmds and sizeofcmds, by +1 and +16 when the unsigned slice had no
+#      signature command, and not at all when it had one (a linker signature);
+#   2. the load commands are equal as text, except the signature command and the __LINKEDIT sizes;
+#   3. every byte after the load commands, up to where the signature starts in each slice, is equal;
+#      what one slice has beyond the other's signature start is zero padding;
+#   4. in both slices the signature, when there is one, ends exactly at the end of __LINKEDIT and of
+#      the file (so nothing hides behind it, and the sizes that were masked are the real ones).
+slice_signature_only() {
+  PKG_ERR=
+  _ss_s=$1 _ss_u=$2 _ss_w=$3
+  _ss_fs=$(macho_facts "$_ss_s")
+  _ss_fu=$(macho_facts "$_ss_u")
+  [ -n "$_ss_fs" ] && [ -n "$_ss_fu" ] || { pkg_fail "a slice is not a thin 64-bit Mach-O with a __LINKEDIT segment"; return 1; }
+  # shellcheck disable=SC2086 # the fields of the facts
+  set -- $_ss_fs $_ss_fu
+  _ss_sn=$1 _ss_sc=$2 _ss_so=$3 _ss_sz=$4 _ss_lo=$5 _ss_ls=$6 _ss_size=$7
+  _ss_un=$8 _ss_uc=$9 _ss_uo=${10} _ss_uz=${11} _ss_ulo=${12} _ss_uls=${13} _ss_usize=${14}
+  [ "$_ss_sz" -gt 0 ] || { pkg_fail "the signed slice has no code signature"; return 1; }
+  [ $((_ss_so + _ss_sz)) -eq "$_ss_size" ] && [ $((_ss_lo + _ss_ls)) -eq "$_ss_size" ] ||
+    { pkg_fail "the signature of the signed slice does not end at the end of __LINKEDIT and of the file"; return 1; }
+  if [ "$_ss_uz" -gt 0 ]; then
+    [ $((_ss_uo + _ss_uz)) -eq "$_ss_usize" ] && [ $((_ss_ulo + _ss_uls)) -eq "$_ss_usize" ] ||
+      { pkg_fail "the linker signature of the unsigned slice does not end at the end of __LINKEDIT and of the file"; return 1; }
+    _ss_eu=$_ss_uo
+    _ss_dn=0
+    _ss_dc=0
+  else
+    [ $((_ss_ulo + _ss_uls)) -eq "$_ss_usize" ] || { pkg_fail "__LINKEDIT of the unsigned slice does not end at the end of the file"; return 1; }
+    _ss_eu=$_ss_usize
+    _ss_dn=1
+    _ss_dc=16
+  fi
+  [ "$_ss_sn" -eq $((_ss_un + _ss_dn)) ] && [ "$_ss_sc" -eq $((_ss_uc + _ss_dc)) ] ||
+    { pkg_fail "the header of the signed slice holds other load command counts than signing explains"; return 1; }
+  macho_commands "$_ss_s" >"$_ss_w/lc-s"
+  macho_commands "$_ss_u" >"$_ss_w/lc-u"
+  cmp -s "$_ss_w/lc-s" "$_ss_w/lc-u" || { pkg_fail "the load commands differ beyond the signature and the __LINKEDIT sizes"; return 1; }
+  # The header without ncmds and sizeofcmds (the offsets are not given to cmp: the cmp of macOS
+  # counts its -n limit from the start of the file when -i skips bytes).
+  { bytes_of "$_ss_s" 0 16; bytes_of "$_ss_s" 24 32; } >"$_ss_w/h-s"
+  { bytes_of "$_ss_u" 0 16; bytes_of "$_ss_u" 24 32; } >"$_ss_w/h-u"
+  cmp -s "$_ss_w/h-s" "$_ss_w/h-u" || { pkg_fail "the Mach-O header differs"; return 1; }
+  # After the load commands (both lengths: the signed slice has the longer list), up to the first
+  # signature start.
+  _ss_from=$((32 + _ss_sc))
+  [ "$_ss_uc" -le "$_ss_sc" ] || _ss_from=$((32 + _ss_uc))
+  _ss_to=$_ss_eu
+  _ss_hi=$_ss_so
+  if [ "$_ss_so" -lt "$_ss_to" ]; then _ss_to=$_ss_so; _ss_hi=$_ss_eu; fi
+  bytes_of "$_ss_s" "$_ss_from" "$_ss_to" >"$_ss_w/b-s"
+  bytes_of "$_ss_u" "$_ss_from" "$_ss_to" >"$_ss_w/b-u"
+  cmp -s "$_ss_w/b-s" "$_ss_w/b-u" || { pkg_fail "the bytes of the slice differ beyond the signature (code, data or __LINKEDIT)"; return 1; }
+  # Between the two signature starts: padding, which must be zero (in the slice that is longer there).
+  if [ "$_ss_hi" -gt "$_ss_to" ]; then
+    if [ "$_ss_so" -ge "$_ss_eu" ]; then _ss_long=$_ss_s; else _ss_long=$_ss_u; fi
+    _ss_nz=$(bytes_of "$_ss_long" "$_ss_to" "$_ss_hi" | tr -d '\000' | wc -c | tr -d ' ')
+    [ "$_ss_nz" -eq 0 ] || { pkg_fail "the padding before the signature is not zero"; return 1; }
+  fi
+  return 0
+}

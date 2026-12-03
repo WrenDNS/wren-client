@@ -99,6 +99,15 @@ if [ "$1" = --sign ]; then
   ident=$2
   if [ "$ident" = - ]; then
     echo "codesign-adhoc|$*" >>"$STUB_LOG"
+    if [ -n "${STUB_FLIP:-}" ]; then
+      # A test: one byte of __TEXT of the named slice is changed before the real signing, so the
+      # signature is valid and only the comparison with the input can find the change.
+      p=$last/Contents/MacOS/wren
+      fo=$(lipo -detailed_info "$p" | awk -v a="$STUB_FLIP" '$1 == "architecture" { f = ($2 == a) } f && $1 == "offset" { print $2; exit }')
+      to=$(otool -arch "$STUB_FLIP" -l "$p" | awk '/sectname __text/ { f = 1 } f && $1 == "offset" { print $2; exit }')
+      b=$(od -An -tu1 -j $((fo + to + 64)) -N 1 "$p" | tr -d ' ')
+      printf "$(printf '\%03o' $(((b + 1) % 256)))" | dd of="$p" bs=1 seek=$((fo + to + 64)) conv=notrunc 2>/dev/null
+    fi
     exec "$REAL" "$@"
   fi
   echo "codesign-id|$*" >>"$STUB_LOG"
@@ -578,6 +587,60 @@ if [ -f "$WORK/out-adhoc/wren-$VERSION.adhoc.pkg" ]; then pass "S07" "ad-hoc: th
 run_sign "verify in its own output folder" WREN_SIGN_OUT=$WORK/out-adhoc -- verify --pkg "$WORK/out-adhoc/wren-$VERSION.adhoc.pkg" --version "$VERSION" --adhoc
 t_rc 0
 t_out "verified: wren-$VERSION.adhoc.pkg (adhoc)"
+
+# --- step S3: the signed program differs from the input in the signature only (design 8.3) ---
+# End to end: one byte of __TEXT of a slice is changed before the (real, valid) ad-hoc signing.
+for s3_a in arm64 x86_64; do
+  run_sign "a changed byte in __TEXT of the $s3_a slice" STUB_FLIP=$s3_a WREN_SIGN_OUT="$WORK/out-s3-$s3_a" -- adhoc --pkg "$IN/$PKGNAME" --version "$VERSION" --ci-sums "$PROGRAMS/SHA256SUMS"
+  t_rc 1
+  t_out "step S3 failed: the signed $s3_a slice differs from the unsigned one beyond its signature"
+done
+# The comparison itself, on the program of the build (a linker-signed arm64 slice and an unsigned
+# x86_64 slice) signed by the real codesign.
+# shellcheck source=packaging/macos/lib-pkg.sh
+. "$MAC/lib-pkg.sh"
+S3D=$WORK/s3
+mkdir -p "$S3D"
+cp "$PROGRAMS/wren" "$S3D/wren"
+if /usr/bin/codesign --force --sign - --options runtime --identifier com.wrendns.wren "$S3D/wren" >/dev/null 2>&1; then
+  s3_flip() { # FILE OFFSET: adds 1 to the byte
+    s3_b=$(od -An -tu1 -j "$2" -N 1 "$1" | tr -d ' ')
+    # shellcheck disable=SC2059 # the format is one octal escape
+    printf "$(printf '\%03o' $(((s3_b + 1) % 256)))" | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
+  }
+  s3_try() { # NAME WANT(0|1) SIGNED UNSIGNED
+    if slice_signature_only "$3" "$4" "$S3D"; then s3_rc=0; else s3_rc=1; fi
+    if [ "$s3_rc" = "$2" ]; then pass "S10" "S3 comparison, $1: ${PKG_ERR:-accepted}"; else fail "S10" "S3 comparison, $1: want $2, got $s3_rc"; fi
+  }
+  for s3_a in arm64 x86_64; do
+    s3_u=$PROGRAMS/thin/aarch64/wren
+    [ "$s3_a" = x86_64 ] && s3_u=$PROGRAMS/thin/x86_64/wren
+    lipo -thin "$s3_a" "$S3D/wren" -output "$S3D/s-$s3_a"
+    s3_try "$s3_a, as signed" 0 "$S3D/s-$s3_a" "$s3_u"
+    s3_text=$(otool -l "$S3D/s-$s3_a" | awk '/sectname __text/ { f = 1 } f && $1 == "offset" { print $2; exit }')
+    s3_le=$(macho_facts "$S3D/s-$s3_a" | cut -d' ' -f5)
+    s3_sig=$(macho_facts "$S3D/s-$s3_a" | cut -d' ' -f3)
+    cp "$S3D/s-$s3_a" "$S3D/x"
+    s3_flip "$S3D/x" $((s3_text + 64))
+    s3_try "$s3_a, a byte of __TEXT" 1 "$S3D/x" "$s3_u"
+    cp "$S3D/s-$s3_a" "$S3D/x"
+    s3_flip "$S3D/x" $((s3_le + 8))
+    s3_try "$s3_a, a byte of __LINKEDIT before the signature" 1 "$S3D/x" "$s3_u"
+    cp "$S3D/s-$s3_a" "$S3D/x"
+    s3_flip "$S3D/x" 42
+    s3_try "$s3_a, a byte of a load command" 1 "$S3D/x" "$s3_u"
+    cp "$S3D/s-$s3_a" "$S3D/x"
+    printf 'x' >>"$S3D/x"
+    s3_try "$s3_a, a byte after the signature" 1 "$S3D/x" "$s3_u"
+    cp "$S3D/s-$s3_a" "$S3D/x"
+    s3_flip "$S3D/x" $((s3_sig - 1))
+    s3_try "$s3_a, the last byte before the signature" 1 "$S3D/x" "$s3_u"
+    if [ "$s3_a" = x86_64 ]; then s3_try "$s3_a, an unsigned slice as the signed one" 1 "$s3_u" "$s3_u"; fi
+  done
+else
+  fail "S10" "the real codesign could not sign a copy of the program"
+fi
+rm -rf "$S3D"
 
 # --- an input that is not the package of this checkout ---
 rm -rf "$WORK/tp" "$WORK/tpd"

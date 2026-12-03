@@ -26,6 +26,8 @@ MAC=$(cd "$HERE/.." && pwd -P)
 ROOT=$(cd "$MAC/../.." && pwd -P)
 # shellcheck source=packaging/macos/test/common.sh
 . "$HERE/common.sh"
+# shellcheck source=packaging/macos/lib-pkg.sh
+. "$MAC/lib-pkg.sh"
 
 LABEL=com.wrendns.wren
 PKGID=com.wrendns.wren.pkg
@@ -663,16 +665,8 @@ minos_of() { # FILE ARCH
     v && $1 == "version" { print $2; v = 0 }'
 }
 
-# The thin slices of the signed program, with the signature removed, against the thin programs of the
-# build: arm64 byte-equal, x86_64 the same size and the same load commands except the __LINKEDIT vmsize.
-mask_linkedit() {
-  otool -l "$1" | awk '
-    NR == 1 { next }
-    /segname __LINKEDIT/ { seg = 1 }
-    seg && $1 == "vmsize" { print "vmsize (masked)"; seg = 0; next }
-    { print }'
-}
-
+# The thin slices of the signed program against the thin programs of the build: signing changed
+# nothing but the signature (slice_signature_only of lib-pkg.sh, the same code as step S3 of sign.sh).
 c10_signed() {
   app=$CP/Payload/Applications/Wren.app
   prog=$app/Contents/MacOS/wren
@@ -708,18 +702,11 @@ c10_signed() {
   for c10_p in arm64:aarch64 x86_64:x86_64; do
     c10_a=${c10_p%%:*}
     c10_d=${c10_p#*:}
-    if lipo -thin "$c10_a" "$prog" -output "$WORK/ts-$c10_a" 2>/dev/null && cp "$PROGRAMS/thin/$c10_d/wren" "$WORK/tu-$c10_a" &&
-      codesign --remove-signature "$WORK/ts-$c10_a" >/dev/null 2>&1 && codesign --remove-signature "$WORK/tu-$c10_a" >/dev/null 2>&1; then
-      if [ "$c10_a" = arm64 ]; then
-        if cmp -s "$WORK/ts-$c10_a" "$WORK/tu-$c10_a"; then pass "C10" "the arm64 slice without its signature equals thin/$c10_d/wren"; else fail "C10" "the arm64 slice differs from thin/$c10_d/wren beyond its signature"; fi
+    if lipo -thin "$c10_a" "$prog" -output "$WORK/ts-$c10_a" 2>/dev/null && cp "$PROGRAMS/thin/$c10_d/wren" "$WORK/tu-$c10_a"; then
+      if slice_signature_only "$WORK/ts-$c10_a" "$WORK/tu-$c10_a" "$WORK"; then
+        pass "C10" "the $c10_a slice differs from thin/$c10_d/wren in the signature only"
       else
-        mask_linkedit "$WORK/ts-$c10_a" >"$WORK/ts.l"
-        mask_linkedit "$WORK/tu-$c10_a" >"$WORK/tu.l"
-        if [ "$(wc -c <"$WORK/ts-$c10_a" | tr -d ' ')" = "$(wc -c <"$WORK/tu-$c10_a" | tr -d ' ')" ] && cmp -s "$WORK/ts.l" "$WORK/tu.l"; then
-          pass "C10" "the $c10_a slice without its signature equals thin/$c10_d/wren except the __LINKEDIT size"
-        else
-          fail "C10" "the $c10_a slice differs from thin/$c10_d/wren beyond the signature and the __LINKEDIT size"
-        fi
+        fail "C10" "the $c10_a slice differs from thin/$c10_d/wren beyond the signature: $PKG_ERR"
       fi
     else
       fail "C10" "the $c10_a slice could not be taken apart"
