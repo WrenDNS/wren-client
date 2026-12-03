@@ -607,7 +607,7 @@ rm -rf "$WORK/tp"
 pkgutil --expand-full "$IN/$PKGNAME" "$WORK/tp" >/dev/null 2>&1
 sed 's|<title>Wren</title>|<title>Other</title>|' "$WORK/tp/Distribution" >"$WORK/tp/Distribution.new"
 mv "$WORK/tp/Distribution.new" "$WORK/tp/Distribution"
-tamper_run "a changed Distribution" "Distribution changed" 1
+tamper_run "a changed Distribution" "step S6 failed" 1
 
 # --- notarize, without the token ---
 mkdir -p "$WORK/nz"
