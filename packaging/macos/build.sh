@@ -37,11 +37,6 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 # shellcheck source=packaging/macos/lib-pkg.sh
 . "$ROOT/packaging/macos/lib-pkg.sh"
 
-# The result of gate E0 (does the package change the owner or mode of /Applications?). 0: the
-# Bom entry of /Applications stays as pkgbuild writes it. 1: fallback (a), the component says
-# overwrite-permissions="false", so the existing folder keeps its owner and mode.
-APPLICATIONS_KEEP_PERMISSIONS=0
-
 die() {
   echo "wren-pkg: $*" >&2
   exit 64

@@ -20,6 +20,13 @@
 # shellcheck disable=SC2034 # read by the callers
 PKG_ERR=
 
+# The result of gate E0 (does the package change the owner or mode of /Applications?). 0: the
+# Bom entry of /Applications stays as pkgbuild writes it. 1: fallback (a), the component says
+# overwrite-permissions="false", so the existing folder keeps its owner and mode. build.sh builds
+# with it, and sign.sh refuses an input that disagrees.
+# shellcheck disable=SC2034 # read by the callers
+APPLICATIONS_KEEP_PERMISSIONS=0
+
 pkg_fail() {
   PKG_ERR=$1
   return 1

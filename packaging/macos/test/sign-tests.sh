@@ -165,10 +165,12 @@ EOF
 cat >"$BIN/productsign" <<'EOF'
 #!/bin/sh
 echo "productsign|$*" >>"$STUB_LOG"
-if [ "${STUB_PRODUCTSIGN:-}" = fail ]; then echo "productsign: error: could not sign" >&2; exit 1; fi
 n=$#
 out=$(eval "echo \${$n}")
 in=$(eval "echo \${$((n - 1))}")
+if [ "${STUB_PRODUCTSIGN:-}" = fail ]; then echo "productsign: error: could not sign" >&2; exit 1; fi
+if [ "${STUB_PRODUCTSIGN:-}" = partial ]; then echo "partial" >"$out"; echo "productsign: error: could not sign" >&2; exit 1; fi
+if [ "${STUB_PRODUCTSIGN:-}" = digits ]; then echo "productsign: error: cannot write /tmp/tmp.4017403xyz" >&2; exit 1; fi
 cp "$in" "$out"
 EOF
 
@@ -192,7 +194,7 @@ cat >"$BIN/checksig" <<'EOF'
 last=; for a in "$@"; do last=$a; done
 echo "checksig|$*" >>"$STUB_LOG"
 case $last in
-  *.unsigned.pkg)
+  *.unsigned.pkg | *.adhoc.pkg)
     echo "Package \"$(basename "$last")\":"
     echo "   Status: no signature"
     exit 1 ;;
@@ -258,11 +260,17 @@ case $tool in
         echo '{"history":[]}' ;;
       submit)
         shasum -a 256 "$3" | cut -d' ' -f1 >"$STUB_DIR/submitted.sha"
+        [ "${STUB_NOTARY:-}" = noisy ] && echo "Warning: a progress line on standard error" >&2
         echo "{\"id\":\"$id\",\"message\":\"Successfully uploaded file\"}" ;;
-      wait) echo "{\"id\":\"$3\",\"status\":\"Accepted\"}" ;;
+      wait)
+        [ "${STUB_NOTARY:-}" = noisy ] && echo "Warning: a progress line on standard error" >&2
+        if [ "${STUB_NOTARY:-}" = waitfail ]; then echo "Error: the network connection was lost" >&2; exit 1; fi
+        echo "{\"id\":\"$3\",\"status\":\"Accepted\"}" ;;
       info)
         st=Accepted
         [ "${STUB_NOTARY:-}" = invalid ] && st=Invalid
+        [ "${STUB_NOTARY:-}" = waitfail ] && st="In Progress"
+        [ "${STUB_NOTARY:-}" = noisy ] && echo "Warning: a progress line on standard error" >&2
         echo "{\"id\":\"$3\",\"status\":\"$st\"}" ;;
       log)
         st=Accepted
@@ -270,7 +278,7 @@ case $tool in
         sha=${STUB_SHA:-}
         [ -z "$sha" ] && sha=$(cat "$STUB_DIR/submitted.sha")
         if [ "$st" = Invalid ]; then
-          echo "{\"jobId\":\"$3\",\"status\":\"Invalid\",\"sha256\":\"$sha\",\"issues\":[{\"severity\":\"error\",\"message\":\"test issue\"}]}" >"$4"
+          echo "{\"jobId\":\"$3\",\"status\":\"Invalid\",\"sha256\":\"$sha\",\"issues\":[{\"severity\":\"error\",\"code\":null,\"message\":\"test issue\"}]}" >"$4"
         else
           echo "{\"jobId\":\"$3\",\"status\":\"Accepted\",\"sha256\":\"$sha\",\"issues\":null}" >"$4"
         fi ;;
@@ -416,6 +424,7 @@ run_sign "wrong installer pin" WREN_SIGN_INSTALLER_CERT_SHA256="$(printf 'x' | s
 t_rc 1
 t_out "not the pinned one"
 t_nolog '^notary-submit\|'
+t_noout "$WORK/out-pin3/wren-$VERSION.not-notarised.pkg"
 
 # --- failure cases ---
 run_sign "codesign errSecInternalComponent" STUB_CODESIGN=errint WREN_SIGN_OUT=$WORK/out-f1 -- developer-id $ARGS
@@ -433,10 +442,17 @@ t_nolog '^productsign\|'
 run_sign "productsign fails" STUB_PRODUCTSIGN=fail WREN_SIGN_OUT=$WORK/out-f3 -- developer-id $ARGS
 t_rc 1
 t_nolog '^notary-(submit|wait|info|log)\|'
+run_sign "productsign leaves a partial file" STUB_PRODUCTSIGN=partial WREN_SIGN_OUT=$WORK/out-f3b -- developer-id $ARGS
+t_rc 1
+t_noout "$WORK/out-f3b"
+run_sign "productsign fails with 401 in a path" STUB_PRODUCTSIGN=digits WREN_SIGN_OUT=$WORK/out-f3c -- developer-id $ARGS
+t_rc 1
+if grep -q "refused or revoked" "$RUNOUT"; then fail "S05" "digits 401 in a path were taken for a refused key"; else pass "S05" "digits 401 in a path are not a refused key"; fi
 run_sign "notary status Invalid" STUB_NOTARY=invalid WREN_SIGN_OUT=$WORK/out-f4 -- developer-id $ARGS
 t_rc 1
 t_out "Invalid"
 t_out "test issue"
+t_out "issues: see $WORK/out-f4/notary-log.json"
 t_log "notary-log|"
 t_nolog '^staple-staple\|'
 if [ -f "$WORK/out-f4/wren-$VERSION.not-notarised.pkg" ]; then pass "S05" "Invalid: the package is kept"; else fail "S05" "Invalid: the package was not kept"; fi
@@ -467,6 +483,15 @@ run_sign "notary credentials refused" STUB_NOTARY=refused WREN_SIGN_OUT=$WORK/ou
 t_rc 64
 t_out "refused"
 t_nolog '^codesign-id\|'
+
+run_sign "notary writes to standard error" STUB_NOTARY=noisy WREN_SIGN_OUT=$WORK/out-f10 -- developer-id $ARGS
+t_rc 0
+t_out "SIGNED AND NOTARISED: wren-$VERSION.pkg"
+run_sign "notary wait fails, still in progress" STUB_NOTARY=waitfail WREN_SIGN_OUT=$WORK/out-f11 -- developer-id $ARGS
+t_rc 1
+t_out "Resume without the token: sign.sh notarize --pkg $WORK/out-f11/wren-$VERSION.not-notarised.pkg --version $VERSION --submission-id 11111111-2222-3333-4444-555555555555"
+t_nolog '^notary-log\|'
+t_nolog '^staple-staple\|'
 
 # --- plan only ---
 run_sign "plan only" WREN_SIGN_OUT=$WORK/out-plan -- developer-id $ARGS --plan-only
@@ -548,6 +573,40 @@ t_rc 0
 t_out "AD-HOC: not a release (design 8.1)"
 t_nolog '^(codesign-id|productsign|notary-|staple-|spctl-|security)'
 if [ -f "$WORK/out-adhoc/wren-$VERSION.adhoc.pkg" ]; then pass "S07" "ad-hoc: the package is written"; else fail "S07" "ad-hoc: no wren-$VERSION.adhoc.pkg"; fi
+
+# --- verify in the folder of the result (the folder is not empty) ---
+run_sign "verify in its own output folder" WREN_SIGN_OUT=$WORK/out-adhoc -- verify --pkg "$WORK/out-adhoc/wren-$VERSION.adhoc.pkg" --version "$VERSION" --adhoc
+t_rc 0
+t_out "verified: wren-$VERSION.adhoc.pkg (adhoc)"
+
+# --- an input that is not the package of this checkout ---
+rm -rf "$WORK/tp" "$WORK/tpd"
+mkdir -p "$WORK/tpd"
+tamper_run() { # NAME WANT_TEXT WANT_RC: flatten $WORK/tp, give it its own SHA256SUMS, run ad-hoc
+  rm -f "$WORK/tpd/$PKGNAME"
+  if pkgutil --flatten-full "$WORK/tp" "$WORK/tpd/$PKGNAME" >/dev/null 2>&1; then
+    printf '%s  %s\n' "$(hash_of "$WORK/tpd/$PKGNAME")" "$PKGNAME" >"$WORK/tpd/SHA256SUMS"
+    run_sign "$1" WREN_SIGN_OUT="$WORK/out-tp-$OUTN" -- adhoc --pkg "$WORK/tpd/$PKGNAME" --version "$VERSION"
+    t_rc "$3"
+    t_out "$2"
+  else
+    skip "S09" "pkgutil --flatten-full is not available here: $1 is not tried"
+  fi
+}
+pkgutil --expand-full "$IN/$PKGNAME" "$WORK/tp" >/dev/null 2>&1
+echo '# changed' >>"$WORK/tp/wren-component.pkg/Scripts/postinstall"
+tamper_run "a changed postinstall" "differs from this checkout's own build" 64
+t_nolog '^codesign'
+rm -rf "$WORK/tp"
+pkgutil --expand-full "$IN/$PKGNAME" "$WORK/tp" >/dev/null 2>&1
+ln -s /etc/hosts "$WORK/tp/wren-component.pkg/Scripts/extra"
+tamper_run "a link in Scripts" "link or a special file" 64
+t_nolog '^codesign'
+
+rm -rf "$WORK/tp"
+pkgutil --expand-full "$IN/$PKGNAME" "$WORK/tp" >/dev/null 2>&1
+echo '<script>x</script>' >>"$WORK/tp/Distribution"
+tamper_run "a changed Distribution" "Distribution changed" 1
 
 # --- notarize, without the token ---
 mkdir -p "$WORK/nz"

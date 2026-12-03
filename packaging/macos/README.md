@@ -353,15 +353,16 @@ failed precondition (nothing was signed). Each failure prints the tool's own tex
 | `errSecUserCanceled`, `errSecAuthFailed` | PIN cancelled or wrong; after several wrong PINs the token locks. |
 | `CSSMERR_TP_CERT_EXPIRED` | The certificate has expired. |
 | timestamp service not available | No network to Apple. |
-| status `Invalid` or `Rejected` | The issues from `notary-log.json` are printed; the package is kept as `.not-notarised.pkg`. |
+| status `Invalid` or `Rejected` | The whole `notary-log.json` is printed (its issues are in it); the package is kept as `.not-notarised.pkg`. |
 | stapling fails | The ticket may not be published yet; wait, then `notarize --submission-id`. |
 
 ### Recovery
 
 - A missed touch: run the same command again. The input is never changed and nothing was written to the
   output folder.
-- A notary timeout: `sign.sh notarize --pkg <out>/wren-V.not-notarised.pkg --version V --submission-id <ID>`.
-  It needs no token. It checks the package signature (Installer identity, timestamp, team, pinned
+- A notary timeout, a lost network, or a status `In Progress`: `sign.sh notarize --pkg <out>/wren-V.not-notarised.pkg --version V --submission-id <ID>`
+  (the failure message prints this line). It needs no token, and it works with the default output folder
+  inside the checkout (only the input of `developer-id` may not lie there). It checks the package signature (Installer identity, timestamp, team, pinned
   certificate), checks that the log's hash is this file's, and staples only after `Accepted`.
 
 ### Ad-hoc mode (CI and tests)
@@ -374,6 +375,9 @@ file, to test the summary, the call order, the options of each call and the fail
 
 ## Not done yet (build step 11)
 
+- Every file of the input except the program and `Wren.icns` is rebuilt from the signing checkout and must be
+  byte-equal; the Distribution file comes from the checkout's template. The icon needs `rustc` to rebuild, so
+  its hash is only shown in summary 1: CI should record it and `sign.sh` compare it (design 8.3).
 - Done now: `sign.sh` signs the app and the package, notarises, staples and checks; the content test has
   `--signature` and `--pkg-unsigned`; `test/sign-tests.sh` runs it against stubs; CI signs ad-hoc. No token
   run has happened: the touch count of the universal program (2) is derived, not measured.

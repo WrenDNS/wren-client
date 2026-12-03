@@ -69,10 +69,7 @@ G2_SHA256=F16CD3C54C7F83CEA4BF1A3E6A0819C8AAA8E4A1528FD144715F350643D2DF3A
 XATTR=xattr
 MAC=$ROOT/packaging/macos
 THIS=${BASH_SOURCE[0]}
-# shellcheck source=packaging/repro/lib.sh
-. "$ROOT/packaging/repro/lib.sh"
-# shellcheck source=packaging/macos/lib-pkg.sh
-. "$MAC/lib-pkg.sh"
+# The helper files lib.sh and lib-pkg.sh are sourced after the ownership check of P0 (below), never before.
 
 BUNDLE_ID=com.wrendns.wren
 STEP=P0
@@ -203,10 +200,25 @@ abs_path() {
   esac
 }
 
+# resolve_dir DIR: the physical path of DIR, or of its nearest existing parent with the missing
+# part appended (the folder may not exist yet). /tmp and /var are links on a Mac.
+resolve_dir() {
+  _rd=$1
+  _rd_rest=
+  while [ ! -d "$_rd" ] && [ "$_rd" != / ]; do
+    _rd_rest=/$(basename "$_rd")$_rd_rest
+    _rd=$(dirname "$_rd")
+  done
+  _rd=$(cd "$_rd" && pwd -P) || return 1
+  if [ "$_rd" = / ]; then printf '%s\n' "$_rd_rest"; else printf '%s%s\n' "$_rd" "$_rd_rest"; fi
+}
+
 OUT_GIVEN=${WREN_SIGN_OUT:-$ROOT/dist/macos-signed}
 OUT=$(abs_path "$OUT_GIVEN")
 if [ "$MODE" = notarize ]; then
-  OUT=$(abs_path "$(dirname "$PKG")")
+  OUT=$(cd "$(dirname "$PKG")" && pwd -P) || die "no such folder: $(dirname "$PKG")"
+else
+  OUT=$(resolve_dir "$OUT") || die "cannot resolve the output folder"
 fi
 APP_IDENTITY=
 INSTALLER_IDENTITY=
@@ -295,9 +307,13 @@ if [ -n "$CI_SUMS" ]; then
 fi
 case $MODE in developer-id | notarize) check_notary_env ;; esac
 
-if [ "$MODE" != notarize ] && [ -e "$OUT" ]; then
-  if [ ! -d "$OUT" ] || [ -n "$(ls -A "$OUT")" ]; then die "the output folder is not empty: $OUT"; fi
-fi
+case $MODE in
+  adhoc | developer-id)
+    if [ -e "$OUT" ]; then
+      if [ ! -d "$OUT" ] || [ -n "$(ls -A "$OUT")" ]; then die "the output folder is not empty: $OUT"; fi
+    fi
+    ;;
+esac
 
 [ "$(uname -s)" = Darwin ] || die "this script runs on a Mac only"
 
@@ -309,14 +325,29 @@ owner_ok() { # PATH: owned by the current user, not writable by group or others
   [ "${_oo%% *}" = "$(id -u)" ] || return 1
   [ $((8#${_oo#* } & 8#022)) -eq 0 ]
 }
-for _own in "$ROOT" "$THIS" "$MAC/lib-pkg.sh" "$ROOT/packaging/repro/lib.sh" "$ROOT/packaging/repro/scan-paths.sh"; do
+# Everything that decides what is signed or built: the folders, the helper files, the templates,
+# the lists and the files the package is rebuilt from (P3). Nothing of it is read before this check.
+for _own in "$ROOT" "$THIS" "$ROOT/packaging" "$MAC" "$MAC/test" "$MAC/scripts" "$MAC/payload" \
+  "$ROOT/packaging/repro" "$ROOT/packaging/repro/lib.sh" "$ROOT/packaging/repro/scan-paths.sh" \
+  "$MAC/lib-pkg.sh" "$MAC/component.plist" "$MAC/distribution.xml" \
+  "$MAC/test/expected-files.txt" "$MAC/test/expected-files-signed.txt" \
+  "$MAC/scripts/lib.sh" "$MAC/scripts/preinstall.sh" "$MAC/scripts/postinstall.sh" "$MAC/scripts/uninstall.sh" \
+  "$MAC/payload/Info.plist" "$MAC/payload/com.wrendns.wren.plist" "$ROOT/LICENSE"; do
   owner_ok "$_own" || die "not owned by the current user, or writable by group or others: $_own"
 done
+# shellcheck source=packaging/repro/lib.sh
+. "$ROOT/packaging/repro/lib.sh"
+# shellcheck source=packaging/macos/lib-pkg.sh
+. "$MAC/lib-pkg.sh"
 [ -f "$PKG" ] || die "no such package: $PKG"
 PKG=$(cd "$(dirname "$PKG")" && pwd -P)/$(basename "$PKG")
 PKG_DIR=$(dirname "$PKG")
 PKG_NAME=$(basename "$PKG")
-if [ "$MODE" = developer-id ] || [ "$MODE" = notarize ]; then
+case $PKG$OUT in *[[:cntrl:]]*) die "a path holds a control character" ;; esac
+# The input of developer-id must not be in the checkout (it is the build account's output). The
+# input of notarize is this script's own output, which may be the default folder in the checkout; its
+# signature is checked in P2.
+if [ "$MODE" = developer-id ]; then
   case $PKG in "$ROOT"/*) die "--pkg lies under the checkout of this script; use the build account's output" ;; esac
 fi
 
@@ -330,8 +361,28 @@ if [ "$MODE" = developer-id ] || [ "$MODE" = notarize ]; then
 fi
 REC=$WORK/sign-record.txt
 : >"$REC"
+# The lists are copied once. The copy is what is checked and what is published, so a list that
+# changes after the check cannot differ from the one that was checked.
+CI_COPY=
+if [ -n "$CI_SUMS" ]; then
+  cp "$CI_SUMS" "$WORK/ci-sums.txt" || die "cannot copy $CI_SUMS"
+  CI_COPY=$WORK/ci-sums.txt
+fi
+BUILD_SUMS=$WORK/build-sums.txt
+HAVE_BUILD_SUMS=0
+if [ -f "$PKG_DIR/programs-SHA256SUMS.txt" ]; then
+  cp "$PKG_DIR/programs-SHA256SUMS.txt" "$BUILD_SUMS" || die "cannot copy $PKG_DIR/programs-SHA256SUMS.txt"
+  HAVE_BUILD_SUMS=1
+fi
 # The record names no folder of this machine: the work, output and input folders are shortened.
-rec() { printf '%s\n' "$*" | sed -e "s|$WORK|<work>|g" -e "s|$OUT|<out>|g" -e "s|$PKG_DIR|<in>|g" >>"$REC"; }
+# The replacement is literal (no sed): a folder name holding "|" or a newline cannot add commands.
+rec() {
+  _r=$*
+  _r=${_r//"$WORK"/<work>}
+  _r=${_r//"$OUT"/<out>}
+  _r=${_r//"$PKG_DIR"/<in>}
+  printf '%s\n' "$_r" >>"$REC"
+}
 
 APPREL=Applications/Wren.app
 PROGREL=$APPREL/Contents/MacOS/wren
@@ -345,6 +396,15 @@ PROGREL=$APPREL/Contents/MacOS/wren
 # --------------------------------------------------------------------------------------------
 # Shared helpers
 # --------------------------------------------------------------------------------------------
+
+# notary_refused TEXT: the answer of notarytool is an HTTP refusal of the key (the status forms only,
+# never bare digits: hashes, UUIDs and paths hold "401").
+notary_refused() {
+  case $1 in
+    *"status code: 401"* | *"status code: 403"* | *'"statusCode": 401'* | *'"statusCode": 403'* | *"statusCode: 401"* | *"statusCode: 403"* | *[Uu]nauthorized* | *[Ff]orbidden*) return 0 ;;
+  esac
+  return 1
+}
 
 # tool_failed TOOL: the text of a failed signing or notary tool is in OUTTXT. Prints it and the plain
 # message of the known cases (stderr is matched; it is also printed), and exits 1.
@@ -369,10 +429,12 @@ tool_failed() {
       msg="the Developer ID certificate has expired (they expire 2028-01-02); see the runbook." ;;
     *errSecUserCanceled* | *errSecAuthFailed* | *[Uu]ser\ cancel*)
       msg="the PIN prompt was cancelled or the PIN was wrong; after several wrong PINs the token locks." ;;
-    *401* | *403* | *[Uu]nauthorized* | *[Ff]orbidden*)
-      msg="the key, key ID or issuer is refused or revoked." ;;
     *)
-      msg="step $STEP failed: $1" ;;
+      if [ "$1" = notarytool ] && notary_refused "$OUTTXT"; then
+        msg="the key, key ID or issuer is refused or revoked."
+      else
+        msg="step $STEP failed: $1"
+      fi ;;
   esac
   echo "wren-sign: $msg" >&2
   exit 1
@@ -402,6 +464,12 @@ verify_app() {
   if [ "$_va_kind" = developer-id ]; then
     capture "$CODESIGN" --verify --strict "--test-requirement==anchor apple generic and identifier \"$BUNDLE_ID\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$TEAM_ID\"" "$_va_app"
     [ "$RC" -eq 0 ] || { printf '%s\n' "$OUTTXT" >&2; $ERRFN "the signature does not satisfy the Developer ID requirement of team $TEAM_ID"; }
+  fi
+  if [ "$_va_kind" = developer-id ] && [ -n "$APP_PIN" ]; then
+    rm -f "$WORK"/vcert-*
+    capture "$CODESIGN" -d --extract-certificates="$WORK/vcert-" "$_va_app"
+    [ "$RC" -eq 0 ] || { printf '%s\n' "$OUTTXT" >&2; $ERRFN "cannot read the signing certificate"; }
+    [ "$(hash_or_die "$WORK/vcert-0")" = "$APP_PIN" ] || $ERRFN "the app certificate is not the pinned one (WREN_SIGN_APP_CERT_SHA256)"
   fi
   for _va_a in arm64 x86_64; do
     slice_display "$_va_app" "$_va_a"
@@ -506,36 +574,52 @@ notarise_and_staple() {
   _ns_pkg=$1
   step S9 "notarise"
   if [ -z "$SUBMISSION_ID" ]; then
-    capture notary submit "$_ns_pkg" --output-format json
-    [ "$RC" -eq 0 ] || tool_failed notarytool
-    printf '%s\n' "$OUTTXT" >"$OUT/notary-submission.json"
-    SUBMISSION_ID=$(plutil -extract id raw -o - "$OUT/notary-submission.json") || fail "the notary answer has no submission ID"
+    # Only standard output is the JSON; standard error is kept apart (a warning or progress text
+    # would break plutil after a real upload).
+    RC=0
+    notary submit "$_ns_pkg" --output-format json >"$OUT/notary-submission.json" 2>"$WORK/notary.err" || RC=$?
+    if [ "$RC" -ne 0 ]; then
+      OUTTXT=$(cat "$OUT/notary-submission.json" "$WORK/notary.err")
+      tool_failed notarytool
+    fi
+    SUBMISSION_ID=$(plutil -extract id raw -o - "$OUT/notary-submission.json") || { cat "$WORK/notary.err" >&2; fail "the notary answer has no submission ID"; }
     [[ "$SUBMISSION_ID" =~ $UUID_RE ]] || fail "the notary submission ID is not a UUID"
   fi
   echo "wren-sign: notary submission $SUBMISSION_ID"
-  capture notary wait "$SUBMISSION_ID" --timeout "$NOTARY_TIMEOUT" --output-format json
+  RESUME="Resume without the token: sign.sh notarize --pkg $_ns_pkg --version $VERSION --submission-id $SUBMISSION_ID"
+  RC=0
+  notary wait "$SUBMISSION_ID" --timeout "$NOTARY_TIMEOUT" --output-format json >"$WORK/notary-wait.json" 2>"$WORK/notary.err" || RC=$?
   if [ "$RC" -ne 0 ]; then
+    OUTTXT=$(cat "$WORK/notary-wait.json" "$WORK/notary.err")
     case $OUTTXT in
       *[Tt]imeout* | *"timed out"* | *"Timed out"*)
         printf '%s\n' "$OUTTXT" >&2
-        echo "wren-sign: the notary did not finish in $NOTARY_TIMEOUT. Resume without the token: sign.sh notarize --pkg $_ns_pkg --version $VERSION --submission-id $SUBMISSION_ID" >&2
+        echo "wren-sign: the notary did not finish in $NOTARY_TIMEOUT. $RESUME" >&2
         exit 1
         ;;
     esac
-    # A rejected submission may make wait exit non-zero; info decides.
+    # A rejected submission may make wait exit non-zero, and a network drop too; info decides.
   fi
-  capture notary info "$SUBMISSION_ID" --output-format json
-  [ "$RC" -eq 0 ] || tool_failed notarytool
-  printf '%s\n' "$OUTTXT" >"$OUT/notary-info.json"
-  NOTARY_STATUS=$(plutil -extract status raw -o - "$OUT/notary-info.json") || fail "the notary answer has no status"
+  RC=0
+  notary info "$SUBMISSION_ID" --output-format json >"$OUT/notary-info.json" 2>"$WORK/notary.err" || RC=$?
+  if [ "$RC" -ne 0 ]; then
+    OUTTXT=$(cat "$OUT/notary-info.json" "$WORK/notary.err")
+    printf '%s\n' "wren-sign: if the upload was made, the work is not lost. $RESUME" >&2
+    tool_failed notarytool
+  fi
+  NOTARY_STATUS=$(plutil -extract status raw -o - "$OUT/notary-info.json") || { cat "$WORK/notary.err" >&2; fail "the notary answer has no status"; }
+  if [ "$NOTARY_STATUS" = "In Progress" ]; then
+    echo "wren-sign: the notary has not finished (status In Progress). $RESUME" >&2
+    exit 1
+  fi
   capture notary log "$SUBMISSION_ID" "$OUT/notary-log.json"
   [ "$RC" -eq 0 ] || tool_failed notarytool
   rec "notary submission: $SUBMISSION_ID"
   rec "notary status: $NOTARY_STATUS"
   if [ "$NOTARY_STATUS" != Accepted ]; then
     echo "wren-sign: the notary status is $NOTARY_STATUS. The package is kept for inspection: $_ns_pkg" >&2
-    echo "issues:" >&2
-    plutil -extract issues json -o - "$OUT/notary-log.json" >&2 || echo "(none listed)" >&2
+    echo "issues: see $OUT/notary-log.json" >&2
+    cat "$OUT/notary-log.json" >&2
     exit 1
   fi
   _ns_logsha=$(plutil -extract sha256 raw -o - "$OUT/notary-log.json") || fail "the notary log has no sha256"
@@ -545,7 +629,7 @@ notarise_and_staple() {
   capture "$XCRUN" stapler staple "$_ns_pkg"
   if [ "$RC" -ne 0 ]; then
     printf '%s\n' "$OUTTXT" >&2
-    echo "wren-sign: stapling failed. The ticket may not be published yet; wait a minute, then run: sign.sh notarize --pkg $_ns_pkg --version $VERSION --submission-id $SUBMISSION_ID" >&2
+    echo "wren-sign: stapling failed. The ticket may not be published yet; wait a minute. $RESUME" >&2
     exit 1
   fi
   capture "$XCRUN" stapler validate "$_ns_pkg"
@@ -617,7 +701,7 @@ if [ "$MODE" = verify ]; then
   APPDIR=$WORK/x/wren-component.pkg/Payload/$APPREL
   verify_app "$APPDIR" "$KIND"
   if [ -n "$CI_SUMS" ]; then
-    _v_want=$(wren_line "$CI_SUMS") || die "no single wren line in $CI_SUMS"
+    _v_want=$(wren_line "$CI_COPY") || die "no single wren line in $CI_SUMS"
     echo "signed program sha256: $(hash_or_die "$APPDIR/Contents/MacOS/wren") (the CI list holds the unsigned program: $_v_want)"
   fi
   if [ "$KIND" = developer-id ]; then
@@ -661,27 +745,56 @@ INFO=$CP/Payload/$APPREL/Contents/Info.plist
 [ "$(plutil -extract CFBundleIdentifier raw -o - "$INFO")" = "$BUNDLE_ID" ] || die "bad bundle identifier"
 [ "$(plutil -extract CFBundleVersion raw -o - "$INFO")" = "$VERSION" ] || die "the bundle version is not $VERSION"
 [ "$(plutil -extract CFBundleShortVersionString raw -o - "$INFO")" = "$SHORT" ] || die "bad short version"
-[ "$(cd "$CP/Scripts" && find . -type f | LC_ALL=C sort | tr '\n' ' ')" = "./postinstall ./preinstall " ] || die "the Scripts folder must hold exactly preinstall and postinstall"
+# Only plain files and folders: a link or a special file is refused before anything is signed.
+[ -z "$(find "$CP/Payload" "$CP/Scripts" ! -type f ! -type d)" ] || die "the package holds a link or a special file"
+[ "$(cd "$CP/Scripts" && find . -mindepth 1 | LC_ALL=C sort | tr '\n' ' ')" = "./postinstall ./preinstall " ] || die "the Scripts folder must hold exactly preinstall and postinstall"
 for f in preinstall postinstall; do sh -n "$CP/Scripts/$f" || die "a script has a syntax error: $f"; done
 pkg_tree_check "$CP/Payload" "$WORK" "$MAC/test/expected-files.txt" || die "the payload differs from test/expected-files.txt"
-KEEP_PERMS=0
-if grep -q 'overwrite-permissions="false"' "$CP/PackageInfo"; then KEEP_PERMS=1; fi
+
+# Each file is rebuilt from this checkout (cat and sed only, as build.sh does) and must be byte for
+# byte the input's. The input is the build account's; only the program (P4) and the icon (a
+# data file that needs rustc to rebuild; it is listed in summary 1 with its hash) are not rebuilt.
+EXPECT=$WORK/expect
+mkdir -p "$EXPECT"
+cat "$MAC/scripts/lib.sh" "$MAC/scripts/preinstall.sh" >"$EXPECT/preinstall"
+cat "$MAC/scripts/lib.sh" "$MAC/scripts/postinstall.sh" >"$EXPECT/postinstall"
+cat "$MAC/scripts/lib.sh" "$MAC/scripts/uninstall.sh" >"$EXPECT/uninstall"
+sed -e "s/@SHORT_VERSION@/$SHORT/" -e "s/@BUNDLE_VERSION@/$VERSION/" "$MAC/payload/Info.plist" >"$EXPECT/Info.plist"
+rebuilt_check() { # EXPECTED_FILE INPUT_FILE NAME
+  cmp -s "$1" "$2" || die "$3 differs from this checkout's own build of it: the input is not the package this checkout builds"
+}
+rebuilt_check "$EXPECT/preinstall" "$CP/Scripts/preinstall" preinstall
+rebuilt_check "$EXPECT/postinstall" "$CP/Scripts/postinstall" postinstall
+rebuilt_check "$EXPECT/uninstall" "$CP/Payload/$APPREL/Contents/Resources/uninstall" Resources/uninstall
+rebuilt_check "$EXPECT/Info.plist" "$INFO" Info.plist
+rebuilt_check "$MAC/payload/com.wrendns.wren.plist" "$CP/Payload/Library/LaunchAgents/com.wrendns.wren.plist" "the launch agent plist"
+rebuilt_check "$ROOT/LICENSE" "$CP/Payload/$APPREL/Contents/Resources/LICENSE" "Resources/LICENSE"
+
+# The Distribution file is built from the template of this checkout, never taken from the input.
+sed "s/@VERSION@/$VERSION/" "$MAC/distribution.xml" >"$WORK/distribution.xml"
+DIST_TEMPLATE_HASH=$(hash_or_die "$MAC/distribution.xml")
+
+# Whether the package keeps the permissions of /Applications is a constant of lib-pkg.sh; the input
+# must agree.
+KEEP_PERMS=$APPLICATIONS_KEEP_PERMISSIONS
+INPUT_KEEP=0
+if grep -q 'overwrite-permissions="false"' "$CP/PackageInfo"; then INPUT_KEEP=1; fi
+[ "$INPUT_KEEP" = "$KEEP_PERMS" ] || die "the PackageInfo of the input disagrees with this checkout about overwrite-permissions"
 STAMP=$(TZ=UTC0 date -u -r "$(stat -f %m "$INFO")" +%Y%m%d%H%M.%S)
 IN_PROG=$CP/Payload/$PROGREL
 
 # P4: the program.
 step P4 "check the program"
 PROG_HASH=$(hash_or_die "$IN_PROG")
-BUILD_SUMS=$PKG_DIR/programs-SHA256SUMS.txt
 SUMS_SEEN=
-if [ -f "$BUILD_SUMS" ]; then
-  [ "$(wren_line "$BUILD_SUMS")" = "$PROG_HASH" ] || die "the program does not match the build's own list ($BUILD_SUMS)"
+if [ "$HAVE_BUILD_SUMS" -eq 1 ]; then
+  [ "$(wren_line "$BUILD_SUMS")" = "$PROG_HASH" ] || die "the program does not match the build's own list ($PKG_DIR/programs-SHA256SUMS.txt)"
   SUMS_SEEN="the build's list"
 elif [ "$MODE" = developer-id ]; then
   die "no programs-SHA256SUMS.txt beside the package (the build's list)"
 fi
 if [ -n "$CI_SUMS" ]; then
-  [ "$(wren_line "$CI_SUMS")" = "$PROG_HASH" ] || die "the program does not match CI's list ($CI_SUMS): sign only when the bytes equal CI's"
+  [ "$(wren_line "$CI_COPY")" = "$PROG_HASH" ] || die "the program does not match CI's list ($CI_SUMS): sign only when the bytes equal CI's"
   SUMS_SEEN="CI's list $(basename "$CI_SUMS") and ${SUMS_SEEN:-no build list}"
 fi
 ARCHS=$(lipo -archs "$IN_PROG" | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ')
@@ -759,7 +872,7 @@ sign_and_assemble() {
 
   step S5 "build the package from the signed files"
   mkdir -p "$_sa_dir/asm"
-  pkg_assemble "$_sa_stage" "$_sa_dir/scripts" "$VERSION" "$KEEP_PERMS" "$X/Distribution" "$_sa_dir/asm" "$_sa_dir/assembled.pkg" ||
+  pkg_assemble "$_sa_stage" "$_sa_dir/scripts" "$VERSION" "$KEEP_PERMS" "$WORK/distribution.xml" "$_sa_dir/asm" "$_sa_dir/assembled.pkg" ||
     { _sa_rc=$?; if [ -n "$PKG_ERR" ]; then $ERRFN "$PKG_ERR"; fi; $ERRFN "pkgbuild or productbuild failed (exit $_sa_rc)"; }
 
   step S6 "compare the new package with the input"
@@ -802,9 +915,8 @@ if [ "$MODE" = developer-id ] && [ "$PLAN_ONLY" -eq 0 ]; then
   if [ "$RC" -ne 0 ]; then
     printf '%s\n' "$OUTTXT" >&2
     case $OUTTXT in
-      *401* | *403* | *[Uu]nauthorized* | *[Ff]orbidden*) die "the notary key, key ID or issuer is refused" ;;
       *"Internet connection"* | *[Oo]ffline* | *NSURLErrorDomain* | *"timed out"* | *"could not connect"*) die "no network to Apple" ;;
-      *) die "notarytool history failed" ;;
+      *) if notary_refused "$OUTTXT"; then die "the notary key, key ID or issuer is refused"; else die "notarytool history failed"; fi ;;
     esac
   fi
   NOTARY_STATE=answered
@@ -820,6 +932,8 @@ summary1() {
   echo "wren-sign: ${KIND} signing of wren $VERSION"
   echo "input   $PKG_NAME  sha256 $IN_HASH  (matches SHA256SUMS beside it)"
   echo "program Contents/MacOS/wren  sha256 $PROG_HASH  (matches: ${SUMS_SEEN:-no list given})"
+  echo "rebuilt from this checkout and byte-equal: preinstall, postinstall, Resources/uninstall, Info.plist, launch agent plist, LICENSE"
+  echo "Distribution built from the template of this checkout, sha256 $DIST_TEMPLATE_HASH"
   if [ "$MODE" = developer-id ]; then
     echo "G2 intermediate: $G2_STATE   Gatekeeper: $GATE_STATE   notary credentials: $NOTARY_STATE"
     if [ -n "$APP_PIN" ]; then echo "app certificate pinned"; else echo "app certificate NOT pinned (name only)"; fi
@@ -879,27 +993,31 @@ else
 productsign: PIN 2, touches 2"
   printf '%s\n' "$S2TXT" | tee -a "$REC"
   ask_yes "Type yes to sign step 2: "
-  mkdir -p "$OUT"
-  OUT=$(cd "$OUT" && pwd -P)
-  NOTNOT=$OUT/wren-$VERSION.not-notarised.pkg
+  # productsign writes into the work folder, and the package reaches the output folder only after
+  # the checks (the pinned installer certificate, the Bom and the Payload) have passed.
+  SIGNED_PKG=$WORK/signed.pkg
   OUTTXT=
   RC=0
-  OUTTXT=$("$PRODUCTSIGN" --sign "$INSTALLER_IDENTITY" --timestamp "$ASSEMBLED" "$NOTNOT" 2>&1) || RC=$?
+  OUTTXT=$("$PRODUCTSIGN" --sign "$INSTALLER_IDENTITY" --timestamp "$ASSEMBLED" "$SIGNED_PKG" 2>&1) || RC=$?
   [ "$RC" -eq 0 ] || tool_failed productsign
 
   step S8 "verify the package signature"
-  pkg_sig_check "$NOTNOT"
+  pkg_sig_check "$SIGNED_PKG"
   rec "pkgutil --check-signature:"
   rec "$SIGTXT"
-  "$PKGUTIL" --expand "$NOTNOT" "$WORK/sx" || fail "pkgutil --expand failed on the signed package"
+  "$PKGUTIL" --expand "$SIGNED_PKG" "$WORK/sx" || fail "pkgutil --expand failed on the signed package"
   "$PKGUTIL" --expand "$ASSEMBLED" "$WORK/ax" || fail "pkgutil --expand failed"
   for f in Bom Payload; do
     cmp -s "$WORK/sx/wren-component.pkg/$f" "$WORK/ax/wren-component.pkg/$f" || fail "productsign changed the $f"
   done
+  mkdir -p "$OUT"
+  OUT=$(cd "$OUT" && pwd -P)
+  NOTNOT=$OUT/wren-$VERSION.not-notarised.pkg
+  mv "$SIGNED_PKG" "$NOTNOT"
   echo "The token is no longer needed; you may remove it."
   # The records are written before the notary call, so a resume has them.
   echo "$IN_HASH  $PKG_NAME" >"$OUT/unsigned-SHA256SUMS.txt"
-  cp "${CI_SUMS:-$BUILD_SUMS}" "$OUT/programs-SHA256SUMS.txt"
+  cp "${CI_COPY:-$BUILD_SUMS}" "$OUT/programs-SHA256SUMS.txt"
   printf '%s  wren\n' "$(hash_or_die "$SIGNED_PROG")" >"$OUT/signed-programs-SHA256SUMS.txt"
   capture "$XCRUN" notarytool --version
   rec "notarytool: $OUTTXT"
@@ -916,7 +1034,7 @@ sums_write "$OUT" "$(basename "$FINAL")"
 if [ "$MODE" = adhoc ]; then
   echo "$IN_HASH  $PKG_NAME" >"$OUT/unsigned-SHA256SUMS.txt"
   printf '%s  wren\n' "$(hash_or_die "$SIGNED_PROG")" >"$OUT/signed-programs-SHA256SUMS.txt"
-  if [ -n "$CI_SUMS" ]; then cp "$CI_SUMS" "$OUT/programs-SHA256SUMS.txt"; elif [ -f "$BUILD_SUMS" ]; then cp "$BUILD_SUMS" "$OUT/programs-SHA256SUMS.txt"; fi
+  if [ -n "$CI_COPY" ]; then cp "$CI_COPY" "$OUT/programs-SHA256SUMS.txt"; elif [ "$HAVE_BUILD_SUMS" -eq 1 ]; then cp "$BUILD_SUMS" "$OUT/programs-SHA256SUMS.txt"; fi
 fi
 cp "$REC" "$OUT/sign-record.txt"
 echo "unsigned package  sha256 $IN_HASH"
