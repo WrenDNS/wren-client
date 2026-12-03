@@ -6,8 +6,12 @@
 #       Linux or a Mac, no root. Syntax of every shell file (sh -n, dash -n, shellcheck), the greps of
 #       the root scripts, the version check of build.sh, the rules for the workflow file.
 #   run-tests.sh content --pkg F --version V --programs DIR [--pkg-same F] [--pkg-next F --version-next V]
+#                        [--signature none|adhoc|developer-id] [--team-id T] [--pkg-unsigned F]
 #       A Mac, no root, nothing written outside its work folder. Opens the package and checks every
-#       part of it, and runs the joined scripts against stubs in the work folder.
+#       part of it, and runs the joined scripts against stubs in the work folder. With --signature
+#       adhoc or developer-id the package is one that sign.sh made: the checks of the signature
+#       replace the program hash check, and --pkg-unsigned names the unsigned package it was made from
+#       (check C20). --team-id is the Team ID of a developer-id package.
 #   run-tests.sh install --i-am-on-a-test-machine --pkg-a F --pkg-a1 F --pkg-b F --version-a V
 #       --version-a1 V --version-b V --programs DIR [--no-gui-ok] [--with-status-file] [--std-user]
 #       ONLY on a disposable macOS test machine, as root, after the owner's yes. It really installs.
@@ -33,6 +37,7 @@ usage() {
   cat >&2 <<'EOF'
 usage: run-tests.sh scripts
        run-tests.sh content --pkg F --version V --programs DIR [--pkg-same F] [--pkg-next F --version-next V]
+                            [--signature none|adhoc|developer-id] [--team-id T] [--pkg-unsigned F]
        run-tests.sh install --i-am-on-a-test-machine --pkg-a F --pkg-a1 F --pkg-b F
                             --version-a V --version-a1 V --version-b V --programs DIR
                             [--no-gui-ok] [--with-status-file] [--std-user]
@@ -308,10 +313,165 @@ mode_scripts() {
   else
     fail "syntax-build" "shellcheck is not installed"
   fi
+  for st_f in sign.sh lib-pkg.sh; do
+    if command -v bash >/dev/null 2>&1; then
+      check "syntax-sign" "bash -n $st_f" bash -n "$MAC/$st_f"
+    else
+      fail "syntax-sign" "bash is not installed"
+    fi
+    if command -v shellcheck >/dev/null 2>&1; then
+      check "syntax-sign" "shellcheck -s bash $st_f" sh -c "cd '$ROOT' && shellcheck -s bash -x '$MAC/$st_f'"
+    else
+      fail "syntax-sign" "shellcheck is not installed"
+    fi
+  done
   c07_greps
   c16
   c17
+  c18
+  c19
   summary
+}
+
+# C18: greps of sign.sh (design 8.2, 8.5, 8.6): what the signing call has and has not, and where the
+# notary key may appear.
+c18() {
+  code_lines "$MAC/sign.sh" >"$WORK/c18.sh"
+  # shellcheck disable=SC2016
+  c18_n=$(grep -cF '"$CODESIGN" --sign' "$WORK/c18.sh")
+  # shellcheck disable=SC2016
+  c18_l=$(grep -F '"$CODESIGN" --sign' "$WORK/c18.sh" | head -n 1)
+  if [ "$c18_n" -eq 1 ]; then pass "C18" "one codesign --sign line"; else fail "C18" "$c18_n codesign --sign lines"; fi
+  case $c18_l in
+    *"--timestamp --options runtime --identifier com.wrendns.wren"*) pass "C18" "the codesign --sign line has --timestamp --options runtime --identifier com.wrendns.wren" ;;
+    *) fail "C18" "the codesign --sign line lacks --timestamp --options runtime --identifier com.wrendns.wren: $c18_l" ;;
+  esac
+  if printf '%s\n' "$c18_l" | grep -qE -e '--deep|--force|--entitlements|--keychain'; then
+    fail "C18" "the codesign --sign line has --deep, --force, --entitlements or --keychain"
+  else
+    pass "C18" "the codesign --sign line has no --deep, --force, --entitlements or --keychain"
+  fi
+  # shellcheck disable=SC2016
+  c18_p=$(grep -F '"$PRODUCTSIGN" --sign' "$WORK/c18.sh")
+  case $c18_p in
+    *--timestamp*) pass "C18" "the productsign line has --timestamp" ;;
+    *) fail "C18" "the productsign line has no --timestamp" ;;
+  esac
+  # The notary key: only these uses. Its file is never opened, copied, hashed or printed.
+  # shellcheck disable=SC2016
+  c18_ok='^[[:space:]]*NOTARY_KEY=|\[ -f "\$NOTARY_KEY" \]|\[ -r "\$NOTARY_KEY" \]|case \$NOTARY_KEY in \*\.p8\)|dirname "\$NOTARY_KEY"|basename "\$NOTARY_KEY"|--key "\$NOTARY_KEY"|\$\{WREN_NOTARY_KEY:-\}'
+  c18_bad=$(grep -E 'NOTARY_KEY([^_A-Za-z]|$)' "$WORK/c18.sh" | grep -vE -e "$c18_ok")
+  if [ -z "$c18_bad" ]; then pass "C18" "the notary key variable appears only in its assignment, -f and -r tests, the *.p8 case, the folder tests and --key"; else fail "C18" "the notary key variable is used in: $c18_bad"; fi
+  c18_bad=$(grep -E 'NOTARY_KEY([^_A-Za-z]|$)' "$WORK/c18.sh" | grep -E '(^|[^A-Za-z_])(cat|cp|mv|head|tail|base64|openssl|xxd|od|hash_of|shasum|sha256sum|echo|printf)([^A-Za-z_]|$)|<')
+  if [ -z "$c18_bad" ]; then pass "C18" "no cat, cp, head, base64, openssl, hash or redirect on the notary key"; else fail "C18" "the notary key meets a reading tool: $c18_bad"; fi
+  if grep -nE -e 'store-credentials|find-identity|sudo|curl|--keychain|/Users/|/Volumes/|set -x' "$WORK/c18.sh" >"$WORK/c18.hit"; then
+    fail "C18" "forbidden text in sign.sh: $(head -n 3 "$WORK/c18.hit" | tr '\n' ' ')"
+  else
+    pass "C18" "no store-credentials, find-identity, sudo, curl, --keychain, /Users/, /Volumes/ or set -x"
+  fi
+  if grep -nE 'Developer ID[^"]*\([A-Z0-9]{10}\)' "$WORK/c18.sh" >"$WORK/c18.hit"; then
+    fail "C18" "a Team ID-like literal follows Developer ID: $(head -n 2 "$WORK/c18.hit" | tr '\n' ' ')"
+  else
+    pass "C18" "no Team ID-like literal after Developer ID"
+  fi
+}
+
+# C19: sign.sh refuses bad arguments and environment with exit 64 and a message about the cause,
+# before the system check, so this runs off a Mac too. No refusal creates the output folder.
+c19_run() {
+  bash "$MAC/sign.sh" "$@" >"$WORK/c19.out" 2>&1
+  echo $? >"$WORK/c19.rc"
+}
+c19_check() { # NAME WANT_TEXT
+  c19_rc=$(cat "$WORK/c19.rc")
+  c19_msg=$(cat "$WORK/c19.out")
+  case $c19_msg in
+    *"$2"*) c19_ok=1 ;;
+    *) c19_ok=0 ;;
+  esac
+  if [ "$c19_rc" -eq 64 ] && [ "$c19_ok" -eq 1 ]; then
+    pass "C19" "sign.sh refuses ($1) with 64 and '$2'"
+  else
+    fail "C19" "sign.sh ($1): exit $c19_rc, message '$c19_msg' (want 64 and '$2')"
+  fi
+}
+c19() {
+  c19_d=$WORK/c19
+  mkdir -p "$c19_d/p" "$c19_d/keys" "$c19_d/fake/packaging/macos" "$c19_d/fake/packaging/repro"
+  : >"$c19_d/p/wren-1.0.0.unsigned.pkg"
+  : >"$c19_d/keys/AuthKey_X.p8"
+  : >"$c19_d/keys/AuthKey_X.pem"
+  : >"$c19_d/ci.txt"
+  : >"$c19_d/p/inside.txt"
+  c19_pkg=$c19_d/p/wren-1.0.0.unsigned.pkg
+  WREN_SIGN_OUT=$c19_d/never
+  WREN_SIGN_APP_IDENTITY="Developer ID Application: Test (TEST000000)"
+  WREN_SIGN_INSTALLER_IDENTITY="Developer ID Installer: Test (TEST000000)"
+  WREN_SIGN_TEAM_ID=TEST000000
+  WREN_NOTARY_KEY=$c19_d/keys/AuthKey_X.p8
+  WREN_NOTARY_KEY_ID=TESTKEY123
+  WREN_NOTARY_ISSUER=00000000-0000-0000-0000-000000000000
+  export WREN_SIGN_OUT WREN_SIGN_APP_IDENTITY WREN_SIGN_INSTALLER_IDENTITY WREN_SIGN_TEAM_ID WREN_NOTARY_KEY WREN_NOTARY_KEY_ID WREN_NOTARY_ISSUER
+  c19_run
+  c19_check "no arguments" usage
+  c19_run nonsense --pkg "$c19_pkg" --version 1.0.0
+  c19_check "unknown mode" usage
+  for c19_v in 01.1.0 1.2.3.4.5 1.0 1234567890.0.0 ''; do
+    c19_run adhoc --pkg "$c19_pkg" --version "$c19_v"
+    c19_check "version '$c19_v'" "bad version"
+  done
+  c19_run adhoc --version 1.0.0
+  c19_check "no --pkg" "missing --pkg"
+  c19_ci="--ci-sums $c19_d/ci.txt"
+  # shellcheck disable=SC2086
+  {
+    for c19_u in WREN_SIGN_APP_IDENTITY WREN_SIGN_INSTALLER_IDENTITY WREN_SIGN_TEAM_ID WREN_NOTARY_KEY WREN_NOTARY_KEY_ID WREN_NOTARY_ISSUER; do
+      (unset "$c19_u"; c19_run developer-id --pkg "$c19_pkg" --version 1.0.0 $c19_ci)
+      c19_check "$c19_u unset" "$c19_u"
+    done
+    (WREN_SIGN_TEAM_ID=abc; export WREN_SIGN_TEAM_ID; c19_run developer-id --pkg "$c19_pkg" --version 1.0.0 $c19_ci)
+    c19_check "Team ID malformed" "WREN_SIGN_TEAM_ID"
+    (WREN_SIGN_APP_IDENTITY="Somebody"; export WREN_SIGN_APP_IDENTITY; c19_run developer-id --pkg "$c19_pkg" --version 1.0.0 $c19_ci)
+    c19_check "app identity not a Developer ID name" "WREN_SIGN_APP_IDENTITY"
+    (WREN_SIGN_APP_IDENTITY="Developer ID Installer: Test (TEST000000)"; export WREN_SIGN_APP_IDENTITY; c19_run developer-id --pkg "$c19_pkg" --version 1.0.0 $c19_ci)
+    c19_check "app identity with the installer prefix" "WREN_SIGN_APP_IDENTITY"
+    (WREN_SIGN_APP_IDENTITY="Developer ID Application: Test (OTHER00000)"; export WREN_SIGN_APP_IDENTITY; c19_run developer-id --pkg "$c19_pkg" --version 1.0.0 $c19_ci)
+    c19_check "app identity of another team" "WREN_SIGN_APP_IDENTITY"
+    (WREN_SIGN_INSTALLER_IDENTITY="Developer ID Application: Test (TEST000000)"; export WREN_SIGN_INSTALLER_IDENTITY; c19_run developer-id --pkg "$c19_pkg" --version 1.0.0 $c19_ci)
+    c19_check "installer identity with the application prefix" "WREN_SIGN_INSTALLER_IDENTITY"
+    (WREN_NOTARY_KEY_ID=short; export WREN_NOTARY_KEY_ID; c19_run developer-id --pkg "$c19_pkg" --version 1.0.0 $c19_ci)
+    c19_check "key ID malformed" "WREN_NOTARY_KEY_ID"
+    (WREN_NOTARY_ISSUER=nope; export WREN_NOTARY_ISSUER; c19_run developer-id --pkg "$c19_pkg" --version 1.0.0 $c19_ci)
+    c19_check "issuer malformed" "WREN_NOTARY_ISSUER"
+    (WREN_SIGN_APP_CERT_SHA256=abc; export WREN_SIGN_APP_CERT_SHA256; c19_run developer-id --pkg "$c19_pkg" --version 1.0.0 $c19_ci)
+    c19_check "app certificate pin malformed" "WREN_SIGN_APP_CERT_SHA256"
+    (WREN_NOTARY_KEY=$c19_d/keys/AuthKey_X.pem; export WREN_NOTARY_KEY; c19_run developer-id --pkg "$c19_pkg" --version 1.0.0 $c19_ci)
+    c19_check "key not named *.p8" "*.p8"
+    (WREN_NOTARY_KEY=$c19_d/keys/missing.p8; export WREN_NOTARY_KEY; c19_run developer-id --pkg "$c19_pkg" --version 1.0.0 $c19_ci)
+    c19_check "key file missing" "not a file"
+    c19_run developer-id --pkg "$c19_pkg" --version 1.0.0
+    c19_check "no --ci-sums" "--ci-sums"
+    c19_run developer-id --pkg "$c19_pkg" --version 1.0.0 --ci-sums "$c19_d/p/inside.txt"
+    c19_check "--ci-sums is a file beside --pkg" "CI's own list"
+    c19_run developer-id --pkg "$c19_pkg" --version 1.0.0 --ci-sums "$c19_d/missing.txt"
+    c19_check "--ci-sums missing" "no such file"
+    (WREN_SIGN_OUT=$c19_d/p; export WREN_SIGN_OUT; c19_run developer-id --pkg "$c19_pkg" --version 1.0.0 $c19_ci)
+    c19_check "output folder not empty" "not empty"
+    c19_run developer-id --pkg "$c19_pkg" --version 1.0.0 $c19_ci --adhoc
+    c19_check "--adhoc outside verify" "--adhoc"
+    c19_run notarize --pkg "$c19_pkg" --version 1.0.0 --submission-id nope
+    c19_check "submission ID not a UUID" "UUID"
+  }
+  # A copy of sign.sh in a folder of its own: its checkout is c19/fake, so a key inside it lies under the checkout.
+  cp "$MAC/sign.sh" "$MAC/lib-pkg.sh" "$c19_d/fake/packaging/macos/"
+  cp "$ROOT/packaging/repro/lib.sh" "$c19_d/fake/packaging/repro/"
+  : >"$c19_d/fake/AuthKey_X.p8"
+  c19_save=$MAC
+  MAC=$c19_d/fake/packaging/macos
+  (WREN_NOTARY_KEY=$c19_d/fake/AuthKey_X.p8; export WREN_NOTARY_KEY; c19_run developer-id --pkg "$c19_pkg" --version 1.0.0 --ci-sums "$c19_d/ci.txt")
+  MAC=$c19_save
+  c19_check "key under the checkout" "under the checkout"
+  if [ -e "$c19_d/never" ]; then fail "C19" "a refusing sign.sh created its output folder"; else pass "C19" "a refusing sign.sh created nothing"; fi
 }
 
 # --- content mode ---
@@ -323,14 +483,43 @@ pkg_files() {
 
 c01() {
   if xar -tf "$PKG" >"$WORK/xar.out" 2>&1; then pass "C01" "xar lists the package"; else fail "C01" "xar -tf failed"; fi
-  if pkgutil --check-signature "$PKG" 2>&1 | grep -q 'no signature'; then
-    pass "C01" "pkgutil says: no signature"
-  else
-    fail "C01" "pkgutil --check-signature does not say 'no signature'"
-  fi
-  case $(basename "$PKG") in
-    *.unsigned.pkg) pass "C01" "the file name holds .unsigned" ;;
-    *) fail "C01" "the file name does not hold .unsigned: $(basename "$PKG")" ;;
+  case $SIGNATURE in
+    none)
+      if pkgutil --check-signature "$PKG" 2>&1 | grep -q 'no signature'; then
+        pass "C01" "pkgutil says: no signature"
+      else
+        fail "C01" "pkgutil --check-signature does not say 'no signature'"
+      fi
+      case $(basename "$PKG") in
+        *.unsigned.pkg) pass "C01" "the file name holds .unsigned" ;;
+        *) fail "C01" "the file name does not hold .unsigned: $(basename "$PKG")" ;;
+      esac
+      ;;
+    adhoc)
+      # An ad-hoc package has no package signature (only the app inside has an ad-hoc one).
+      if pkgutil --check-signature "$PKG" 2>&1 | grep -q 'no signature'; then
+        pass "C01" "pkgutil says: no signature (ad-hoc: the package itself is not signed)"
+      else
+        fail "C01" "pkgutil --check-signature does not say 'no signature' for an ad-hoc package"
+      fi
+      eq C01 "file name" "wren-$VERSION.adhoc.pkg" "$(basename "$PKG")"
+      ;;
+    developer-id)
+      pkgutil --check-signature "$PKG" >"$WORK/sig.out" 2>&1
+      c01_sig=$(cat "$WORK/sig.out")
+      case $c01_sig in
+        *"Status: signed by a developer certificate issued by Apple for distribution"*) pass "C01" "signed by a developer certificate issued by Apple for distribution" ;;
+        *) fail "C01" "the package is not signed for distribution: $c01_sig" ;;
+      esac
+      case $c01_sig in *"Signed with a trusted timestamp"*) pass "C01" "a trusted timestamp" ;; *) fail "C01" "no trusted timestamp" ;; esac
+      c01_c1=$(sed -n 's/^ *1\. //p' "$WORK/sig.out")
+      c01_c2=$(sed -n 's/^ *2\. //p' "$WORK/sig.out")
+      c01_c3=$(sed -n 's/^ *3\. //p' "$WORK/sig.out")
+      case $c01_c1 in "Developer ID Installer: "*" ($TEAM_ID)") pass "C01" "chain 1 is a Developer ID Installer of the team" ;; *) fail "C01" "chain 1 is '$c01_c1'" ;; esac
+      eq C01 "chain 2" "Developer ID Certification Authority" "$c01_c2"
+      eq C01 "chain 3" "Apple Root CA" "$c01_c3"
+      eq C01 "file name" "wren-$VERSION.pkg" "$(basename "$PKG")"
+      ;;
   esac
 }
 
@@ -391,10 +580,14 @@ c04() {
 }
 
 c05() {
-  no_comments "$MAC/test/expected-files.txt" | LC_ALL=C sort -k3 >"$WORK/want.txt"
+  if [ "$SIGNATURE" = none ]; then
+    no_comments "$MAC/test/expected-files.txt" | LC_ALL=C sort -k3 >"$WORK/want.txt"
+  else
+    { no_comments "$MAC/test/expected-files.txt"; no_comments "$MAC/test/expected-files-signed.txt"; } | LC_ALL=C sort -k3 >"$WORK/want.txt"
+  fi
   pkg_files "$CP/Bom" >"$WORK/have.txt"
   if diff "$WORK/want.txt" "$WORK/have.txt" >"$WORK/bom.diff"; then
-    pass "C05" "the Bom equals expected-files.txt ($(wc -l <"$WORK/have.txt" | tr -d ' ') entries)"
+    pass "C05" "the Bom equals the expected files ($(wc -l <"$WORK/have.txt" | tr -d ' ') entries)"
   else
     fail "C05" "the Bom differs from expected-files.txt: $(head -n 6 "$WORK/bom.diff" | tr '\n' ' ')"
   fi
@@ -470,7 +663,73 @@ minos_of() { # FILE ARCH
     v && $1 == "version" { print $2; v = 0 }'
 }
 
+# The thin slices of the signed program, with the signature removed, against the thin programs of the
+# build: arm64 byte-equal, x86_64 the same size and the same load commands except the __LINKEDIT vmsize.
+mask_linkedit() {
+  otool -l "$1" | awk '
+    NR == 1 { next }
+    /segname __LINKEDIT/ { seg = 1 }
+    seg && $1 == "vmsize" { print "vmsize (masked)"; seg = 0; next }
+    { print }'
+}
+
+c10_signed() {
+  app=$CP/Payload/Applications/Wren.app
+  prog=$app/Contents/MacOS/wren
+  if codesign --verify --strict --deep --verbose=2 "$app" >"$WORK/cs.out" 2>&1; then pass "C10" "codesign --verify --strict --deep"; else fail "C10" "codesign --verify --strict --deep: $(cat "$WORK/cs.out")"; fi
+  for c10_a in arm64 x86_64; do
+    codesign -d --verbose=4 --arch "$c10_a" "$app" >"$WORK/cd-$c10_a.out" 2>&1
+    c10_t=$(cat "$WORK/cd-$c10_a.out")
+    case $c10_t in *"Identifier=$LABEL"*) pass "C10" "$c10_a identifier" ;; *) fail "C10" "$c10_a identifier is not $LABEL" ;; esac
+    if grep -Eq 'flags=[^ ]*\(.*runtime' "$WORK/cd-$c10_a.out"; then pass "C10" "$c10_a has the hardened runtime flag"; else fail "C10" "$c10_a has no runtime flag"; fi
+    if [ "$SIGNATURE" = adhoc ]; then
+      case $c10_t in *"Signature=adhoc"*) pass "C10" "$c10_a ad-hoc signature" ;; *) fail "C10" "$c10_a is not ad-hoc" ;; esac
+      case $c10_t in *"TeamIdentifier=not set"*) pass "C10" "$c10_a no Team ID" ;; *) fail "C10" "$c10_a has a Team ID" ;; esac
+    else
+      c10_au=$(sed -n 's/^Authority=//p' "$WORK/cd-$c10_a.out")
+      case $(printf '%s\n' "$c10_au" | sed -n 1p) in "Developer ID Application: "*" ($TEAM_ID)") pass "C10" "$c10_a authority 1" ;; *) fail "C10" "$c10_a authority 1: $(printf '%s\n' "$c10_au" | sed -n 1p)" ;; esac
+      eq C10 "$c10_a authority 2" "Developer ID Certification Authority" "$(printf '%s\n' "$c10_au" | sed -n 2p)"
+      eq C10 "$c10_a authority 3" "Apple Root CA" "$(printf '%s\n' "$c10_au" | sed -n 3p)"
+      case $c10_t in *"TeamIdentifier=$TEAM_ID"*) pass "C10" "$c10_a Team ID" ;; *) fail "C10" "$c10_a Team ID is not $TEAM_ID" ;; esac
+      if grep -q '^Timestamp=' "$WORK/cd-$c10_a.out"; then pass "C10" "$c10_a has a secure timestamp"; else fail "C10" "$c10_a has no timestamp"; fi
+    fi
+  done
+  codesign -d -r- "$app" >"$WORK/dr.out" 2>&1
+  c10_dr=$(cat "$WORK/dr.out")
+  if [ "$SIGNATURE" = adhoc ]; then
+    c10_n=$(grep -o 'cdhash H"' "$WORK/dr.out" | wc -l | tr -d ' ')
+    eq C10 "cdhashes in the designated requirement (one per slice)" 2 "$c10_n"
+    case $c10_dr in *identifier*) fail "C10" "the ad-hoc designated requirement has an identifier" ;; *) pass "C10" "the ad-hoc designated requirement has no identifier" ;; esac
+  else
+    case $c10_dr in *'anchor apple generic'*) pass "C10" "designated requirement: anchor apple generic" ;; *) fail "C10" "designated requirement lacks anchor apple generic" ;; esac
+    case $c10_dr in *"$TEAM_ID"*) pass "C10" "designated requirement holds the Team ID" ;; *) fail "C10" "designated requirement lacks the Team ID" ;; esac
+    case $c10_dr in *"$LABEL"*) pass "C10" "designated requirement holds the identifier" ;; *) fail "C10" "designated requirement lacks the identifier" ;; esac
+  fi
+  for c10_p in arm64:aarch64 x86_64:x86_64; do
+    c10_a=${c10_p%%:*}
+    c10_d=${c10_p#*:}
+    if lipo -thin "$c10_a" "$prog" -output "$WORK/ts-$c10_a" 2>/dev/null && cp "$PROGRAMS/thin/$c10_d/wren" "$WORK/tu-$c10_a" &&
+      codesign --remove-signature "$WORK/ts-$c10_a" >/dev/null 2>&1 && codesign --remove-signature "$WORK/tu-$c10_a" >/dev/null 2>&1; then
+      if [ "$c10_a" = arm64 ]; then
+        if cmp -s "$WORK/ts-$c10_a" "$WORK/tu-$c10_a"; then pass "C10" "the arm64 slice without its signature equals thin/$c10_d/wren"; else fail "C10" "the arm64 slice differs from thin/$c10_d/wren beyond its signature"; fi
+      else
+        mask_linkedit "$WORK/ts-$c10_a" >"$WORK/ts.l"
+        mask_linkedit "$WORK/tu-$c10_a" >"$WORK/tu.l"
+        if [ "$(wc -c <"$WORK/ts-$c10_a" | tr -d ' ')" = "$(wc -c <"$WORK/tu-$c10_a" | tr -d ' ')" ] && cmp -s "$WORK/ts.l" "$WORK/tu.l"; then
+          pass "C10" "the $c10_a slice without its signature equals thin/$c10_d/wren except the __LINKEDIT size"
+        else
+          fail "C10" "the $c10_a slice differs from thin/$c10_d/wren beyond the signature and the __LINKEDIT size"
+        fi
+      fi
+    else
+      fail "C10" "the $c10_a slice could not be taken apart"
+    fi
+    eq C10 "$c10_a minos" "13.0" "$(minos_of "$prog" "$c10_a")"
+  done
+}
+
 c10() {
+  if [ "$SIGNATURE" != none ]; then c10_signed; return; fi
   prog=$CP/Payload/Applications/Wren.app/Contents/MacOS/wren
   c10_want=$(awk '$2 == "wren" { print $1 }' "$PROGRAMS/SHA256SUMS")
   c10_have=$(shasum -a 256 "$prog" | cut -d' ' -f1)
@@ -547,11 +806,50 @@ c14b() {
   # The version is in these four places only: the Info.plist, PackageInfo, Distribution, and the
   # Bom, which records the size and checksum of every file.
   diff -rq "$X" "$WORK/n" >"$WORK/n.diff" 2>&1
-  c14b_other=$(grep -vE 'Payload/Applications/Wren.app/Contents/Info.plist|/PackageInfo |/Bom |/Distribution ' "$WORK/n.diff")
+  c14b_re='Payload/Applications/Wren.app/Contents/Info.plist|/PackageInfo |/Bom |/Distribution '
+  if [ "$SIGNATURE" != none ]; then
+    # The seal and the signed program change with the Info.plist, so they differ too.
+    c14b_re="$c14b_re|Payload/Applications/Wren.app/Contents/MacOS/wren|Payload/Applications/Wren.app/Contents/_CodeSignature/CodeResources"
+  fi
+  c14b_other=$(grep -vE "$c14b_re" "$WORK/n.diff")
   if [ -z "$c14b_other" ]; then pass "C14b" "the trees differ only in Info.plist, PackageInfo, Bom and Distribution"; else fail "C14b" "other differences: $c14b_other"; fi
   eq C14b "next version in PackageInfo" "$VERSION_NEXT" "$(xml_attr "$NP/PackageInfo" '<pkg-info' version)"
   eq C14b "next CFBundleVersion" "$VERSION_NEXT" "$(pval "$NP/Payload/Applications/Wren.app/Contents/Info.plist" CFBundleVersion)"
   eq C14b "next CFBundleShortVersionString" "$(printf '%s' "$VERSION_NEXT" | cut -d. -f1-3)" "$(pval "$NP/Payload/Applications/Wren.app/Contents/Info.plist" CFBundleShortVersionString)"
+}
+
+# C20: the signed package against the unsigned package it was made from (the S6 comparison of
+# sign.sh): the scripts equal, PackageInfo and Distribution differ only in the payload size lines, and
+# every payload file is equal except the program and the seal.
+c20() {
+  if [ -z "$PKG_UNSIGNED" ]; then return; fi
+  if ! pkgutil --expand-full "$PKG_UNSIGNED" "$WORK/u" >"$WORK/u.out" 2>&1; then fail "C20" "pkgutil --expand-full of the unsigned package failed"; return; fi
+  UP=$WORK/u/wren-component.pkg
+  if cmp -s "$UP/Scripts/preinstall" "$CP/Scripts/preinstall" && cmp -s "$UP/Scripts/postinstall" "$CP/Scripts/postinstall"; then pass "C20" "the Scripts are equal"; else fail "C20" "the Scripts differ"; fi
+  diff "$UP/PackageInfo" "$CP/PackageInfo" >"$WORK/pi.diff"
+  if awk '/^[<>]/ && !/<payload / { bad = 1 } END { exit !bad }' "$WORK/pi.diff"; then fail "C20" "PackageInfo differs beyond its payload line"; else pass "C20" "PackageInfo differs only in its payload line"; fi
+  diff "$WORK/u/Distribution" "$X/Distribution" >"$WORK/dist.diff"
+  if awk '/^[<>]/ && !/installKBytes/ { bad = 1 } END { exit !bad }' "$WORK/dist.diff"; then fail "C20" "Distribution differs beyond installKBytes"; else pass "C20" "Distribution differs only in installKBytes"; fi
+  (cd "$UP/Payload" && find . -type f | LC_ALL=C sort) >"$WORK/files.u"
+  (cd "$CP/Payload" && find . -type f | LC_ALL=C sort | grep -v '^\./Applications/Wren.app/Contents/_CodeSignature/') >"$WORK/files.s"
+  if cmp -s "$WORK/files.u" "$WORK/files.s"; then pass "C20" "the signed payload has the unsigned files and the seal only"; else fail "C20" "the file lists of the payloads differ"; fi
+  c20_bad=
+  while IFS= read -r c20_f; do
+    [ "$c20_f" = ./Applications/Wren.app/Contents/MacOS/wren ] && continue
+    cmp -s "$UP/Payload/$c20_f" "$CP/Payload/$c20_f" || c20_bad="$c20_bad $c20_f"
+  done <"$WORK/files.u"
+  if [ -z "$c20_bad" ]; then pass "C20" "every file except the program is equal"; else fail "C20" "changed:$c20_bad"; fi
+}
+
+# C21 (ad-hoc): the signed program with the hardened runtime still loads and runs. Its exit status
+# must be below 128 (not killed). It runs inline: see the note on syspolicyd in the Mac memory.
+c21() {
+  if [ "$SIGNATURE" != adhoc ]; then return; fi
+  mkdir -p "$WORK/c21home"
+  c21_prog=$CP/Payload/Applications/Wren.app/Contents/MacOS/wren
+  (HOME=$WORK/c21home; export HOME; run_limited 60 "$c21_prog" --print) >"$WORK/c21.out" 2>&1
+  c21_rc=$?
+  if [ "$c21_rc" -lt 128 ]; then pass "C21" "the signed program runs (wren --print exit $c21_rc)"; else fail "C21" "the signed program was killed (wren --print exit $c21_rc): $(head -n 3 "$WORK/c21.out" | tr '\n' ' ')"; fi
 }
 
 # --- C15: the joined scripts against stubs, in the work folder ---
@@ -903,9 +1201,15 @@ mode_content() {
   PKG_SAME=
   PKG_NEXT=
   VERSION_NEXT=
+  SIGNATURE=none
+  TEAM_ID=
+  PKG_UNSIGNED=
   while [ "$#" -gt 0 ]; do
     [ "$#" -ge 2 ] || usage
     case $1 in
+      --signature) SIGNATURE=$2 ;;
+      --team-id) TEAM_ID=$2 ;;
+      --pkg-unsigned) PKG_UNSIGNED=$2 ;;
       --pkg) PKG=$2 ;;
       --version) VERSION=$2 ;;
       --programs) PROGRAMS=$2 ;;
@@ -918,6 +1222,10 @@ mode_content() {
   done
   if ! { [ -n "$PKG" ] && [ -n "$VERSION" ] && [ -n "$PROGRAMS" ]; }; then usage; fi
   if [ -n "$PKG_NEXT" ] && [ -z "$VERSION_NEXT" ]; then usage; fi
+  case $SIGNATURE in none | adhoc | developer-id) ;; *) usage ;; esac
+  if [ "$SIGNATURE" = developer-id ] && [ -z "$TEAM_ID" ]; then usage; fi
+  if [ -n "$PKG_UNSIGNED" ] && [ "$SIGNATURE" = none ]; then usage; fi
+  if [ -n "$PKG_UNSIGNED" ] && [ ! -f "$PKG_UNSIGNED" ]; then echo "run-tests: no such package: $PKG_UNSIGNED" >&2; exit 64; fi
   [ "$(uname -s)" = Darwin ] || { echo "run-tests: content mode needs a Mac" >&2; exit 77; }
   # A real install is never near a test.
   if [ -e "$APP_PATH" ] || [ -L "$APP_PATH" ] || [ -e "$PLIST_PATH" ] || [ -L "$PLIST_PATH" ] || pkgutil --pkg-info "$PKGID" >/dev/null 2>&1; then
@@ -946,6 +1254,8 @@ mode_content() {
   c13
   c14
   c14b
+  c20
+  c21
   c15
   summary
 }

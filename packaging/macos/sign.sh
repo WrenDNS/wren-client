@@ -330,7 +330,8 @@ if [ "$MODE" = developer-id ] || [ "$MODE" = notarize ]; then
 fi
 REC=$WORK/sign-record.txt
 : >"$REC"
-rec() { printf '%s\n' "$*" >>"$REC"; }
+# The record names no folder of this machine: the work, output and input folders are shortened.
+rec() { printf '%s\n' "$*" | sed -e "s|$WORK|<work>|g" -e "s|$OUT|<out>|g" -e "s|$PKG_DIR|<in>|g" >>"$REC"; }
 
 APPREL=Applications/Wren.app
 PROGREL=$APPREL/Contents/MacOS/wren
@@ -445,6 +446,7 @@ verify_app() {
 # The strip of a signature, to prove the signing changed only the signature: slice_proof SIGNED_PROG UNSIGNED_PROG.
 mask_linkedit() {
   otool -l "$1" | awk '
+    NR == 1 { next }
     /segname __LINKEDIT/ { seg = 1 }
     seg && $1 == "vmsize" { print "vmsize (masked)"; seg = 0; next }
     { print }'
@@ -640,18 +642,18 @@ case $PKG_NAME in *.unsigned.pkg) ;; *) die "the input name must end in .unsigne
 [ -f "$PKG_DIR/SHA256SUMS" ] || die "no SHA256SUMS beside the package"
 WANT_PKG=$(awk -v n="$PKG_NAME" '$2 == n { print $1 }' "$PKG_DIR/SHA256SUMS")
 [ "${#WANT_PKG}" -eq 64 ] || die "no single line for $PKG_NAME in SHA256SUMS"
-cp "$PKG" "$WORK/in.pkg"
-IN_HASH=$(hash_or_die "$WORK/in.pkg")
+cp "$PKG" "$WORK/in.unsigned.pkg"
+IN_HASH=$(hash_or_die "$WORK/in.unsigned.pkg")
 [ "$IN_HASH" = "$WANT_PKG" ] || die "the package does not match its line in SHA256SUMS"
-capture "$CHECKSIG" --check-signature "$WORK/in.pkg"
+capture "$CHECKSIG" --check-signature "$WORK/in.unsigned.pkg"
 has "$OUTTXT" "no signature" || die "the input already carries a package signature; sign only the unsigned build"
 
 # P3: the layout.
 step P3 "expand and check the layout"
 X=$WORK/x
-"$PKGUTIL" --expand-full "$WORK/in.pkg" "$X" || die "pkgutil --expand-full failed"
+"$PKGUTIL" --expand-full "$WORK/in.unsigned.pkg" "$X" || die "pkgutil --expand-full failed"
 n_comp=$(find "$X" -maxdepth 1 -name 'wren-component.pkg' | wc -l | tr -d ' ')
-[ "$n_comp" -eq 1 ] && [ -f "$X/Distribution" ] || die "the package must hold one wren-component.pkg and a Distribution"
+if [ "$n_comp" -ne 1 ] || [ ! -f "$X/Distribution" ]; then die "the package must hold one wren-component.pkg and a Distribution"; fi
 CP=$X/wren-component.pkg
 [ "$(xml_attr "$CP/PackageInfo" '<pkg-info' identifier)" = com.wrendns.wren.pkg ] || die "bad package identifier"
 [ "$(xml_attr "$CP/PackageInfo" '<pkg-info' version)" = "$VERSION" ] || die "the package version is not $VERSION"
