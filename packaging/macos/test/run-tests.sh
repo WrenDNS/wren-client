@@ -699,6 +699,8 @@ c10_signed() {
     case $c10_dr in *"$TEAM_ID"*) pass "C10" "designated requirement holds the Team ID" ;; *) fail "C10" "designated requirement lacks the Team ID" ;; esac
     case $c10_dr in *"$LABEL"*) pass "C10" "designated requirement holds the identifier" ;; *) fail "C10" "designated requirement lacks the identifier" ;; esac
   fi
+  c10_archs=$(lipo -archs "$prog" | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ')
+  eq C10 "signed program architectures" "arm64 x86_64 " "$c10_archs"
   for c10_p in arm64:aarch64 x86_64:x86_64; do
     c10_a=${c10_p%%:*}
     c10_d=${c10_p#*:}

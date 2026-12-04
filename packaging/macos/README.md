@@ -255,10 +255,12 @@ equal, `PackageInfo` and `Distribution` differ only in the size lines, and every
 except `MacOS/wren` and the new `_CodeSignature` (`test/expected-files-signed.txt` lists the two entries
 that signing adds). The signed program must equal the unsigned program slice by slice in everything but
 the signature: the header differs only in the two load command counts (the signature command is new, or
-the linker's own signature command is replaced), the load commands are equal except that command and the
-`__LINKEDIT` sizes, and every byte up to the signature is equal. The check reads the Mach-O structure with
-`otool` (`slice_signature_only` in `lib-pkg.sh`); it does not use `codesign --remove-signature`, whose
-result depends on the version of `codesign` and on whether the linker had signed the slice.
+the linker's own signature command is replaced), every raw byte of every other load command is equal
+except the two `__LINKEDIT` sizes (which are verified by value: `filesize` reaches the end of the file
+and `vmsize` is page-aligned), the signature lies inside `__LINKEDIT` after every segment and table,
+and every byte up to the signature is equal (with under 16 bytes of zero alignment padding at most).
+The check reads the raw Mach-O bytes directly with `od` and `awk` (`slice_signature_only` in
+`lib-pkg.sh`); it does not use `codesign --remove-signature` or `otool` text output.
 
 ### What to expect at the token
 

@@ -618,8 +618,22 @@ if /usr/bin/codesign --force --sign - --options runtime --identifier com.wrendns
     lipo -thin "$s3_a" "$S3D/wren" -output "$S3D/s-$s3_a"
     s3_try "$s3_a, as signed" 0 "$S3D/s-$s3_a" "$s3_u"
     s3_text=$(otool -l "$S3D/s-$s3_a" | awk '/sectname __text/ { f = 1 } f && $1 == "offset" { print $2; exit }')
-    s3_le=$(macho_facts "$S3D/s-$s3_a" | cut -d' ' -f5)
-    s3_sig=$(macho_facts "$S3D/s-$s3_a" | cut -d' ' -f3)
+    s3_facts=$(macho_inspect "$S3D/s-$s3_a" "$S3D" t)
+    s3_le=$(printf '%s\n' "$s3_facts" | cut -d' ' -f7)
+    s3_sig=$(printf '%s\n' "$s3_facts" | cut -d' ' -f5)
+    # Locate the __LINKEDIT segment command and its vmsize field (+32) directly in the raw bytes,
+    # plus a NUL-padding byte inside __LINKEDIT segname[16] (+23, invisible to otool C-string output).
+    s3_le_cmd=$(od -An -v -tu1 <"$S3D/t.hlc" | awk '
+      function u32(o) { return b[o] + b[o+1]*256 + b[o+2]*65536 + b[o+3]*16777216 }
+      { for (i = 1; i <= NF; i++) b[n++] = $i + 0 }
+      END {
+        pos = 32; ncmds = u32(16)
+        for (i = 0; i < ncmds; i++) {
+          cmd = u32(pos); csz = u32(pos + 4)
+          if (cmd == 25 && b[pos+8]==95 && b[pos+9]==95 && b[pos+10]==76 && b[pos+11]==73 && b[pos+12]==78 && b[pos+13]==75) { print pos; exit }
+          pos += csz
+        }
+      }')
     cp "$S3D/s-$s3_a" "$S3D/x"
     s3_flip "$S3D/x" $((s3_text + 64))
     s3_try "$s3_a, a byte of __TEXT" 1 "$S3D/x" "$s3_u"
@@ -630,12 +644,25 @@ if /usr/bin/codesign --force --sign - --options runtime --identifier com.wrendns
     s3_flip "$S3D/x" 42
     s3_try "$s3_a, a byte of a load command" 1 "$S3D/x" "$s3_u"
     cp "$S3D/s-$s3_a" "$S3D/x"
+    s3_flip "$S3D/x" $((s3_le_cmd + 23))
+    s3_try "$s3_a, a NUL-tail byte inside a segment name" 1 "$S3D/x" "$s3_u"
+    cp "$S3D/s-$s3_a" "$S3D/x"
+    s3_flip "$S3D/x" $((s3_le_cmd + 34))
+    s3_try "$s3_a, tampered __LINKEDIT vmsize" 1 "$S3D/x" "$s3_u"
+    cp "$S3D/s-$s3_a" "$S3D/x"
     printf 'x' >>"$S3D/x"
     s3_try "$s3_a, a byte after the signature" 1 "$S3D/x" "$s3_u"
     cp "$S3D/s-$s3_a" "$S3D/x"
-    s3_flip "$S3D/x" $((s3_sig - 1))
-    s3_try "$s3_a, the last byte before the signature" 1 "$S3D/x" "$s3_u"
-    if [ "$s3_a" = x86_64 ]; then s3_try "$s3_a, an unsigned slice as the signed one" 1 "$s3_u" "$s3_u"; fi
+    printf '\377' | dd of="$S3D/x" bs=1 seek=$((s3_sig - 1)) conv=notrunc 2>/dev/null
+    s3_try "$s3_a, a non-UTF-8 byte (0xff) before the signature" 1 "$S3D/x" "$s3_u"
+    if [ "$s3_a" = x86_64 ]; then
+      s3_try "$s3_a, an unsigned slice as the signed one" 1 "$s3_u" "$s3_u"
+      # Non-zero byte in the 16-byte header padding that LC_CODE_SIGNATURE overwrites on x86_64.
+      s3_usc=$(macho_inspect "$s3_u" "$S3D" tu | cut -d' ' -f3)
+      cp "$s3_u" "$S3D/u-pad"
+      s3_flip "$S3D/u-pad" $((32 + s3_usc + 4))
+      s3_try "$s3_a, non-zero header padding overwritten by LC_CODE_SIGNATURE" 1 "$S3D/s-$s3_a" "$S3D/u-pad"
+    fi
   done
 else
   fail "S10" "the real codesign could not sign a copy of the program"

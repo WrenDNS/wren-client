@@ -512,15 +512,17 @@ verify_app() {
 }
 
 # Proof that signing changed only the signature, slice by slice: slice_proof SIGNED_PROG UNSIGNED_PROG.
-# The comparison is slice_signature_only of lib-pkg.sh (it reads the Mach-O structure and does not
-# use codesign --remove-signature, whose result depends on the codesign version).
+# The comparison is slice_signature_only of lib-pkg.sh (it reads the raw Mach-O structure directly
+# and does not use codesign --remove-signature, whose result depends on the codesign version).
 slice_proof() {
+  _sp_archs=$(lipo -archs "$1" | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ')
+  [ "$_sp_archs" = "arm64 x86_64 " ] || $ERRFN "the signed program architectures changed: $_sp_archs"
   for _sp_a in arm64 x86_64; do
     lipo -thin "$_sp_a" "$1" -output "$WORK/sp-s-$_sp_a" || $ERRFN "lipo -thin failed on the signed program"
     lipo -thin "$_sp_a" "$2" -output "$WORK/sp-u-$_sp_a" || $ERRFN "lipo -thin failed on the unsigned program"
     slice_signature_only "$WORK/sp-s-$_sp_a" "$WORK/sp-u-$_sp_a" "$WORK" || $ERRFN "the signed $_sp_a slice differs from the unsigned one beyond its signature: $PKG_ERR"
   done
-  rm -f "$WORK"/sp-* "$WORK"/lc-? "$WORK"/h-? "$WORK"/b-?
+  rm -f "$WORK"/sp-* "$WORK"/s.hdr "$WORK"/s.hlc "$WORK"/s.masked "$WORK"/u.hdr "$WORK"/u.hlc "$WORK"/u.masked "$WORK"/hpad "$WORK"/pad "$WORK"/b-s "$WORK"/b-u
 }
 
 # pkg_sig_check FILE: the checks of the package signature (S8). Sets SIGTXT.
