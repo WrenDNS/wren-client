@@ -27,6 +27,11 @@ jobs:
         shell: bash
         run: sh packaging/repro/test/run-tests.sh
 
+      - name: Tests of the Windows signing scripts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pwsh -NoProfile -File packaging/windows/test/sign-tests.ps1
+
       # The toolchain is the one pinned in rust-toolchain.toml; rustup installs it on first use.
       - name: Check formatting
         run: cargo fmt --all -- --check
