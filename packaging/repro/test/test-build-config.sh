@@ -179,5 +179,16 @@ bp=$tmp/up/inner/packaging/repro/build-programs.sh
 expect_exit "a .cargo/config.toml in a parent folder" 64 $base -- --print-config linux-x86_64
 bp=$bp_save
 
+# 7. The parent-folder walk never probes //.cargo (which MSYS2 treats as a UNC path \\.cargo, and
+# POSIX leaves implementation-defined).
+# shellcheck disable=SC2086
+env $base sh -x "$bp" --print-config linux-x86_64 >"$tmp/out" 2>"$tmp/err"
+got=$?
+if [ "$got" -eq 0 ] && ! grep -q -F '//.cargo' "$tmp/err"; then
+  ok
+else
+  bad "the parent walk probed //.cargo or failed (exit $got)"
+fi
+
 echo "test-build-config: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
