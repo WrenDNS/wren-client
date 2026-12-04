@@ -369,7 +369,7 @@ build_target=$work/target
 echo "rebuild-verify: building set $SET offline (CARGO_NET_OFFLINE=true)"
 if ! (
   export CARGO_NET_OFFLINE=true
-  export CARGO_TARGET_DIR=$build_target
+  export CARGO_TARGET_DIR="$build_target"
   sh "$src_dir/packaging/repro/build-programs.sh" "$SET" "$build_out"
 ); then
   die_fail "offline build-programs.sh failed for set $SET"
