@@ -478,9 +478,29 @@ try {
         $fakeWin = Join-Path $fakeRepo 'packaging\windows'
         $fakeWix = Join-Path $fakeWin 'wix'
         $stubIn = Join-Path $e2e 'in-programs'
-        New-Item -ItemType Directory -Path $fakeWix, $stubIn | Out-Null
+        New-Item -ItemType Directory -Path $fakeRepo, $stubIn | Out-Null
 
-        # Copy signing scripts into a locked-down temp repo so ACL checks pass on any drive, and
+        # Lock ACL on fakeRepo with ContainerInherit+ObjectInherit before creating children so every
+        # subfolder (including packaging\) and file inherits current user + SYSTEM + Administrators only.
+        $meSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
+        $admSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+        $inhFlags = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
+                    [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+        $propNone = [System.Security.AccessControl.PropagationFlags]::None
+        $repoAcl = Get-PathAcl -Path $fakeRepo
+        $repoAcl.SetAccessRuleProtection($true, $false)
+        foreach ($oldRule in @($repoAcl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
+            [void]$repoAcl.RemoveAccessRule($oldRule)
+        }
+        foreach ($sid in @($meSid, $sysSid, $admSid)) {
+            $repoAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inhFlags, $propNone, 'Allow')))
+        }
+        Set-PathAclCompat -Path $fakeRepo -Acl $repoAcl
+
+        New-Item -ItemType Directory -Path $fakeWix | Out-Null
+
+        # Copy signing scripts into the locked-down temp repo so ACL checks pass on any drive, and
         # copy the real build outputs into stubIn outside fakeRepo.
         Copy-Item -LiteralPath (Join-Path $RootDir 'LICENSE') -Destination (Join-Path $fakeRepo 'LICENSE')
         foreach ($f in @('sign.ps1', 'lib-sign.ps1', 'build.ps1', 'check-imports.ps1')) {
@@ -488,39 +508,12 @@ try {
         }
         Copy-Item -LiteralPath (Join-Path $WinDir 'wix\Product.wxs') -Destination (Join-Path $fakeWix 'Product.wxs')
 
-        # Lock ACLs on the temporary signing checkout (current user + SYSTEM + Administrators only).
-        $meSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-        $sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
-        $admSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
-        foreach ($p in @(
-                $fakeRepo, $fakeWin, $fakeWix,
-                (Join-Path $fakeRepo 'LICENSE'),
-                (Join-Path $fakeWin 'sign.ps1'),
-                (Join-Path $fakeWin 'lib-sign.ps1'),
-                (Join-Path $fakeWin 'build.ps1'),
-                (Join-Path $fakeWin 'check-imports.ps1'),
-                (Join-Path $fakeWix 'Product.wxs'))) {
-            $acl = Get-PathAcl -Path $p
-            $acl.SetAccessRuleProtection($true, $false)
-            foreach ($sid in @($meSid, $sysSid, $admSid)) {
-                $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'Allow')))
-            }
-            Set-PathAclCompat -Path $p -Acl $acl
-        }
-
         # Patch only the temp copy's lib-sign.ps1 so Get-AuthenticodeSignature is skipped in stub mode
         # (signtool verify /pa /v output parsing and Test-PeSignatureOnly still run in full!).
         $tempLib = Join-Path $fakeWin 'lib-sign.ps1'
         $libTxt = [System.IO.File]::ReadAllText($tempLib)
         $libTxt = $libTxt.Replace("Get-Command -Name 'Get-AuthenticodeSignature'", "Get-Command -Name 'WrenStubDisabledAuthCmd'")
         Write-Utf8NoBom -Path $tempLib -Content $libTxt
-        # Re-apply locked ACL on tempLib after rewrite.
-        $tAcl = Get-PathAcl -Path $tempLib
-        $tAcl.SetAccessRuleProtection($true, $false)
-        foreach ($sid in @($meSid, $sysSid, $admSid)) {
-            $tAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'Allow')))
-        }
-        Set-PathAclCompat -Path $tempLib -Acl $tAcl
 
         Copy-Item -LiteralPath (Join-Path $ProgramsDir 'wren.exe') -Destination (Join-Path $stubIn 'wren.exe')
         Copy-Item -LiteralPath (Join-Path $ProgramsDir 'wren_msi_ca.dll') -Destination (Join-Path $stubIn 'wren_msi_ca.dll')
