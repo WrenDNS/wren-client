@@ -148,7 +148,7 @@ bytes_of() {
   _bo_to=$3
   _bo_out=$4
   _bo_n=$((_bo_to - _bo_from))
-  [ "$_bo_from" -ge 0 ] && [ "$_bo_n" -ge 0 ] || return 1
+  if ! { [ "$_bo_from" -ge 0 ] && [ "$_bo_n" -ge 0 ]; }; then return 1; fi
   if [ "$_bo_n" -eq 0 ]; then
     : >"$_bo_out"
     return 0
@@ -176,7 +176,7 @@ macho_inspect() {
   _mi_p=$3
   [ -r "$_mi_f" ] || return 1
   _mi_size=$(wc -c <"$_mi_f" | tr -d ' ')
-  [ -n "$_mi_size" ] && [ "$_mi_size" -ge 32 ] || return 1
+  if ! { [ -n "$_mi_size" ] && [ "$_mi_size" -ge 32 ]; }; then return 1; fi
   bytes_of "$_mi_f" 0 32 "$_mi_w/$_mi_p.hdr" || return 1
   _mi_hdr=$(od -An -v -tu1 <"$_mi_w/$_mi_p.hdr" | awk -v size="$_mi_size" '
     function u32(o) { return b[o] + b[o+1]*256 + b[o+2]*65536 + b[o+3]*16777216 }
@@ -339,16 +339,25 @@ slice_signature_only() {
   _ss_ucpu=${12} _ss_un=${13} _ss_uc=${14} _ss_usigc=${15} _ss_uo=${16} _ss_uz=${17} _ss_ulo=${18} _ss_uls=${19} _ss_ulv=${20} _ss_umax=${21} _ss_usize=${22}
   : "$_ss_ulv" "$_ss_umax"
   [ "$_ss_scpu" -eq "$_ss_ucpu" ] || { pkg_fail "the signed slice architecture differs from the unsigned slice"; return 1; }
-  [ "$_ss_ssigc" -eq 1 ] && [ "$_ss_sz" -gt 0 ] || { pkg_fail "the signed slice has no code signature"; return 1; }
-  [ $((_ss_so + _ss_sz)) -eq "$_ss_size" ] && [ $((_ss_lo + _ss_ls)) -eq "$_ss_size" ] ||
-    { pkg_fail "the signature of the signed slice does not end at the end of __LINKEDIT and of the file"; return 1; }
+  if ! { [ "$_ss_ssigc" -eq 1 ] && [ "$_ss_sz" -gt 0 ]; }; then
+    pkg_fail "the signed slice has no code signature"
+    return 1
+  fi
+  if ! { [ $((_ss_so + _ss_sz)) -eq "$_ss_size" ] && [ $((_ss_lo + _ss_ls)) -eq "$_ss_size" ]; }; then
+    pkg_fail "the signature of the signed slice does not end at the end of __LINKEDIT and of the file"
+    return 1
+  fi
   _ss_page=4096
-  [ "$_ss_scpu" -eq 16777228 ] && _ss_page=16384
-  [ "$_ss_lv" -ge "$_ss_ls" ] && [ "$_ss_lv" -lt $((_ss_ls + 16384)) ] && [ $((_ss_lv % _ss_page)) -eq 0 ] ||
-    { pkg_fail "the __LINKEDIT vmsize of the signed slice does not match its filesize"; return 1; }
+  if [ "$_ss_scpu" -eq 16777228 ]; then _ss_page=16384; fi
+  if ! { [ "$_ss_lv" -ge "$_ss_ls" ] && [ "$_ss_lv" -lt $((_ss_ls + 16384)) ] && [ $((_ss_lv % _ss_page)) -eq 0 ]; }; then
+    pkg_fail "the __LINKEDIT vmsize of the signed slice does not match its filesize"
+    return 1
+  fi
   if [ "$_ss_usigc" -eq 1 ]; then
-    [ "$_ss_uz" -gt 0 ] && [ $((_ss_uo + _ss_uz)) -eq "$_ss_usize" ] && [ $((_ss_ulo + _ss_uls)) -eq "$_ss_usize" ] ||
-      { pkg_fail "the linker signature of the unsigned slice does not end at the end of __LINKEDIT and of the file"; return 1; }
+    if ! { [ "$_ss_uz" -gt 0 ] && [ $((_ss_uo + _ss_uz)) -eq "$_ss_usize" ] && [ $((_ss_ulo + _ss_uls)) -eq "$_ss_usize" ]; }; then
+      pkg_fail "the linker signature of the unsigned slice does not end at the end of __LINKEDIT and of the file"
+      return 1
+    fi
     _ss_eu=$_ss_uo
     _ss_dn=0
     _ss_dc=0
@@ -358,8 +367,10 @@ slice_signature_only() {
     _ss_dn=1
     _ss_dc=16
   fi
-  [ "$_ss_sn" -eq $((_ss_un + _ss_dn)) ] && [ "$_ss_sc" -eq $((_ss_uc + _ss_dc)) ] ||
-    { pkg_fail "the header of the signed slice holds other load command counts than signing explains"; return 1; }
+  if ! { [ "$_ss_sn" -eq $((_ss_un + _ss_dn)) ] && [ "$_ss_sc" -eq $((_ss_uc + _ss_dc)) ]; }; then
+    pkg_fail "the header of the signed slice holds other load command counts than signing explains"
+    return 1
+  fi
   cmp -s "$_ss_w/s.masked" "$_ss_w/u.masked" ||
     { pkg_fail "the header or load commands differ beyond the signature and the __LINKEDIT sizes"; return 1; }
   if [ "$_ss_dc" -gt 0 ]; then
@@ -369,8 +380,10 @@ slice_signature_only() {
       { pkg_fail "adding LC_CODE_SIGNATURE overwrote non-zero bytes after the load commands"; return 1; }
   fi
   _ss_from=$((32 + _ss_sc))
-  [ "$_ss_so" -ge "$_ss_from" ] && [ "$_ss_eu" -ge "$_ss_from" ] && [ "$_ss_so" -ge "$_ss_lo" ] && [ "$_ss_so" -ge "$_ss_smax" ] ||
-    { pkg_fail "the signature offset overlaps the header, segments or __LINKEDIT data"; return 1; }
+  if ! { [ "$_ss_so" -ge "$_ss_from" ] && [ "$_ss_eu" -ge "$_ss_from" ] && [ "$_ss_so" -ge "$_ss_lo" ] && [ "$_ss_so" -ge "$_ss_smax" ]; }; then
+    pkg_fail "the signature offset overlaps the header, segments or __LINKEDIT data"
+    return 1
+  fi
   _ss_to=$_ss_eu
   _ss_hi=$_ss_so
   if [ "$_ss_so" -lt "$_ss_to" ]; then _ss_to=$_ss_so; _ss_hi=$_ss_eu; fi
