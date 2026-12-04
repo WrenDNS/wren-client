@@ -557,3 +557,77 @@ three numbers, does not remove it and becomes a second product, as before.
 versions of itself"), because the row that removes products includes the package's own version.
 That is the intended behaviour. `build.ps1` runs `light` without `-wx` and checks only its exit
 code, so the warning does not fail the build; it stays visible in the build log.
+
+## Signing (build step 11)
+
+`sign.ps1` signs the Windows release artefacts using **Microsoft Artifact Signing** (`signtool.exe`
+with `Azure.CodeSigning.Dlib.dll`, a freshly generated `metadata.json`, and RFC 3161 timestamping;
+design sections 8.1, 8.2, 8.3, 8.6 and 12 step 11). It runs on the Windows signing host only and
+never runs `cargo`, `rustc` or any build script: it reads only the unsigned build artefacts
+(`wren.exe`, `wren_msi_ca.dll` and their `SHA256SUMS`), CI's independent program hash list
+(`programs-SHA256SUMS.txt`), and this checkout's `build.ps1`, `wix/Product.wxs` and `LICENSE`.
+
+```powershell
+packaging\windows\sign.ps1 -Mode sign -Version V -Manufacturer Wren `
+  -ProgramsDir <build-out> -CiSums <ci-programs-SHA256SUMS.txt> -WixBin <wix314> [-PlanOnly] [-Prompt]
+
+packaging\windows\sign.ps1 -Mode verify -Msi <wren-V.msi> -Version V [-Manufacturer Wren] `
+  [-ProgramsDir <build-out>] [-CiSums <ci-programs-SHA256SUMS.txt>]
+```
+
+### What is signed and verified
+
+Every Windows release makes **exactly three** Artifact Signing calls (matched against the
+`SignTransactions` diagnostic log after each release):
+
+1. `wren.exe` — signed with `/fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib ... /dmdf ...`.
+2. `wren_msi_ca.dll` — signed with the same flags.
+3. `wren-<Version>.msi` — assembled from the signed `wren.exe`, signed `wren_msi_ca.dll` and
+   `LICENSE` via `build.ps1`, then signed with the same flags and `/d "Wren"`.
+
+After each PE is signed, `sign.ps1` verifies:
+- `signtool.exe verify /pa /v` (default Authenticode policy, SHA-256 file hash, verified timestamp,
+  and 0 errors) and `Get-AuthenticodeSignature` (`Valid`, publisher matching
+  `WREN_WIN_SIGN_PUBLISHER`, timestamp certificate present).
+- **PE signature-only structural proof (`Test-PeSignatureOnly` in `lib-sign.ps1`):** compares the
+  signed PE32+ file against the unsigned CI-verified input byte for byte and proves that only the
+  4-byte `CheckSum`, the 8-byte `IMAGE_DIRECTORY_ENTRY_SECURITY` entry, under 8 zero alignment
+  bytes, and valid `WIN_CERTIFICATE` (`0x0200` / `0x0002` PKCS#7) entries ending at EOF changed.
+
+After the MSI is signed, `sign.ps1` verifies its Authenticode signature, reads `ProductVersion`,
+`Manufacturer` and `UpgradeCode` from the MSI `Property` table directly through `msi.dll`, extracts
+the embedded `WrenMsiCa` binary and `wren.cab` (`WrenExe`), and checks that both embedded files
+match the signed SHA-256 hashes byte for byte.
+
+### Runtime environment variables
+
+All service values are supplied at run time; none has a default in this repository. Placeholders:
+`<REGION>`, `<ACCOUNT>`, `<PROFILE>`, `<PUBLISHER>`.
+
+```powershell
+$env:WREN_WIN_SIGN_ENDPOINT      = 'https://<REGION>.codesigning.azure.net'
+$env:WREN_WIN_SIGN_ACCOUNT       = '<ACCOUNT>'
+$env:WREN_WIN_SIGN_PROFILE       = '<PROFILE>'
+$env:WREN_WIN_SIGN_PUBLISHER     = '<PUBLISHER>'
+# Single allowed Azure.Identity provider (default: EnvironmentCredential). Every other
+# DefaultAzureCredential provider is placed in ExcludeCredentials in the temporary metadata.json.
+$env:WREN_WIN_SIGN_CREDENTIAL    = 'EnvironmentCredential'
+# Optional overrides:
+# $env:WREN_WIN_SIGN_TIMESTAMP_URL = 'http://timestamp.acs.microsoft.com'
+# $env:WREN_WIN_SIGN_TOOL          = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe'
+# $env:WREN_WIN_SIGN_DLIB          = "$env:LOCALAPPDATA\Microsoft\MicrosoftArtifactSigningClientTools\Azure.CodeSigning.Dlib.dll"
+# $env:WREN_WIN_SIGN_OUT           = '<empty output folder>'
+```
+
+`-PlanOnly` checks checkout ACLs, copies and verifies both binaries against the build and CI lists,
+checks imports and unsigned PE structure, rehearses MSI assembly in a temporary folder, prints the
+3-signature summary, and exits `0` without calling `signtool.exe` or creating the output folder.
+
+### Signing tests
+
+`test/sign-tests.ps1` checks PowerShell AST syntax, static security invariants, `metadata.json`
+`ExcludeCredentials` isolation, ACL checks, adversarial PE32+ tamper detection (`Test-PeSignatureOnly`),
+argument/environment refusals, and — when given `-ProgramsDir` and `-WixBin` (as in the `Windows MSI`
+workflow) — an end-to-end stubbed run covering `-PlanOnly`, the 3-call signing flow, real MSI
+assembly and embedded payload extraction, `verify` mode, and tamper refusal during signing. Nothing
+in CI uses any signing identity, credential, or network signing service.
