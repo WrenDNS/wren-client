@@ -25,21 +25,17 @@
 #
 # The package is unsigned: its file name carries ".unsigned" and it is not a release (design 8.1).
 #
-# STEP 11 (not here): no signing, no notarisation, no Team ID, no entitlements file.
-#   Order then: stage, sign the program, sign the bundle (the uninstall file is already in
-#   Resources, so the seal covers it), pkgbuild, sign the package, notarise, staple. No ad-hoc
-#   signature goes into the unsigned package.
+# Signing is step 11 and has its own script: packaging/macos/sign.sh signs the program in this
+# package, builds the package again from the signed files (through lib-pkg.sh, as here), signs it,
+# notarises and staples. No ad-hoc signature goes into the unsigned package.
 
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 # shellcheck source=packaging/repro/lib.sh
 . "$ROOT/packaging/repro/lib.sh"
-
-# The result of gate E0 (does the package change the owner or mode of /Applications?). 0: the
-# Bom entry of /Applications stays as pkgbuild writes it. 1: fallback (a), the component says
-# overwrite-permissions="false", so the existing folder keeps its owner and mode.
-APPLICATIONS_KEEP_PERMISSIONS=0
+# shellcheck source=packaging/macos/lib-pkg.sh
+. "$ROOT/packaging/macos/lib-pkg.sh"
 
 die() {
   echo "wren-pkg: $*" >&2
@@ -94,6 +90,11 @@ STAGE=$WORK/root
 SCRIPTS=$WORK/scripts
 APP=$STAGE/Applications/Wren.app
 MAC=$ROOT/packaging/macos
+# The tools of lib-pkg.sh, by the bare names this script has always used.
+PKGBUILD=pkgbuild
+PRODUCTBUILD=productbuild
+PKGUTIL=pkgutil
+XATTR=xattr
 
 # The program must be the one the shared build made, byte for byte. The checks read a private
 # copy, and that copy goes into the package, so the file cannot change between check and use.
@@ -151,41 +152,17 @@ done
 
 # The staged tree must be exactly the list. Owners are not compared here (the builder is not root;
 # pkgbuild --ownership recommended writes root:wheel, and the content test reads the Bom).
-(cd "$STAGE" && find . -exec stat -f '%Lp %N' {} + | LC_ALL=C sort -k2) >"$WORK/staged.txt"
-grep -v '^#' "$MAC/test/expected-files.txt" | awk '{ print $1 " " $3 }' | LC_ALL=C sort -k2 >"$WORK/expected.txt"
-if ! diff "$WORK/expected.txt" "$WORK/staged.txt" >"$WORK/tree.diff"; then
-  cat "$WORK/tree.diff" >&2
-  die "the staged tree differs from test/expected-files.txt"
-fi
+pkg_tree_check "$STAGE" "$WORK" "$MAC/test/expected-files.txt" || die "the staged tree differs from test/expected-files.txt"
 
-# Every file gets the commit time, and no extended attribute goes into the package. TZ=UTC0 is
-# needed: touch -t reads local time, and the Bom must not depend on the zone.
-xattr -cr "$STAGE" "$SCRIPTS"
+# Every file gets the commit time, and no extended attribute goes into the package.
 STAMP=$(TZ=UTC0 date -u -r "$SDE" +%Y%m%d%H%M.%S)
-find "$STAGE" "$SCRIPTS" -exec env TZ=UTC0 touch -h -t "$STAMP" {} +
-
-pkgbuild --root "$STAGE" --component-plist "$MAC/component.plist" --scripts "$SCRIPTS" \
-  --identifier com.wrendns.wren.pkg --version "$VERSION" --install-location / \
-  --ownership recommended --min-os-version 13.0 --compression latest --quiet "$WORK/wren-component.pkg"
-
-if [ "$APPLICATIONS_KEEP_PERMISSIONS" = 1 ]; then
-  pkgutil --expand "$WORK/wren-component.pkg" "$WORK/cx"
-  grep -q 'overwrite-permissions="true"' "$WORK/cx/PackageInfo" || die "PackageInfo has no overwrite-permissions=\"true\" to change"
-  sed 's/overwrite-permissions="true"/overwrite-permissions="false"/' "$WORK/cx/PackageInfo" >"$WORK/cx/PackageInfo.new"
-  mv "$WORK/cx/PackageInfo.new" "$WORK/cx/PackageInfo"
-  rm -f "$WORK/wren-component.pkg"
-  pkgutil --flatten "$WORK/cx" "$WORK/wren-component.pkg"
-  pkgutil --expand "$WORK/wren-component.pkg" "$WORK/cx-check"
-  grep -q 'overwrite-permissions="false"' "$WORK/cx-check/PackageInfo" || die "the flattened component does not keep permissions"
-  if grep -q 'overwrite-permissions="true"' "$WORK/cx-check/PackageInfo"; then
-    die "the flattened component still overwrites permissions"
-  fi
-  rm -rf "$WORK/cx" "$WORK/cx-check"
-fi
+pkg_normalise "$STAMP" "$STAGE" "$SCRIPTS"
 
 sed "s/@VERSION@/$VERSION/" "$MAC/distribution.xml" >"$WORK/distribution.xml"
 PKG=wren-$VERSION.unsigned.pkg
-productbuild --quiet --distribution "$WORK/distribution.xml" --package-path "$WORK" "$OUT/$PKG"
+# The component is written as $WORK/wren-component.pkg, the package path of productbuild.
+pkg_assemble "$STAGE" "$SCRIPTS" "$VERSION" "$APPLICATIONS_KEEP_PERMISSIONS" "$WORK/distribution.xml" "$WORK" "$OUT/$PKG" ||
+  { rc=$?; if [ -n "$PKG_ERR" ]; then die "$PKG_ERR"; fi; exit "$rc"; }
 
 # No path of this machine may be in the payload or in the package. The needles are the checkout,
 # the output, the work folder and the home folder.
@@ -193,12 +170,10 @@ productbuild --quiet --distribution "$WORK/distribution.xml" --package-path "$WO
 # package that holds such a path is removed.
 printf '%s\n' "$ROOT" "$OUT" "$WORK" "$HOME" >"$WORK/needles"
 scan() {
-  if ! find "$1" -type f -exec sh "$ROOT/packaging/repro/scan-paths.sh" "$WORK/needles" {} + >"$WORK/scan.txt"; then
-    grep -v '^clean: ' "$WORK/scan.txt" >&2 || true
-    rm -f "$OUT/$PKG"
+  pkg_scan "$WORK/needles" "$1" "$OUT/$PKG" || {
     echo "wren-pkg: a path of this machine is in $2" >&2
     exit 1
-  fi
+  }
 }
 scan "$STAGE" "the staged files"
 pkgutil --expand-full "$OUT/$PKG" "$WORK/expanded"

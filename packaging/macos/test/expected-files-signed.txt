@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The two entries that signing adds to expected-files.txt (sign.sh, design 8.1): the seal of the app
+# bundle. Same columns: mode, owner:group, path. Signed and ad-hoc packages have exactly
+# expected-files.txt plus these lines.
+755 root:wheel ./Applications/Wren.app/Contents/_CodeSignature
+644 root:wheel ./Applications/Wren.app/Contents/_CodeSignature/CodeResources

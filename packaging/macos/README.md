@@ -2,9 +2,10 @@
 # macOS package of the wren program
 
 Design sections 5.1, 5.3, 7.2, 8.3 and 12 step 9. The package installs `Wren.app` in `/Applications`
-and a launch agent for every user, for macOS 13 and later, on arm64 and x86_64. It is **unsigned**
-and **not a release** (design 8.1): signing, notarisation and the keychain entitlement are build step
-11 and belong to the owner. Nothing here reads, creates or asks for a key, a certificate or a Team ID.
+and a launch agent for every user, for macOS 13 and later, on arm64 and x86_64. `build.sh` makes
+an **unsigned** package, which is **not a release** (design 8.1). Signing, notarisation and the keychain
+entitlement are build step 11 and belong to the owner: `sign.sh` (see "Signing") does the first two. Nothing
+in this folder holds a key, a certificate, a Team ID or any other credential; they are given at run time.
 
 The bundle identifier and the launch agent label are `com.wrendns.wren`. The package identifier is
 `com.wrendns.wren.pkg`.
@@ -170,6 +171,11 @@ sudo env WREN_TEST_MACHINE=yes sh packaging/macos/test/run-tests.sh install --i-
   and checks the presence file of each signed-in user. The run copies the packages and the program into
   a root-only work folder and deletes only what it made.
 
+`test/sign-tests.sh --pkg <unsigned package> --version <V> --programs <dir>` (a Mac, no root) runs a copy of
+`sign.sh` against stubs; see "Ad-hoc mode". The `scripts` mode also checks `sign.sh` and `lib-pkg.sh` (syntax,
+the greps of the signing call and the notary key, and the refusals with exit 64).
+The `content` mode takes `--signature none|adhoc|developer-id`, `--team-id <T>` and `--pkg-unsigned <file>`.
+
 Guards: `install` exits 77 with no change unless every one of these holds, checked before anything is
 written. The cleanup runs only after them.
 1. `--i-am-on-a-test-machine` and `WREN_TEST_MACHINE=yes`.
@@ -207,22 +213,188 @@ machine is the only place it runs.
   `build.sh` (0 now). If E0 shows a change, the fallback sets `overwrite-permissions="false"` in the
   component, and `test/expected-files.txt` and the content test change with it. Until then the `Bom` records
   `./Applications` as `root:wheel 0755`.
-- The package is unsigned, and so is the program in it. Nothing here claims an install or Gatekeeper result
-  for an unsigned package.
+- The package from `build.sh` is unsigned, and so is the program in it. Nothing here claims an install or
+  Gatekeeper result for an unsigned package or an ad-hoc one.
 
-## Not done until signing (build step 11)
+## Signing (build step 11)
 
-- Signing of the program and the bundle, inside out, with the hardened runtime, a timestamp and the
-  identifier `com.wrendns.wren`; no `--deep`; the entitlements file with the keychain access group
-  (`<Team ID>.com.wrendns.wren`, which needs the owner's Team ID).
-- Signing of the package with the Developer ID installer identity, notarisation, stapling, and the checks
-  `spctl --assess --type install` and `pkgutil --check-signature`.
-- The designated requirement of the signed bundle, and the content test's `--signed` option (the
-  comparison with the thin slices after `codesign --remove-signature`). Neither exists yet.
-- The file name `.unsigned` is replaced by the signed name. The content test (C01) fails when the name lacks
-  `.unsigned` and the package has no signature.
-- The four-field `CFBundleVersion` under notarisation (the fallback is `X.Y.Z`).
-- `build.sh` has a comment block headed `STEP 11 (not here)` with the same list.
+`sign.sh` is the attended signing step. It runs on a Mac, run by the owner at the Mac, with the Developer
+ID identities on a hardware token (PIV smart card; the keys cannot be exported). It never runs a
+compiler, a build script or anything from the build account's tree: it reads only the artefact (the
+unsigned package of `build.sh`) and the hash lists. `build.sh` and `sign.sh` build the package through
+the same code, `lib-pkg.sh`, so the signed package is built exactly as the unsigned one.
+
+```sh
+packaging/macos/sign.sh adhoc        --pkg F --version V [--ci-sums F]
+packaging/macos/sign.sh developer-id --pkg F --version V --ci-sums F [--plan-only]
+packaging/macos/sign.sh notarize     --pkg F --version V [--submission-id UUID]
+packaging/macos/sign.sh verify       --pkg F --version V [--ci-sums F] (--adhoc | --developer-id)
+```
+
+### What is signed, and why one `codesign` call
+
+1. `Wren.app`, with one `codesign` call: `--sign <identity> --timestamp --options runtime --identifier
+   com.wrendns.wren`. No `--deep`, no `--force`, no entitlements, no `--keychain`. The bundle signature is
+   the signature of its main program `Contents/MacOS/wren`, so it is one signature per architecture (two for
+   the universal program). Signing the program on its own first would cost more touches and be overwritten.
+   There is no other Mach-O file and no nested code.
+2. The product package, with `productsign --sign <identity> --timestamp`. The component package inside is
+   not signed on its own.
+
+Sealed by the bundle signature, not signed on their own: `Info.plist`, `Resources/Wren.icns`,
+`Resources/LICENSE`, `Resources/uninstall`. Covered by the package signature only: `preinstall`,
+`postinstall` and the launch agent file.
+
+The hardened runtime (`--options runtime`) is set with no entitlements: notarisation needs it and a secure
+timestamp, the program is native code with no JIT and links only system libraries (content check C11), and
+`get-task-allow` would be refused. The keychain access group entitlement (`<TEAM_ID>.com.wrendns.wren`) is
+not part of this step: it probably needs a provisioning profile in the bundle, which changes the file list.
+
+The package is built again from the signed files and compared with the unsigned input: the scripts are
+equal, `PackageInfo` and `Distribution` differ only in the size lines, and every payload file is equal
+except `MacOS/wren` and the new `_CodeSignature` (`test/expected-files-signed.txt` lists the two entries
+that signing adds). The signed program must equal the unsigned program slice by slice in everything but
+the signature: the header differs only in the two load command counts (the signature command is new, or
+the linker's own signature command is replaced), every raw byte of every other load command is equal
+except the two `__LINKEDIT` sizes (which are verified by value: `filesize` reaches the end of the file
+and `vmsize` is page-aligned), the signature lies inside `__LINKEDIT` after every segment and table,
+and every byte up to the signature is equal (with under 16 bytes of zero alignment padding at most).
+The check reads the raw Mach-O bytes directly with `od` and `awk` (`slice_signature_only` in
+`lib-pkg.sh`); it does not use `codesign --remove-signature` or `otool` text output.
+
+### What to expect at the token
+
+| Step | Tool | PIN prompts | Touches |
+|---|---|---|---|
+| 1 | `codesign` of `Wren.app` | 1 | 2 (one per architecture; not yet measured on the universal program) |
+| 2 | `productsign` | 2 | 2 |
+
+The summary before step 1 states these counts, the SHA-256 of the input, of the program and of each sealed
+or covered file. A PIN prompt or a blink beyond the counts: do not answer, press Ctrl-C. The hash of the new
+package is shown before step 2.
+
+### Once per signing Mac
+
+- The `Developer ID Certification Authority` intermediate (G2) in a keychain. Download `DeveloperIDG2CA.cer`
+  from Apple's certificate authority page, check
+  `openssl x509 -inform DER -in DeveloperIDG2CA.cer -noout -fingerprint -sha256` against `G2_SHA256` at the
+  top of `sign.sh`, then `security add-certificates DeveloperIDG2CA.cer`. The script never adds it.
+- Gatekeeper on (`spctl --status` says `assessments enabled`). The script never changes it.
+- The Command Line Tools with `notarytool` and `stapler`; a network.
+
+### Owner's run
+
+Set these in the signing account's shell; none has a default, and none is written to a file of this
+repository. Placeholders here: `<NAME>`, `<TEAM_ID>`, `<KEY_ID>`, `<ISSUER_ID>`.
+
+```sh
+export WREN_SIGN_APP_IDENTITY='Developer ID Application: <NAME> (<TEAM_ID>)'
+export WREN_SIGN_INSTALLER_IDENTITY='Developer ID Installer: <NAME> (<TEAM_ID>)'
+export WREN_SIGN_TEAM_ID='<TEAM_ID>'
+export WREN_NOTARY_KEY='/Volumes/<DRIVE>/AuthKey_<KEY_ID>.p8'
+export WREN_NOTARY_KEY_ID='<KEY_ID>'
+export WREN_NOTARY_ISSUER='<ISSUER_ID>'
+# Recommended: the SHA-256 of each public certificate (from the public certificate files), so that a
+# keychain identity with the same name cannot be used by mistake.
+export WREN_SIGN_APP_CERT_SHA256='<64 hex digits>'
+export WREN_SIGN_INSTALLER_CERT_SHA256='<64 hex digits>'
+```
+
+1. Build account, token not plugged in: `build.sh` from the signed release tag. Fetch CI's
+   `programs-SHA256SUMS.txt` for the same commit. `build.sh` is not yet the offline, throwaway rebuild of
+   design 8.3 (`cargo fetch --locked`, then `--offline` with no network). Until it is, the comparison of the
+   rebuild with CI is the only part of 8.3 that is checked.
+2. Signing account, in the Mac's own Terminal (not over SSH; `ssh -t` for `--plan-only` only): the signing
+   account uses its own checkout of the release tag, never the build account's tree. Run
+   `<signing checkout>/packaging/macos/sign.sh developer-id --pkg <build account's output>/wren-V.unsigned.pkg
+   --version V --ci-sums <CI list> --plan-only` and read the summary. The script refuses when its checkout or
+   its helper files are not owned by the current user or are writable by group or others, when `--pkg` lies
+   under its checkout, when `--ci-sums` is a file of the package folder, and when the program differs from
+   CI's list or from the build's own `programs-SHA256SUMS.txt`.
+3. Plug in ONE token (both tokens carry the same names, so two make the name ambiguous) and the key drive.
+   Run the same command without `--plan-only`. Check the hashes; type `yes`; PIN once; touch twice. At the
+   second summary type `yes`; PIN twice; touch twice. Remove the token when told.
+4. Wait for notarisation (minutes), stapling and the checks. Eject the key drive.
+5. Publish `SHA256SUMS` and `unsigned-SHA256SUMS.txt` with the release (design 8.3).
+
+`--plan-only` runs every local check and an ad-hoc rehearsal of the whole path (which finds structural
+errors before any PIN or touch), prints the summary and exits 0. It makes no notary call and uses no token.
+
+### Environment
+
+| Variable | Used by | Meaning |
+|---|---|---|
+| `WREN_SIGN_OUT` | adhoc, developer-id | Output folder; empty or missing. Default `dist/macos-signed` in the checkout. `notarize` writes into the folder of `--pkg`. |
+| `WREN_SIGN_APP_IDENTITY`, `WREN_SIGN_INSTALLER_IDENTITY` | developer-id | The exact identity names (the default), each ending in `(<TEAM_ID>)`; or 40 hex digits (a SHA-1: not proved). |
+| `WREN_SIGN_TEAM_ID` | developer-id, notarize, verify | Ten capitals or digits; checked against the signatures. |
+| `WREN_SIGN_APP_CERT_SHA256`, `WREN_SIGN_INSTALLER_CERT_SHA256` | optional | 64 hex digits; the certificate used must have this SHA-256. |
+| `WREN_NOTARY_KEY` | developer-id, notarize | Path of the `.p8`. Never opened, copied, hashed or printed; used only as `--key`. Must not lie under the checkout or the output folder. |
+| `WREN_NOTARY_KEY_ID`, `WREN_NOTARY_ISSUER` | developer-id, notarize | Key ID (ten or more capitals or digits), issuer ID (a UUID). Printed as "set". |
+| `WREN_NOTARY_TIMEOUT` | developer-id, notarize | Default `2h`. |
+
+Identities are not looked up with `security find-identity` (it lists no token identities); `codesign` and
+`productsign` find them themselves.
+
+### Outputs
+
+In `WREN_SIGN_OUT`: `wren-<version>.pkg` (signed, notarised, stapled; ad-hoc: `.adhoc.pkg`), `SHA256SUMS`
+(of that file), `unsigned-SHA256SUMS.txt`, `programs-SHA256SUMS.txt` (the CI list), `signed-programs-SHA256SUMS.txt`
+(the signed universal program), `sign-record.txt` and `notary-submission.json`, `notary-info.json`,
+`notary-log.json`. `sign-record.txt` and the `notary-*.json` files name the identities and the submission:
+keep them, do not publish them. Nothing is written to the output folder before the package is signed.
+The last line is `SIGNED AND NOTARISED: wren-<version>.pkg` or `AD-HOC: not a release (design 8.1)`.
+
+### Exit codes and errors
+
+0 done; 1 a tool or check failed after signing started; 2 the answer was not `yes`; 64 usage, bad input or a
+failed precondition (nothing was signed). Each failure prints the tool's own text and one plain line:
+
+| Seen | Meaning |
+|---|---|
+| `no identity found` | One token plugged in? The name exact (the subject of the token's public certificate)? A SHA-1 is not proved; use the name. |
+| `ambiguous` | Plug in only one token. |
+| `errSecInternalComponent` with `unable to build chain to self-signed root` | The G2 intermediate is missing from the keychains. |
+| `errSecInternalComponent` alone | Most often a touch was not given in time (smart-card error 6982), or the PIN prompt was cancelled. Run the same command again. |
+| `errSecInteractionNotAllowed` | The PIN dialog could not be shown; use Terminal at the Mac, not SSH. |
+| `errSecUserCanceled`, `errSecAuthFailed` | PIN cancelled or wrong; after several wrong PINs the token locks. |
+| `CSSMERR_TP_CERT_EXPIRED` | The certificate has expired. |
+| timestamp service not available | No network to Apple. |
+| status `Invalid` or `Rejected` | The whole `notary-log.json` is printed (its issues are in it); the package is kept as `.not-notarised.pkg`. |
+| stapling fails | The ticket may not be published yet; wait, then `notarize --submission-id`. |
+
+### Recovery
+
+- A missed touch: run the same command again. The input is never changed and nothing was written to the
+  output folder.
+- A notary timeout, a lost network, or a status `In Progress`: `sign.sh notarize --pkg <out>/wren-V.not-notarised.pkg --version V --submission-id <ID>`
+  (the failure message prints this line). It needs no token, and it works with the default output folder
+  inside the checkout (only the input of `developer-id` may not lie there). It checks the package signature (Installer identity, timestamp, team, pinned
+  certificate), checks that the log's hash is this file's, and staples only after `Accepted`.
+
+### Ad-hoc mode (CI and tests)
+
+`sign.sh adhoc` is the same path with the identity `-`: no token, no notarisation, no package signature.
+The result is `wren-<version>.adhoc.pkg`, and it is **not a release**. CI uses it to run the content tests
+on a signed package (`run-tests.sh content --signature adhoc --pkg-unsigned ...`). `test/sign-tests.sh`
+runs `sign.sh` against stubs of the signing and notary tools, with fake identities and an empty fake key
+file, to test the summary, the call order, the options of each call and the failure cases.
+
+## Not done yet (build step 11)
+
+- Every file of the input except the program and `Wren.icns` is rebuilt from the signing checkout and must be
+  byte-equal; the Distribution file comes from the checkout's template. The icon needs `rustc` to rebuild, so
+  its hash is only shown in summary 1: CI should record it and `sign.sh` compare it (design 8.3).
+- Done now: `sign.sh` signs the app and the package, notarises, staples and checks; the content test has
+  `--signature` and `--pkg-unsigned`; `test/sign-tests.sh` runs it against stubs; CI signs ad-hoc. No token
+  run has happened: the touch count of the universal program (2) is derived, not measured.
+- The keychain access group entitlement (`<TEAM_ID>.com.wrendns.wren`) and the provisioning profile it
+  probably needs (design 6) are not in the bundle yet; the file list and the signing call change with them.
+- The release-tag check (a run only from a tag signed by the owner's tag key), the separation of the build,
+  signing and notarisation accounts, and the notary key held in memory instead of a file (design 8.3, 8.6).
+- The four-field `CFBundleVersion` under notarisation (the fallback is `X.Y.Z`), and which version a release
+  uses.
+- The exact texts of `pkgutil --check-signature` after stapling, of `spctl` and of `security find-certificate`
+  on macOS 13 to 27 are checked loosely until the first real run.
 
 ## Uninstall
 
