@@ -78,6 +78,10 @@ case $(uname -s) in
   MINGW* | MSYS* | CYGWIN*) windows=1 ;;
 esac
 
+# On Windows write each path in both forms (backslash and mixed). Elsewhere there is one.
+native() { if [ "$windows" = 1 ]; then cygpath -w "$1"; else printf '%s\n' "$1"; fi; }
+mixed() { if [ "$windows" = 1 ]; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
+
 # 2. Refusals. Each one names the offender.
 case $SET in
   linux-x86_64)
@@ -150,20 +154,36 @@ case $ROOT in
 esac
 
 # Cargo merges every config file it finds. Only the repository's own may exist.
-for f in "$CH/config.toml" "$CH/config"; do
+ch_base=${CH%/}
+for f in "$ch_base/config.toml" "$ch_base/config"; do
   if [ -e "$f" ]; then
     echo "build-programs: cargo would read this config file and merge it into the build: $f" >&2
     exit 64
   fi
 done
-dir=$(dirname "$ROOT")
-while :; do
-  for f in "$dir/.cargo/config.toml" "$dir/.cargo/config"; do
+# Walk only the parent folders that cargo itself walks. On Windows Git Bash, ROOT is /d/... (or a
+# path under the MSYS root), so walk its Windows path and stop at the drive or UNC share root; do
+# not climb past a drive root to /, and never form //.cargo (which MSYS2 treats as a UNC path).
+walk_start=$(mixed "$ROOT")
+dir=$(dirname "$walk_start")
+while [ "$dir" != "$walk_start" ]; do
+  base=${dir%/}
+  for f in "$base/.cargo/config.toml" "$base/.cargo/config"; do
     if [ -e "$f" ]; then
       echo "build-programs: cargo would read this config file in a parent folder of the checkout: $f" >&2
       exit 64
     fi
   done
+  case $dir in
+    / | [A-Za-z]: | [A-Za-z]:/) break ;;
+    //?*/*)
+      rest=${dir#//}
+      case $rest in
+        */*/*) ;;
+        *) break ;;
+      esac
+      ;;
+  esac
   parent=$(dirname "$dir")
   if [ "$parent" = "$dir" ]; then break; fi
   dir=$parent
@@ -172,10 +192,6 @@ if [ -e "$ROOT/.cargo/config" ]; then
   echo "build-programs: $ROOT/.cargo/config exists; only .cargo/config.toml is allowed" >&2
   exit 64
 fi
-
-# 4. On Windows write each path in both forms (backslash and mixed). Elsewhere there is one.
-native() { if [ "$windows" = 1 ]; then cygpath -w "$1"; else printf '%s\n' "$1"; fi; }
-mixed() { if [ "$windows" = 1 ]; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
 
 # 5. Environment.
 if [ "$print_config" = 0 ]; then
