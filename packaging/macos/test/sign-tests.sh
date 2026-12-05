@@ -693,23 +693,37 @@ ln -s /etc/hosts "$WORK/tp/wren-component.pkg/Scripts/extra"
 tamper_run "a link in Scripts" "link or a special file" 64
 t_nolog '^codesign'
 
+# Metadata-only tampers use --expand / --flatten (without -full) so Bom, Payload and
+# PackageInfo stay byte-identical apart from the single XML edit under test.
+tamper_meta_run() { # NAME WANT_TEXT WANT_RC: flatten $WORK/tp, give it its own SHA256SUMS, run ad-hoc
+  rm -f "$WORK/tpd/$PKGNAME"
+  if pkgutil --flatten "$WORK/tp" "$WORK/tpd/$PKGNAME" >/dev/null 2>&1; then
+    printf '%s  %s\n' "$(hash_of "$WORK/tpd/$PKGNAME")" "$PKGNAME" >"$WORK/tpd/SHA256SUMS"
+    run_sign "$1" WREN_SIGN_OUT="$WORK/out-tp-$OUTN" -- adhoc --pkg "$WORK/tpd/$PKGNAME" --version "$VERSION"
+    t_rc "$3"
+    t_out "$2"
+  else
+    skip "S09" "pkgutil --flatten is not available here: $1 is not tried"
+  fi
+}
+
 rm -rf "$WORK/tp"
-pkgutil --expand-full "$IN/$PKGNAME" "$WORK/tp" >/dev/null 2>&1
+pkgutil --expand "$IN/$PKGNAME" "$WORK/tp" >/dev/null 2>&1
 sed 's|<title>Wren</title>|<title>Other</title>|' "$WORK/tp/Distribution" >"$WORK/tp/Distribution.new"
 mv "$WORK/tp/Distribution.new" "$WORK/tp/Distribution"
-tamper_run "a changed Distribution" "step S6 failed" 1
+tamper_meta_run "a changed Distribution" "step S6 failed" 1
 
 rm -rf "$WORK/tp"
-pkgutil --expand-full "$IN/$PKGNAME" "$WORK/tp" >/dev/null 2>&1
-sed -E '/^<pkg-info /s/ generator-version="InstallCmds-[^"]*"/ generator-version="InstallCmds-860.14 (24H232)"/' "$WORK/tp/wren-component.pkg/PackageInfo" >"$WORK/tp/wren-component.pkg/PackageInfo.new"
+pkgutil --expand "$IN/$PKGNAME" "$WORK/tp" >/dev/null 2>&1
+sed -E '/^<pkg-info /s/ generator-version="InstallCmds-[^"]*"/ generator-version="InstallCmds-999.1 (99Z999)"/' "$WORK/tp/wren-component.pkg/PackageInfo" >"$WORK/tp/wren-component.pkg/PackageInfo.new"
 mv "$WORK/tp/wren-component.pkg/PackageInfo.new" "$WORK/tp/wren-component.pkg/PackageInfo"
-tamper_run "a cross-OS InstallCmds generator-version in PackageInfo" "AD-HOC: not a release" 0
+tamper_meta_run "a cross-OS InstallCmds generator-version in PackageInfo" "AD-HOC: not a release" 0
 
 rm -rf "$WORK/tp"
-pkgutil --expand-full "$IN/$PKGNAME" "$WORK/tp" >/dev/null 2>&1
+pkgutil --expand "$IN/$PKGNAME" "$WORK/tp" >/dev/null 2>&1
 sed 's/auth="root"/auth="none"/' "$WORK/tp/wren-component.pkg/PackageInfo" >"$WORK/tp/wren-component.pkg/PackageInfo.new"
 mv "$WORK/tp/wren-component.pkg/PackageInfo.new" "$WORK/tp/wren-component.pkg/PackageInfo"
-tamper_run "a changed auth attribute in PackageInfo" "step S6 failed" 1
+tamper_meta_run "a changed auth attribute in PackageInfo" "step S6 failed" 1
 
 # --- notarize, without the token ---
 mkdir -p "$WORK/nz"
