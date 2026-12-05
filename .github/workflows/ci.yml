@@ -88,6 +88,15 @@ jobs:
       - name: Shellcheck of the independent rebuild scripts
         run: shellcheck -s sh -x packaging/repro/rebuild-verify.sh packaging/repro/test/test-rebuild-verify.sh
 
+      - name: Shellcheck of the Linux signing scripts
+        run: shellcheck -s bash -x packaging/linux/sign.sh packaging/linux/test/sign-tests.sh
+
+      - name: Tools for the Linux signing tests
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq rpm createrepo-c
+
+      - name: Tests of the Linux signing scripts
+        run: bash packaging/linux/test/sign-tests.sh
+
       # The list comes from a repository secret, through the environment. It is never printed.
       # Pushes to the repository itself and pull requests from its own branches require it.
       - name: Privacy scan, list required
