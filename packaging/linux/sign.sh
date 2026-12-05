@@ -920,11 +920,11 @@ fi
 # P3: verify pinned OpenPGP key in GNUPGHOME and determine exact signing key/subkey fingerprint.
 step P3 "verify pinned OpenPGP key"
 EXPORTED_PUB=$WORK/exported-pub.asc
-capture env GNUPGHOME="$GPG_HOME" "$GPG" --batch --no-tty --armor --export "$FPR"
-if [ "$RC" -ne 0 ] || [ -z "$OUTTXT" ]; then
+rm -f "$EXPORTED_PUB"
+capture env GNUPGHOME="$GPG_HOME" "$GPG" --batch --no-tty --yes --armor --export -o "$EXPORTED_PUB" "$FPR"
+if [ "$RC" -ne 0 ] || [ ! -s "$EXPORTED_PUB" ] || ! grep -Fq 'BEGIN PGP PUBLIC KEY BLOCK' "$EXPORTED_PUB"; then
   die "primary OpenPGP key $FPR not found in GNUPGHOME"
 fi
-printf '%s\n' "$OUTTXT" >"$EXPORTED_PUB"
 
 PREP_GPG=$WORK/prep.gpg
 PREP_RPMDB=$WORK/prep-rpmdb
@@ -983,7 +983,11 @@ fi
 
 # Interactive confirmation gate (attended signing, design 8.5).
 { : <"$TTY"; } 2>/dev/null || die "interactive signing requires a terminal ($TTY)"
-printf 'wren-linux-sign: type yes to sign 4 artefacts with key %s: ' "$SIGN_FPR" >"$TTY" 2>/dev/null || true
+if [ -c "$TTY" ]; then
+  printf 'wren-linux-sign: type yes to sign 4 artefacts with key %s: ' "$SIGN_FPR" >"$TTY" 2>/dev/null || true
+else
+  printf 'wren-linux-sign: type yes to sign 4 artefacts with key %s: ' "$SIGN_FPR" >&2
+fi
 ANSWER=
 IFS= read -r ANSWER <"$TTY" || ANSWER=
 if [ "$ANSWER" != yes ]; then
