@@ -569,9 +569,12 @@ verify_gpgv_sig() {
   rm -f "$status_file"
 
   if [ "$kind" = detached ]; then
-    capture "$GPGV" --keyring "$keyring" --status-file "$status_file" "$sig" "$target"
+    RC=0
+    OUTTXT=$("$GPGV" --keyring "$keyring" --status-fd 3 "$sig" "$target" 3>"$status_file" 2>&1) || RC=$?
   else
-    capture "$GPGV" --keyring "$keyring" --status-file "$status_file" --output "$target" "$sig"
+    rm -f "$target"
+    RC=0
+    OUTTXT=$("$GPGV" --keyring "$keyring" --status-fd 3 --output "$target" "$sig" 3>"$status_file" 2>&1) || RC=$?
   fi
   if [ "$RC" -ne 0 ]; then
     printf '%s\n' "$OUTTXT" >&2
