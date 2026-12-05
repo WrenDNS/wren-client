@@ -7,8 +7,11 @@
 #   sh packaging/repro/rebuild-verify.sh [options]
 #     --repo <url-or-path>     Git repository holding the signed release tag
 #     --tag <tag>              Signed release tag to verify and build
-#     --key-file <pub.asc>     Public key file of the owner's release-tag key (or WREN_TAG_KEY_FILE)
-#     --fingerprint <40-hex>   Pinned 40-hex OpenPGP primary fingerprint (or WREN_TAG_KEY_FINGERPRINT)
+#     --key-file <file>        Public key file of the owner's release-tag key (or WREN_TAG_KEY_FILE):
+#                              ASCII-armored OpenPGP key (.asc) or single-line SSH public key (.pub)
+#     --fingerprint <fpr>      Pinned fingerprint (or WREN_TAG_KEY_FINGERPRINT):
+#                              40-hex OpenPGP primary fingerprint or SHA256:<base64> SSH fingerprint
+#     --key-format <fmt>       Optional: auto (default), openpgp, or ssh (or WREN_TAG_KEY_FORMAT)
 #     --set <set>              Build set: windows-x86_64, macos-universal, or linux-x86_64
 #     --ci-sums <file>         CI's independent SHA256SUMS file for <set>
 #     --out <dir>              Output folder (must not exist or must be empty)
@@ -17,10 +20,10 @@
 #
 # Runs as the build account only. It refuses to start when signing or cloud credential variables
 # are present in the environment (design 8.3: the build account never holds a signing credential).
-# All work (isolated GNUPGHOME, throwaway clone, target folder, optional throwaway CARGO_HOME)
-# happens under a temporary folder that is deleted on exit. Nothing is written to --out unless the
-# tag signature verifies against the pinned primary key fingerprint AND every rebuilt program hash
-# equals CI's independent --ci-sums byte for byte.
+# All work (isolated GNUPGHOME or temporary SSH allowed_signers, throwaway clone, target folder,
+# optional throwaway CARGO_HOME) happens under a temporary folder that is deleted on exit. Nothing
+# is written to --out unless the tag signature verifies against the pinned key fingerprint AND
+# every rebuilt program hash equals CI's independent --ci-sums byte for byte.
 #
 # Exit codes: 0 verified (and built unless --plan-only), 64 refused or bad arguments, 1 failure.
 # Works with dash, BSD tools (macOS) and Git Bash.
@@ -34,9 +37,9 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 
 usage() {
   cat >&2 <<'EOF'
-usage: rebuild-verify.sh [--plan-only] [--skip-fetch]
+usage: rebuild-verify.sh [--plan-only] [--skip-fetch] [--key-format auto|openpgp|ssh]
          --repo <url-or-path> --tag <tag>
-         --key-file <pub.asc> --fingerprint <40-hex>
+         --key-file <pub.asc|key.pub> --fingerprint <40-hex|SHA256:...>
          --set <windows-x86_64|macos-universal|linux-x86_64>
          --ci-sums <file> --out <dir>
 EOF
@@ -57,6 +60,7 @@ REPO=
 TAG=
 KEY_FILE=${WREN_TAG_KEY_FILE:-}
 FPR_RAW=${WREN_TAG_KEY_FINGERPRINT:-}
+KEY_FORMAT=${WREN_TAG_KEY_FORMAT:-auto}
 SET=
 CI_SUMS=
 OUT=
@@ -83,6 +87,11 @@ while [ "$#" -gt 0 ]; do
     --fingerprint)
       [ "$#" -ge 2 ] || usage
       FPR_RAW=$2
+      shift 2
+      ;;
+    --key-format)
+      [ "$#" -ge 2 ] || usage
+      KEY_FORMAT=$2
       shift 2
       ;;
     --set)
@@ -142,7 +151,7 @@ esac
 # Only variable names are printed, never their values.
 grep_flags=-E
 if [ "$windows" = 1 ]; then grep_flags=-iE; fi
-bad_sign_env=$(env | LC_ALL=C grep "$grep_flags" '^(WREN_WIN_SIGN_|WREN_NOTARY_|WREN_SIGN_|AZURE_CLIENT_|AZURE_TENANT_ID=|AZURE_FEDERATED_TOKEN_FILE=|AZURE_USERNAME=|AZURE_PASSWORD=|AZURE_CONFIG_DIR=|ARM_CLIENT_|ARM_OIDC_|APPLE_ID=|APP_STORE_CONNECT_)' | cut -d= -f1 || true)
+bad_sign_env=$(env | LC_ALL=C grep "$grep_flags" '^(WREN_WIN_SIGN_|WREN_LINUX_SIGN_|WREN_NOTARY_|WREN_SIGN_|AZURE_CLIENT_|AZURE_TENANT_ID=|AZURE_FEDERATED_TOKEN_FILE=|AZURE_USERNAME=|AZURE_PASSWORD=|AZURE_CONFIG_DIR=|ARM_CLIENT_|ARM_OIDC_|APPLE_ID=|APP_STORE_CONNECT_)' | cut -d= -f1 || true)
 if [ -n "$bad_sign_env" ]; then
   echo "rebuild-verify: signing or cloud credential environment variables are set in the build environment:" >&2
   # shellcheck disable=SC2086
@@ -166,12 +175,46 @@ case $TAG in
     ;;
 esac
 
-FPR=$(printf '%s' "$FPR_RAW" | tr 'a-f' 'A-F' | tr -d ' ')
-case $FPR in
-  *[!0-9A-F]*) die_refuse "bad --fingerprint: must be 40 hexadecimal characters" ;;
+case $KEY_FORMAT in
+  auto)
+    case $FPR_RAW in
+      SHA256:*) KEY_FORMAT=ssh ;;
+      *) KEY_FORMAT=openpgp ;;
+    esac
+    ;;
+  openpgp | ssh) ;;
+  *)
+    die_refuse "unknown --key-format '$KEY_FORMAT' (expected auto, openpgp, or ssh)"
+    ;;
 esac
-if [ "${#FPR}" -ne 40 ]; then
-  die_refuse "bad --fingerprint: must be 40 hexadecimal characters (got ${#FPR})"
+
+if [ "$KEY_FORMAT" = openpgp ]; then
+  FPR=$(printf '%s' "$FPR_RAW" | tr 'a-f' 'A-F' | tr -d ' ')
+  case $FPR in
+    *[!0-9A-F]*) die_refuse "bad --fingerprint: OpenPGP fingerprint must be 40 hexadecimal characters" ;;
+  esac
+  if [ "${#FPR}" -ne 40 ]; then
+    die_refuse "bad --fingerprint: OpenPGP fingerprint must be 40 hexadecimal characters (got ${#FPR})"
+  fi
+else
+  FPR=$FPR_RAW
+  case $FPR in
+    SHA256:*)
+      _fpr_body=${FPR#SHA256:}
+      _fpr_body=${_fpr_body%=}
+      case $_fpr_body in
+        '' | *[!A-Za-z0-9+/]*)
+          die_refuse "bad --fingerprint: SSH fingerprint must be SHA256:<base64>"
+          ;;
+      esac
+      if [ "${#_fpr_body}" -ne 43 ]; then
+        die_refuse "bad --fingerprint: SSH fingerprint must be SHA256:<43-base64-chars> (got ${#_fpr_body})"
+      fi
+      ;;
+    *)
+      die_refuse "bad --fingerprint: SSH fingerprint must start with SHA256:"
+      ;;
+  esac
 fi
 
 case $SET in
@@ -212,8 +255,22 @@ if [ -d "$REPO" ]; then
 fi
 
 command -v git >/dev/null 2>&1 || die_refuse "git not found on PATH"
-gpg_bin=$(command -v gpg 2>/dev/null || true)
-[ -n "$gpg_bin" ] || die_refuse "gpg not found on PATH"
+gpg_bin=
+ssh_keygen_bin=
+if [ "$KEY_FORMAT" = openpgp ]; then
+  gpg_bin=$(command -v gpg 2>/dev/null || true)
+  [ -n "$gpg_bin" ] || die_refuse "gpg not found on PATH"
+else
+  if [ -n "${WREN_SSH_KEYGEN:-}" ]; then
+    ssh_keygen_bin=$WREN_SSH_KEYGEN
+  else
+    ssh_keygen_bin=$(command -v ssh-keygen 2>/dev/null || true)
+  fi
+  [ -n "$ssh_keygen_bin" ] || die_refuse "ssh-keygen not found on PATH"
+  if [ ! -x "$ssh_keygen_bin" ] && ! command -v "$ssh_keygen_bin" >/dev/null 2>&1; then
+    die_refuse "ssh-keygen is not executable: $ssh_keygen_bin"
+  fi
+fi
 
 # 3. Validate CI SHA256SUMS format and confirm every expected file for --set is listed.
 parse_sums() {
@@ -272,30 +329,73 @@ for f in $EXPECTED_FILES; do
   fi
 done
 
-# 4. Isolated OpenPGP keyring: import ONLY --key-file and assert exact single primary fingerprint.
-gnupg_dir=$work/gnupg
-mkdir -p "$gnupg_dir"
-chmod 700 "$gnupg_dir" 2>/dev/null || true
+# 4. Prepare isolated key verification state and assert --key-file holds exactly 1 pinned key.
+gnupg_dir=
+allowed_signers=
+if [ "$KEY_FORMAT" = openpgp ]; then
+  gnupg_dir=$work/gnupg
+  mkdir -p "$gnupg_dir"
+  chmod 700 "$gnupg_dir" 2>/dev/null || true
 
-if ! GNUPGHOME="$gnupg_dir" "$gpg_bin" --batch --no-tty --quiet --import "$KEY_FILE" >"$work/import.out" 2>"$work/import.err"; then
-  cat "$work/import.err" >&2
-  die_fail "gpg failed to import --key-file"
+  if ! GNUPGHOME="$gnupg_dir" "$gpg_bin" --batch --no-tty --quiet --import "$KEY_FILE" >"$work/import.out" 2>"$work/import.err"; then
+    cat "$work/import.err" >&2
+    die_fail "gpg failed to import --key-file"
+  fi
+
+  pub_fprs=$(GNUPGHOME="$gnupg_dir" "$gpg_bin" --batch --no-tty --with-colons --fingerprint | awk -F: '
+    $1 == "pub" { want = 1; next }
+    $1 == "sub" { want = 0; next }
+    $1 == "fpr" && want == 1 { print toupper($10); want = 0 }
+  ')
+  pub_count=$(printf '%s\n' "$pub_fprs" | awk 'NF { c++ } END { print c + 0 }')
+  if [ "$pub_count" -ne 1 ]; then
+    die_fail "--key-file must contain exactly 1 primary OpenPGP key (found $pub_count)"
+  fi
+  if [ "$pub_fprs" != "$FPR" ]; then
+    die_fail "--key-file primary fingerprint ($pub_fprs) does not match pinned --fingerprint ($FPR)"
+  fi
+else
+  ssh_pub_lines=$work/ssh-pub-lines.txt
+  awk '
+    { sub(/\r$/, "") }
+    /^[[:space:]]*$/ || /^[[:space:]]*#/ { next }
+    { print }
+  ' "$KEY_FILE" >"$ssh_pub_lines"
+  ssh_key_count=$(awk 'END { print NR + 0 }' "$ssh_pub_lines")
+  if [ "$ssh_key_count" -ne 1 ]; then
+    die_fail "--key-file must contain exactly 1 SSH public key (found $ssh_key_count)"
+  fi
+  ssh_pub_type=$(awk '{ print $1 }' "$ssh_pub_lines")
+  ssh_pub_blob=$(awk '{ print $2 }' "$ssh_pub_lines")
+  case $ssh_pub_type in
+    sk-ssh-ed25519@openssh.com | sk-ecdsa-sha2-nistp256@openssh.com | ssh-ed25519 | ecdsa-sha2-nistp256 | ecdsa-sha2-nistp384 | ecdsa-sha2-nistp521 | ssh-rsa) ;;
+    *) die_fail "--key-file has unsupported SSH key type '$ssh_pub_type'" ;;
+  esac
+  case $ssh_pub_blob in
+    '' | *[!A-Za-z0-9+/=]*) die_fail "--key-file has malformed SSH public key data" ;;
+  esac
+  printf '%s %s\n' "$ssh_pub_type" "$ssh_pub_blob" >"$work/tag.pub"
+  tag_pub_path=$work/tag.pub
+  if [ "$windows" = 1 ] && command -v cygpath >/dev/null 2>&1; then
+    tag_pub_path=$(cygpath -m "$work/tag.pub")
+  fi
+  if ! "$ssh_keygen_bin" -lf "$tag_pub_path" >"$work/ssh-fp.out" 2>"$work/ssh-fp.err"; then
+    cat "$work/ssh-fp.err" >&2
+    die_fail "ssh-keygen failed to read --key-file"
+  fi
+  ssh_fp_count=$(awk 'NF { c++ } END { print c + 0 }' "$work/ssh-fp.out")
+  if [ "$ssh_fp_count" -ne 1 ]; then
+    die_fail "--key-file must contain exactly 1 SSH public key (ssh-keygen reported $ssh_fp_count)"
+  fi
+  pub_fpr=$(awk '{ sub(/\r$/, ""); print $2; exit 0 }' "$work/ssh-fp.out")
+  if [ "$pub_fpr" != "$FPR" ]; then
+    die_fail "--key-file SSH fingerprint ($pub_fpr) does not match pinned --fingerprint ($FPR)"
+  fi
+  allowed_signers=$work/allowed_signers
+  printf 'wren-release namespaces="git" %s %s\n' "$ssh_pub_type" "$ssh_pub_blob" >"$allowed_signers"
 fi
 
-pub_fprs=$(GNUPGHOME="$gnupg_dir" "$gpg_bin" --batch --no-tty --with-colons --fingerprint | awk -F: '
-  $1 == "pub" { want = 1; next }
-  $1 == "sub" { want = 0; next }
-  $1 == "fpr" && want == 1 { print toupper($10); want = 0 }
-')
-pub_count=$(printf '%s\n' "$pub_fprs" | awk 'NF { c++ } END { print c + 0 }')
-if [ "$pub_count" -ne 1 ]; then
-  die_fail "--key-file must contain exactly 1 primary OpenPGP key (found $pub_count)"
-fi
-if [ "$pub_fprs" != "$FPR" ]; then
-  die_fail "--key-file primary fingerprint ($pub_fprs) does not match pinned --fingerprint ($FPR)"
-fi
-
-# 5. Fetch the single release tag into a throwaway repository and verify its OpenPGP signature.
+# 5. Fetch the single release tag into a throwaway repository and verify its signature.
 src_dir=$work/src
 mkdir -p "$src_dir"
 git init -q "$src_dir"
@@ -308,37 +408,75 @@ if [ "$tag_type" != "tag" ]; then
   die_fail "ref 'refs/tags/$TAG' is type '$tag_type', expected an annotated signed tag"
 fi
 
-verify_rc=0
-GNUPGHOME="$gnupg_dir" git -C "$src_dir" -c "gpg.program=$gpg_bin" -c "gpg.format=openpgp" \
-  verify-tag --raw "$TAG" >"$work/verify.out" 2>"$work/verify.err" || verify_rc=$?
-if [ "$verify_rc" -ne 0 ]; then
-  cat "$work/verify.err" >&2
-  die_fail "git verify-tag failed on '$TAG' (exit $verify_rc)"
-fi
+tag_obj=$work/tag.obj
+git -C "$src_dir" cat-file tag "refs/tags/$TAG" >"$tag_obj"
 
-if LC_ALL=C grep -Eq '^\[GNUPG:\] (BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|NO_PUBKEY)( |$)' "$work/verify.err"; then
-  cat "$work/verify.err" >&2
-  die_fail "tag '$TAG' signature status is not clean"
-fi
-if ! LC_ALL=C grep -q '^\[GNUPG:\] GOODSIG ' "$work/verify.err"; then
-  cat "$work/verify.err" >&2
-  die_fail "tag '$TAG' verification output lacked GOODSIG"
-fi
-sig_primary=$(awk '
-  $1 == "[GNUPG:]" && $2 == "VALIDSIG" {
-    if (NF >= 12 && $12 != "") { print toupper($12) } else { print toupper($3) }
-    exit 0
-  }
-' "$work/verify.err")
-if [ "$sig_primary" != "$FPR" ]; then
-  die_fail "tag '$TAG' was signed by primary fingerprint '${sig_primary:-<none>}', expected pinned '$FPR'"
+verify_rc=0
+if [ "$KEY_FORMAT" = openpgp ]; then
+  if ! LC_ALL=C grep -q '^-----BEGIN PGP SIGNATURE-----$' "$tag_obj"; then
+    die_fail "tag '$TAG' does not carry an OpenPGP signature (expected an OpenPGP-signed tag)"
+  fi
+  GNUPGHOME="$gnupg_dir" git -C "$src_dir" -c "gpg.program=$gpg_bin" -c "gpg.format=openpgp" \
+    verify-tag --raw "$TAG" >"$work/verify.out" 2>"$work/verify.err" || verify_rc=$?
+  if [ "$verify_rc" -ne 0 ]; then
+    cat "$work/verify.err" >&2
+    die_fail "git verify-tag failed on '$TAG' (exit $verify_rc)"
+  fi
+
+  if LC_ALL=C grep -Eq '^\[GNUPG:\] (BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|NO_PUBKEY)( |$)' "$work/verify.err"; then
+    cat "$work/verify.err" >&2
+    die_fail "tag '$TAG' signature status is not clean"
+  fi
+  if ! LC_ALL=C grep -q '^\[GNUPG:\] GOODSIG ' "$work/verify.err"; then
+    cat "$work/verify.err" >&2
+    die_fail "tag '$TAG' verification output lacked GOODSIG"
+  fi
+  sig_primary=$(awk '
+    $1 == "[GNUPG:]" && $2 == "VALIDSIG" {
+      if (NF >= 12 && $12 != "") { print toupper($12) } else { print toupper($3) }
+      exit 0
+    }
+  ' "$work/verify.err")
+  if [ "$sig_primary" != "$FPR" ]; then
+    die_fail "tag '$TAG' was signed by primary fingerprint '${sig_primary:-<none>}', expected pinned '$FPR'"
+  fi
+else
+  if ! LC_ALL=C grep -q '^-----BEGIN SSH SIGNATURE-----$' "$tag_obj"; then
+    die_fail "tag '$TAG' does not carry an SSH signature (expected an SSH-signed tag)"
+  fi
+  as_path=$allowed_signers
+  if [ "$windows" = 1 ] && command -v cygpath >/dev/null 2>&1; then
+    as_path=$(cygpath -m "$allowed_signers")
+  fi
+  git -C "$src_dir" \
+    -c "gpg.format=ssh" \
+    -c "gpg.ssh.program=$ssh_keygen_bin" \
+    -c "gpg.ssh.allowedSignersFile=$as_path" \
+    -c "gpg.ssh.revocationFile=" \
+    verify-tag "$TAG" >"$work/verify.out" 2>"$work/verify.err" || verify_rc=$?
+  if [ "$verify_rc" -ne 0 ]; then
+    cat "$work/verify.err" >&2
+    die_fail "git verify-tag failed on '$TAG' (exit $verify_rc)"
+  fi
+  if LC_ALL=C grep -Eiq '(No principal matched|BAD signature|ERROR)' "$work/verify.err"; then
+    cat "$work/verify.err" >&2
+    die_fail "tag '$TAG' SSH signature status is not clean"
+  fi
+  if ! LC_ALL=C grep -Eq '^Good "git" signature for wren-release with [A-Za-z0-9_-]+ key SHA256:' "$work/verify.err"; then
+    cat "$work/verify.err" >&2
+    die_fail "tag '$TAG' SSH verification output lacked Good \"git\" signature for wren-release"
+  fi
+  sig_fpr=$(awk '/^Good "git" signature for wren-release with / { sub(/\r$/, ""); print $NF; exit 0 }' "$work/verify.err")
+  if [ "$sig_fpr" != "$FPR" ]; then
+    die_fail "tag '$TAG' was signed by SSH key '${sig_fpr:-<none>}', expected pinned '$FPR'"
+  fi
 fi
 
 commit=$(git -C "$src_dir" rev-parse --verify "refs/tags/$TAG^{commit}")
 git -C "$src_dir" checkout -q --detach "$commit"
 
 echo "rebuild-verify: verified signed tag $TAG -> commit $commit"
-echo "rebuild-verify: pinned primary key fingerprint $FPR"
+echo "rebuild-verify: pinned $KEY_FORMAT key fingerprint $FPR"
 echo "rebuild-verify: set $SET"
 for f in $EXPECTED_FILES; do
   ci_h=$(lookup_sum "$ci_parsed" "$f")
@@ -423,6 +561,7 @@ fi
 {
   echo "tag: $TAG"
   echo "commit: $commit"
+  echo "pinned_tag_key_format: $KEY_FORMAT"
   echo "pinned_tag_key_fingerprint: $FPR"
   echo "set: $SET"
   echo "offline: true"

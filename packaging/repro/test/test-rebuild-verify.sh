@@ -199,7 +199,7 @@ printf '%s\n' '-----BEGIN PGP PUBLIC KEY BLOCK-----' 'stub-public-key' '-----END
 # Precompute expected SHA256SUMS for the stub outputs.
 # shellcheck source=packaging/repro/lib.sh
 . "$src/lib.sh"
-mkdir -p "$tmp/ref-win" "$tmp/ref-mac/thin/aarch64" "$tmp/ref-mac/thin/x86_64"
+mkdir -p "$tmp/ref-win" "$tmp/ref-mac/thin/aarch64" "$tmp/ref-mac/thin/x86_64" "$tmp/ref-lnx"
 printf 'stub-wren-exe-v0.1.0\n' >"$tmp/ref-win/wren.exe"
 printf 'stub-wren-ca-v0.1.0\n' >"$tmp/ref-win/wren_msi_ca.dll"
 sums_write "$tmp/ref-win" wren.exe wren_msi_ca.dll
@@ -210,6 +210,10 @@ printf 'stub-wren-arm64-v0.1.0\n' >"$tmp/ref-mac/thin/aarch64/wren"
 printf 'stub-wren-x64-v0.1.0\n' >"$tmp/ref-mac/thin/x86_64/wren"
 sums_write "$tmp/ref-mac" wren thin/aarch64/wren thin/x86_64/wren
 ci_mac=$tmp/ref-mac/SHA256SUMS
+
+printf 'stub-wren-lnx-v0.1.0\n' >"$tmp/ref-lnx/wren"
+sums_write "$tmp/ref-lnx" wren
+ci_lnx=$tmp/ref-lnx/SHA256SUMS
 
 ci_bad=$tmp/ci-bad.sums
 sed 's/^./0/; s/^0/1/' "$ci_win" >"$ci_bad"
@@ -226,7 +230,7 @@ run_rv() {
   done
   shift
   unset_args=
-  env | LC_ALL=C grep -iE '^(WREN_WIN_SIGN_|WREN_NOTARY_|WREN_SIGN_|AZURE_CLIENT_|AZURE_TENANT_ID=|AZURE_FEDERATED_TOKEN_FILE=|AZURE_USERNAME=|AZURE_PASSWORD=|AZURE_CONFIG_DIR=|ARM_CLIENT_|ARM_OIDC_|APPLE_ID=|APP_STORE_CONNECT_)' | cut -d= -f1 >"$tmp/unset_vars" || true
+  env | LC_ALL=C grep -iE '^(WREN_WIN_SIGN_|WREN_LINUX_SIGN_|WREN_NOTARY_|WREN_SIGN_|AZURE_CLIENT_|AZURE_TENANT_ID=|AZURE_FEDERATED_TOKEN_FILE=|AZURE_USERNAME=|AZURE_PASSWORD=|AZURE_CONFIG_DIR=|ARM_CLIENT_|ARM_OIDC_|APPLE_ID=|APP_STORE_CONNECT_)' | cut -d= -f1 >"$tmp/unset_vars" || true
   while IFS= read -r v; do
     [ -n "$v" ] && unset_args="$unset_args -u $v"
   done <"$tmp/unset_vars"
@@ -259,6 +263,10 @@ expect_rv "refuse WREN_NOTARY_KEY" 64 "  WREN_NOTARY_KEY" valid-primary WREN_NOT
 
 expect_rv "refuse AZURE_CLIENT_SECRET" 64 "  AZURE_CLIENT_SECRET" valid-primary AZURE_CLIENT_SECRET=secret-az -- \
   --repo "$repo" --tag v0.1.0 --key-file "$key_file" --fingerprint "$PIN_FPR" --set windows-x86_64 --ci-sums "$ci_win" --out "$tmp/o-ref3"
+
+expect_rv "refuse WREN_LINUX_SIGN_FPR" 64 "  WREN_LINUX_SIGN_FPR" valid-primary WREN_LINUX_SIGN_FPR=secret-lnx-fpr -- \
+  --repo "$repo" --tag v0.1.0 --key-file "$key_file" --fingerprint "$PIN_FPR" --set linux-x86_64 --ci-sums "$ci_lnx" --out "$tmp/o-ref3b"
+if ! grep -q 'secret-lnx-fpr' "$tmp/err"; then ok; else bad "WREN_LINUX_SIGN_FPR refusal printed value"; fi
 
 # 2. Argument refusals (exit 64).
 expect_rv "bad fingerprint length" 64 "40 hexadecimal" valid-primary -- \
@@ -329,6 +337,75 @@ fi
 expect_rv "CI hash mismatch fails closed" 1 "do NOT sign" valid-primary -- \
   --skip-fetch --repo "$repo" --tag v0.1.0 --key-file "$key_file" --fingerprint "$PIN_FPR" --set windows-x86_64 --ci-sums "$ci_bad" --out "$tmp/o-mismatch"
 if [ ! -e "$tmp/o-mismatch" ]; then ok; else bad "CI mismatch still created --out"; fi
+
+# 8. SSH release-tag verification (FIDO2 / OpenSSH format, owner-steps Part 2c(ii)).
+expect_rv "unknown key-format refused" 64 "unknown --key-format" valid-primary -- \
+  --key-format bogus --repo "$repo" --tag v0.1.0 --key-file "$key_file" --fingerprint "$PIN_FPR" --set linux-x86_64 --ci-sums "$ci_lnx" --out "$tmp/o-sref1"
+
+expect_rv "short SSH fingerprint refused" 64 "43-base64-chars" valid-primary -- \
+  --repo "$repo" --tag v0.1.0 --key-file "$key_file" --fingerprint "SHA256:tooshort" --set linux-x86_64 --ci-sums "$ci_lnx" --out "$tmp/o-sref2"
+
+expect_rv "explicit ssh format rejects hex fingerprint" 64 "must start with SHA256:" valid-primary -- \
+  --key-format ssh --repo "$repo" --tag v0.1.0 --key-file "$key_file" --fingerprint "$PIN_FPR" --set linux-x86_64 --ci-sums "$ci_lnx" --out "$tmp/o-sref3"
+
+if command -v ssh-keygen >/dev/null 2>&1; then
+  ssh-keygen -q -t ed25519 -N "" -C "wren-release-test" -f "$tmp/ssh-k1"
+  ssh-keygen -q -t ed25519 -N "" -C "wren-other-test" -f "$tmp/ssh-k2"
+  SSH_FPR1=$(ssh-keygen -lf "$tmp/ssh-k1.pub" | awk '{ sub(/\r$/, ""); print $2; exit 0 }')
+  SSH_FPR2=$(ssh-keygen -lf "$tmp/ssh-k2.pub" | awk '{ sub(/\r$/, ""); print $2; exit 0 }')
+
+  expect_rv "explicit openpgp format rejects SSH fingerprint" 64 "40 hexadecimal" valid-primary -- \
+    --key-format openpgp --repo "$repo" --tag v0.1.0 --key-file "$tmp/ssh-k1.pub" --fingerprint "$SSH_FPR1" --set linux-x86_64 --ci-sums "$ci_lnx" --out "$tmp/o-sref4"
+
+  # Sign annotated tags with real ssh-keygen (no hardware token needed for ed25519 test keys).
+  k1_pub_git=$tmp/ssh-k1.pub
+  k2_pub_git=$tmp/ssh-k2.pub
+  if command -v cygpath >/dev/null 2>&1; then
+    k1_pub_git=$(cygpath -m "$tmp/ssh-k1.pub")
+    k2_pub_git=$(cygpath -m "$tmp/ssh-k2.pub")
+  fi
+  git -C "$repo" -c gpg.format=ssh -c "user.signingkey=$k1_pub_git" tag -s -m "Release v0.1.0 (SSH)" v0.1.0-ssh
+  git -C "$repo" -c gpg.format=ssh -c "user.signingkey=$k2_pub_git" tag -s -m "Release v0.1.0 (other SSH)" v0.1.0-ssh-other
+
+  cat "$tmp/ssh-k1.pub" "$tmp/ssh-k2.pub" >"$tmp/ssh-two.pub"
+  printf 'ssh-dss AAAAB3NzaC1kc3MAAACBAAAA\n' >"$tmp/ssh-badtype.pub"
+
+  expect_rv "SSH key-file with 2 keys refused" 1 "exactly 1 SSH public key" valid-primary -- \
+    --repo "$repo" --tag v0.1.0-ssh --key-file "$tmp/ssh-two.pub" --fingerprint "$SSH_FPR1" --set linux-x86_64 --ci-sums "$ci_lnx" --out "$tmp/o-sf1"
+
+  expect_rv "SSH key-file with unsupported key type refused" 1 "unsupported SSH key type" valid-primary -- \
+    --repo "$repo" --tag v0.1.0-ssh --key-file "$tmp/ssh-badtype.pub" --fingerprint "$SSH_FPR1" --set linux-x86_64 --ci-sums "$ci_lnx" --out "$tmp/o-sf2"
+
+  expect_rv "SSH key-file fingerprint mismatch refused" 1 "does not match pinned" valid-primary -- \
+    --repo "$repo" --tag v0.1.0-ssh --key-file "$tmp/ssh-k2.pub" --fingerprint "$SSH_FPR1" --set linux-x86_64 --ci-sums "$ci_lnx" --out "$tmp/o-sf3"
+
+  expect_rv "SSH tag signed by unpinned key refused" 1 "git verify-tag failed" valid-primary -- \
+    --repo "$repo" --tag v0.1.0-ssh-other --key-file "$tmp/ssh-k1.pub" --fingerprint "$SSH_FPR1" --set linux-x86_64 --ci-sums "$ci_lnx" --out "$tmp/o-sf4"
+
+  expect_rv "OpenPGP tag refused when SSH key format pinned" 1 "expected an SSH-signed tag" valid-primary -- \
+    --repo "$repo" --tag v0.1.0 --key-file "$tmp/ssh-k1.pub" --fingerprint "$SSH_FPR1" --set linux-x86_64 --ci-sums "$ci_lnx" --out "$tmp/o-sf5"
+
+  expect_rv "SSH tag refused when OpenPGP key format pinned" 1 "expected an OpenPGP-signed tag" valid-primary -- \
+    --repo "$repo" --tag v0.1.0-ssh --key-file "$key_file" --fingerprint "$PIN_FPR" --set linux-x86_64 --ci-sums "$ci_lnx" --out "$tmp/o-sf6"
+
+  rm -f "$cargo_log"
+  expect_rv "SSH plan-only auto-detect succeeds" 0 "plan only" valid-primary WREN_TEST_CARGO_LOG="$cargo_log" -- \
+    --plan-only --repo "$repo" --tag v0.1.0-ssh --key-file "$tmp/ssh-k1.pub" --fingerprint "$SSH_FPR1" --set linux-x86_64 --ci-sums "$ci_lnx" --out "$tmp/o-splan"
+  if [ ! -e "$tmp/o-splan" ] && [ ! -e "$cargo_log" ]; then ok; else bad "SSH --plan-only created --out or ran cargo"; fi
+
+  expect_rv "full linux rebuild from SSH-signed tag matches CI" 0 "matches CI byte for byte" valid-primary -- \
+    --skip-fetch --key-format ssh --repo "$repo" --tag v0.1.0-ssh --key-file "$tmp/ssh-k1.pub" --fingerprint "$SSH_FPR1" --set linux-x86_64 --ci-sums "$ci_lnx" --out "$tmp/o-lnx"
+  if [ -f "$tmp/o-lnx/wren" ] && [ -f "$tmp/o-lnx/SHA256SUMS" ] && [ -f "$tmp/o-lnx/rebuild-record.txt" ] &&
+     grep -q '^pinned_tag_key_format: ssh$' "$tmp/o-lnx/rebuild-record.txt" &&
+     grep -q "^pinned_tag_key_fingerprint: $SSH_FPR1$" "$tmp/o-lnx/rebuild-record.txt"; then
+    ok
+  else
+    bad "SSH linux rebuild output or rebuild-record.txt missing expected fields"
+  fi
+  : "$SSH_FPR2"
+else
+  bad "ssh-keygen not available on PATH for SSH release-tag tests"
+fi
 
 # Silence unused variable check for OTHER_FPR / SUB_FPR (kept as documented constants above).
 : "$OTHER_FPR" "$SUB_FPR"

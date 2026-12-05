@@ -1,8 +1,10 @@
 # Linux packages of the wren program
 
 Design sections 7.3, 8.3 and 12 step 9. The packages are a deb for Ubuntu and an rpm for Fedora.
-They are **unsigned**: signing is step 11 and belongs to the owner. Nothing here reads, creates or
-asks for a key.
+`build.sh` makes **unsigned** packages, which are **not a release** (design 8.1). Signing and
+repository metadata publishing are build step 11 and belong to the owner: `sign.sh` (see "Signing")
+handles them with an OpenPGP hardware card. Nothing in this folder holds a key, a fingerprint, a
+passphrase or any private address; they are given at run time.
 
 ## Contents
 
@@ -109,3 +111,86 @@ refuses a maintainer value with a new line or a percent sign.
 
 The rpm marks `/usr/share/doc/wren/copyright` as `%license`, so a system that installs with
 `tsflags=nodocs` (the Fedora container image does) still gets the file at the path of design 7.3.
+
+## Signing (build step 11)
+
+`sign.sh` is the attended OpenPGP signing and repository-publishing step (design sections 7.3, 8.1,
+8.2, 8.3, 8.5 and 8.6). It runs on Linux only, by the owner at the Linux signing host with the
+signing subkey on an OpenPGP hardware card (certify-only primary key offline; `[S]` signing subkey
+generated on the card and not exportable). It never runs a compiler, Docker, or a build script: it
+reads only the unsigned `.deb` and `.rpm` produced by `build.sh` and CI's independent `SHA256SUMS`.
+
+```sh
+packaging/linux/sign.sh sign   --deb F --rpm F --version V --ci-sums F [--plan-only]
+packaging/linux/sign.sh verify --repo-dir D --version V --pubkey F --fingerprint <40-hex> \
+                               [--subkey-fingerprint <40-hex>] [--ci-sums F] \
+                               [--suite S] [--component C]
+```
+
+### What is verified before any signature
+
+1. **Checkout and input isolation (P0/P2):** the checkout, `sign.sh`, `expected-files.txt`, and
+   `packaging/repro/lib.sh` must be owned by the current user and not writable by group or others.
+   `--deb` and `--rpm` must not lie under the signing checkout or output folder, `--ci-sums` must
+   not be a file in the package folder, and the output folder must be missing or empty.
+2. **Package contents and CI parity (P2):** both packages are unpacked (`dpkg-deb -R` and
+   `rpm2cpio | cpio`), checked for symlinks/special files, verified byte-for-byte against
+   `test/expected-files.txt` (paths and modes) and package version/architecture metadata, and the
+   unsigned `.rpm` must carry no prior signature. Both packages' `/usr/bin/wren` binaries must match
+   each other and CI's `--ci-sums` `wren` SHA-256 byte for byte before anything is signed.
+3. **Key pinning (P3):** the public key exported for `WREN_LINUX_SIGN_FPR` must contain exactly one
+   primary OpenPGP key matching the pinned 40-hex fingerprint, not expired/revoked/disabled, with an
+   active `[S]` signing key or subkey (if multiple active `[S]` subkeys exist, `sign.sh` refuses
+   until `WREN_LINUX_SIGN_SUBKEY_FPR` pins one).
+
+### What is signed (4 OpenPGP signatures, SHA-256)
+
+1. `rpm/wren-<V>-1.x86_64.rpm` via `rpmsign --addsign` (immediately verified against an isolated
+   temporary RPM database importing only the pinned public key, and re-unpacked to prove
+   `/usr/bin/wren` is unchanged).
+2. `apt/dists/<suite>/Release.gpg` (detached armored signature over `Release`).
+3. `apt/dists/<suite>/InRelease` (clearsigned `Release`).
+4. `rpm/repodata/repomd.xml.asc` (detached armored signature over `createrepo_c --checksum sha256`
+   metadata).
+
+With an OpenPGP card configured with touch policy `on`, expect **4 touches** (one per signature).
+Use `--plan-only` first to run every precondition, binary hash check, and key check without
+touching the card or creating the output folder.
+
+### Environment
+
+| Variable | Used by | Meaning |
+|---|---|---|
+| `WREN_LINUX_SIGN_FPR` | `sign` (required) | Pinned 40-hex primary OpenPGP key fingerprint. |
+| `WREN_LINUX_SIGN_SUBKEY_FPR` | `sign` (optional) | Pinned 40-hex signing subkey fingerprint. |
+| `WREN_LINUX_SIGN_PUBKEY` | `sign` (optional) | Path to ASCII-armored public key `.asc` to cross-check against `GNUPGHOME`. |
+| `WREN_LINUX_SIGN_OUT` | `sign` | Output folder, missing or empty. Default: `dist/linux-signed` in the checkout. |
+| `WREN_LINUX_APT_SUITE` | `sign`, `verify` | APT suite / codename (default `stable`). |
+| `WREN_LINUX_APT_COMPONENT` | `sign`, `verify` | APT component (default `main`). |
+| `WREN_LINUX_APT_ORIGIN`, `WREN_LINUX_APT_LABEL` | `sign` | APT `Release` Origin / Label headers (default `Wren`). |
+| `GNUPGHOME` | `sign` | Standard GnuPG home holding the public key and smart-card stub. |
+
+### Outputs
+
+In `WREN_LINUX_SIGN_OUT` (written only after every signature, `gpgv`, `rpm -Kv`, metadata checksum,
+and binary parity self-check passes):
+
+- `wren-archive-keyring.asc` and `wren-archive-keyring.gpg` (public key in armored and binary forms)
+- `apt/pool/<component>/w/wren/wren_<V>_amd64.deb` (byte-identical to the unsigned `.deb`, stripped
+  of `.unsigned`; authenticated via the signed APT `Release` chain)
+- `apt/dists/<suite>/<component>/binary-amd64/Packages{,.gz}` and `apt/dists/<suite>/Release{,.gpg}`, `InRelease`
+- `rpm/wren-<V>-1.x86_64.rpm` and `rpm/repodata/{repomd.xml,repomd.xml.asc,...}`
+- `SHA256SUMS` (all published repository files), `unsigned-SHA256SUMS.txt`, `programs-SHA256SUMS.txt`
+- `sign-record.txt` (mode `0600`, sanitized local audit record — keep, do not publish)
+
+### Signing tests
+
+```sh
+bash packaging/linux/test/sign-tests.sh
+```
+
+Runs offline on Linux without root or hardware cards (and runs in CI on `ubuntu-24.04`). It creates
+an ephemeral certify-only primary + `[S]` signing subkey, builds synthetic unsigned `.deb` and
+`.rpm` packages matching `test/expected-files.txt`, runs `sign.sh` end to end with real `rpmsign`,
+`createrepo_c`, `gpg`, `gpgv`, `dpkg-deb`, and `rpm`, and verifies precondition refusals, prompt
+abort (exit 2), multi-subkey disambiguation, and tamper detection across every signed file.

@@ -18,7 +18,7 @@ not a release.
 | `toolchain-windows.ps1` | Prints the Visual Studio, linker and Windows SDK versions for `build-info.txt`. |
 | `make-sbom.sh` | Writes the CycloneDX SBOM files (design 8.4). |
 | `compare.sh` | Compares two build folders and explains a difference. |
-| `rebuild-verify.sh` | Independent offline rebuild from an owner-signed release tag, verified against a pinned primary OpenPGP fingerprint and CI's `SHA256SUMS` (design 8.3 and 8.6). |
+| `rebuild-verify.sh` | Independent offline rebuild from an owner-signed release tag, verified against a pinned OpenPGP (40-hex) or SSH (`SHA256:...`) key fingerprint and CI's `SHA256SUMS` (design 8.3 and 8.6). |
 | `test/run-tests.sh` | Runs every `test/test-*.sh`. |
 
 ## The sets
@@ -127,9 +127,21 @@ The compare job scans the downloaded files again with a fresh checkout. The MSI 
 ## Offline use and independent tag rebuild (build step 11)
 
 A rebuild outside CI runs as the separate build account (no signing credentials in the environment,
-no hardware token inserted). `rebuild-verify.sh` automates the flow:
+no hardware token inserted). `rebuild-verify.sh` automates the flow for both SSH (FIDO2
+`ed25519-sk`/`ecdsa-sk`) and OpenPGP signed release tags:
 
 ```sh
+# SSH-signed tag (auto-detected from SHA256:... fingerprint, or pass --key-format ssh)
+sh packaging/repro/rebuild-verify.sh \
+  --repo <git-repo-url-or-local-mirror> \
+  --tag v0.1.0 \
+  --key-file <owner-tag-key.pub> \
+  --fingerprint SHA256:<43-base64-chars> \
+  --set windows-x86_64 \
+  --ci-sums <ci-programs-SHA256SUMS.txt> \
+  --out <throwaway-output-dir>
+
+# OpenPGP-signed tag (auto-detected from 40-hex primary fingerprint, or pass --key-format openpgp)
 sh packaging/repro/rebuild-verify.sh \
   --repo <git-repo-url-or-local-mirror> \
   --tag v0.1.0 \
@@ -141,11 +153,12 @@ sh packaging/repro/rebuild-verify.sh \
 ```
 
 The script refuses to start if any signing or cloud credential variable is set, verifies the signed
-annotated tag in an isolated temporary `GNUPGHOME` against the exact pinned primary fingerprint,
-fetches locked dependencies (`cargo fetch --locked`, or skips fetch with `--skip-fetch` when
-`CARGO_HOME` is pre-populated), builds offline (`CARGO_NET_OFFLINE=true`) via `build-programs.sh`,
-and writes outputs to `--out` only if every program hash equals CI's `--ci-sums` byte for byte.
-Use `--plan-only` to verify the tag signature and CI hashes without fetching or building.
+annotated tag in an isolated temporary keyring (OpenPGP `GNUPGHOME` or SSH `allowed_signers`)
+against the exact pinned fingerprint, fetches locked dependencies (`cargo fetch --locked`, or skips
+fetch with `--skip-fetch` when `CARGO_HOME` is pre-populated), builds offline
+(`CARGO_NET_OFFLINE=true`) via `build-programs.sh`, and writes outputs to `--out` only if every
+program hash equals CI's `--ci-sums` byte for byte. Use `--plan-only` to verify the tag signature
+and CI hashes without fetching or building.
 
 Install the target and the components named in `rust-toolchain.toml` (`rustfmt` and `clippy`)
 before going offline so `rustup` does not try to fetch them.
