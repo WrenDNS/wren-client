@@ -871,10 +871,13 @@ sign_and_assemble() {
   _sa_ap=$_sa_dir/a/wren-component.pkg
   cmp -s <(cd "$CP/Scripts" && cat preinstall postinstall) <(cd "$_sa_ap/Scripts" && cat preinstall postinstall) || $ERRFN "the Scripts changed"
   _sa_pi_norm() {
-    sed -E '/^<pkg-info /s/ generator-version="InstallCmds-[0-9A-Za-z._ ()-]*"/ generator-version="InstallCmds-NORMALIZED"/' "$1"
+    sed -E '/^<pkg-info /s/ generator-version="InstallCmds-[0-9A-Za-z._ ()+-]*"/ generator-version="InstallCmds-NORMALIZED"/' "$1"
   }
   diff <(_sa_pi_norm "$CP/PackageInfo") <(_sa_pi_norm "$_sa_ap/PackageInfo") >"$_sa_dir/pi.diff" || true
-  if awk '/^[<>]/ && !/<payload / { bad = 1 } END { exit !bad }' "$_sa_dir/pi.diff"; then $ERRFN "PackageInfo changed beyond its payload line or generator-version"; fi
+  if awk '/^[<>]/ && !/<payload / { bad = 1 } END { exit !bad }' "$_sa_dir/pi.diff"; then
+    head -n 6 "$_sa_dir/pi.diff" >&2
+    $ERRFN "PackageInfo changed beyond its payload line or generator-version"
+  fi
   diff "$X/Distribution" "$_sa_dir/a/Distribution" >"$_sa_dir/dist.diff" || true
   if awk '/^[<>]/ && !/installKBytes/ { bad = 1 } END { exit !bad }' "$_sa_dir/dist.diff"; then $ERRFN "Distribution changed beyond installKBytes"; fi
   check_signed_tree "$_sa_dir/a"
