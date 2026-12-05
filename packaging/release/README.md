@@ -64,9 +64,10 @@ pwsh -NoProfile -File packaging/release/audit-signing-rbac.ps1 `
   -AllowlistPath C:\path\outside\repo\signing-rbac-allowlist.json
 ```
 
-Exit code `0` confirms no unexpected or inherited role reaches the signing group or Key Vault, no
-forbidden cloud/pipeline identity holds any role there, and the Key Vault keeps RBAC authorization,
-purge protection, soft delete, and firewall `defaultAction: Deny`.
+Exit code `0` confirms no unexpected inherited, direct, or child-resource role reaches the signing
+group or Key Vault (queried via `az role assignment list --all --include-inherited`), no forbidden
+cloud/pipeline identity holds any role there, and the Key Vault keeps RBAC authorization, purge
+protection, soft delete, and firewall `defaultAction: Deny`.
 
 ## 2. Post-release `SignTransactions` and Key Vault audit
 
@@ -82,10 +83,13 @@ pwsh -NoProfile -File packaging/release/check-sign-transactions.ps1 `
   -ExpectedSignerObjectId <windows-signer-sp-object-id> `
   -NotarySecretName <notary-secret-name> `
   -MaxSecretReads 1 `
-  -StorageAccount <diagnostic-log-storage-account>
+  -StorageAccount <diagnostic-log-storage-account> `
+  -Containers insights-logs-signtransactions
 ```
 
-You can also inspect already-downloaded diagnostic JSON logs offline with `-LogDir <folder>`. Any
+`-AuthMode login` (the default) uses Entra ID RBAC and requires `Storage Blob Data Reader` on the
+log storage account; pass `-AuthMode key` if auditing with control-plane account-key access. You
+can also inspect already-downloaded diagnostic JSON logs offline with `-LogDir <folder>`. Any
 extra signing call, failed signing call, unexpected caller, or unexpected secret read exits `1`:
 **stop the next release until the owner has investigated** (see
 [`REVOCATION-AND-RENEWAL.md`](REVOCATION-AND-RENEWAL.md)).

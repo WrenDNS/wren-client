@@ -163,6 +163,19 @@ try {
         Fail 'R03' "expected pass, got findings: $($rGood.Findings -join '; ')"
     }
 
+    $mgAssign = @{ principalId = $ownerPid; roleDefinitionName = 'Owner'; scope = '/providers/Microsoft.Management/managementGroups/ExampleMg' }
+    $otherRgAssign = @{ principalId = $strayPid; roleDefinitionName = 'Contributor'; scope = "$subScope/resourceGroups/unrelated-rg" }
+    $subWide = @($mgAssign, $goodRg[0], $goodRg[1], $goodKv[1], $otherRgAssign)
+    $filteredRg = @(Select-AssignmentsReachingScope -Assignments $subWide -TargetScope $rgScope)
+    $filteredKv = @(Select-AssignmentsReachingScope -Assignments $subWide -TargetScope $kvScope)
+    if ($filteredRg.Count -eq 3 -and $filteredKv.Count -eq 3 -and
+        -not ($filteredRg | Where-Object { $_.principalId -eq $strayPid }) -and
+        ($filteredRg | Where-Object { $_.scope -eq $profScope })) {
+        Pass 'R03' 'Select-AssignmentsReachingScope keeps MG, subscription, and child-resource scopes while excluding sibling RGs'
+    } else {
+        Fail 'R03' "Select-AssignmentsReachingScope returned rg=$($filteredRg.Count) kv=$($filteredKv.Count)"
+    }
+
     $extraRg = $goodRg + @(@{ principalId = $strayPid; roleDefinitionName = 'Contributor'; scope = $rgScope })
     $rExtra = Test-SigningRbacAllowlist -SigningRgAssignments $extraRg -VaultAssignments $goodKv -VaultProperties $goodVaultProps -Allowlist $allowlist
     if (-not $rExtra.Passed -and ($rExtra.Findings -join ' ') -match 'unexpected signing resource group assignment') {
@@ -242,6 +255,25 @@ try {
         Pass 'R04' 'exact 3 SignTransactions + 1 SecretGet inside window passes (earlier out-of-window record ignored)'
     } else {
         Fail 'R04' "expected pass, got findings: $($rLogOk.Findings -join '; ')"
+    }
+
+    # Real Microsoft Artifact Signing SignTransactions JSON shape: top-level status, nested
+    # properties.SignOperation.SignStatus.Status, properties.SignOperation.SignRequest.FileHashList,
+    # and identityDetails."service Principal Oid".
+    $realSignBlob = Join-Path $Work 'real-sign-transactions.json'
+    $h1 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    $h2 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    Write-Utf8NoBom -Path $realSignBlob -Content (@(
+        ('{"time":"2026-12-04T12:01:00.1234567Z","category":"SignTransactions","operationName":"SignCompleted","status":"Succeeded","identityDetails":{"$id":"1","service Principal Oid":"' + $signerPid + '"},"properties":{"SignOperation":{"SignRequest":{"FileHashList":"' + $h1 + '"},"SignStatus":{"Status":"Succeeded"}}}}'),
+        ('{"time":"2026-12-04T12:01:05.1234567Z","category":"SignTransactions","operationName":"SignCompleted","status":"Succeeded","identityDetails":{"$id":"1","service Principal Oid":"' + $signerPid + '"},"properties":{"SignOperation":{"SignRequest":{"FileHashList":"' + $h2 + '"},"SignStatus":{"Status":"Succeeded"}}}}'),
+        ('{"time":"2026-12-04T12:01:15.1234567Z","category":"SignTransactions","operationName":"SignCompleted","status":"Succeeded","identityDetails":{"$id":"1","service Principal Oid":"' + $signerPid + '"},"properties":{"SignOperation":{"SignRequest":{"FileHashList":""},"SignStatus":{"Status":"Succeeded"}}}}')
+    ) -join "`n")
+    $rRealOk = Test-SignTransactionsWindow -LogFiles @($realSignBlob) -SinceUtc $since -UntilUtc $until `
+        -ExpectedSignCount 3 -ExpectedSignerObjectId $signerPid
+    if ($rRealOk.Passed -and $rRealOk.SignSucceeded -eq 3 -and $rRealOk.SignEvents[0].FileHash -eq $h1 -and $rRealOk.SignEvents[0].CallerOid -eq $signerPid) {
+        Pass 'R04' 'real Microsoft Artifact Signing SignTransactions schema (status + identityDetails."service Principal Oid" + FileHashList) passes'
+    } else {
+        Fail 'R04' "real schema failed: $($rRealOk.Findings -join '; ')"
     }
 
     $signBlob4 = Join-Path $Work 'sign-4.json'

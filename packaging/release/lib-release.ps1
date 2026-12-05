@@ -32,6 +32,41 @@ function Test-ValidAzureResourceScope {
     return ($norm -cmatch '^/subscriptions/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/resourcegroups/[^/]+(?:/providers/.+)?\z')
 }
 
+function Select-AssignmentsReachingScope {
+    <#
+    .SYNOPSIS
+      Filters a subscription-wide role assignment list to every assignment that reaches TargetScope:
+      management-group or root inherited assignments, direct/ancestor scopes (e.g. subscription or
+      parent resource group), and descendant child-resource scopes (e.g. a certificate profile
+      under a signing resource group or a secret under a Key Vault).
+    #>
+    param(
+        [AllowNull()][object[]]$Assignments,
+        [Parameter(Mandatory = $true)][string]$TargetScope
+    )
+    if ($null -eq $Assignments) { return @() }
+    $target = ConvertTo-NormalizedScope -Scope $TargetScope
+    if ([string]::IsNullOrWhiteSpace($target)) { return @() }
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($a in @($Assignments)) {
+        if ($null -eq $a) { continue }
+        $s = ConvertTo-NormalizedScope -Scope ([string](Get-ObjectPropertyValue -Object $a -Name 'scope'))
+        if ([string]::IsNullOrWhiteSpace($s)) {
+            # Keep malformed records so Test-SigningRbacAllowlist flags them rather than hiding them.
+            $out.Add($a)
+            continue
+        }
+        $reaches = $false
+        if ($s -eq '/' -or $s -like '/providers/microsoft.management/managementgroups/*') {
+            $reaches = $true
+        } elseif ($s -eq $target -or $target.StartsWith($s + '/', [System.StringComparison]::Ordinal) -or $s.StartsWith($target + '/', [System.StringComparison]::Ordinal)) {
+            $reaches = $true
+        }
+        if ($reaches) { $out.Add($a) }
+    }
+    return @($out.ToArray())
+}
+
 function Get-ObjectPropertyValue {
     param(
         [Parameter(Mandatory = $false)]$Object,
@@ -287,12 +322,53 @@ function Get-RecordCallerOid {
         $oidDirect = Get-ObjectPropertyValue -Object $ident -Name 'objectId'
         if (-not [string]::IsNullOrWhiteSpace([string]$oidDirect)) { return (ConvertTo-NormalizedGuid -Value ([string]$oidDirect)) }
     }
+    $identDetails = Get-ObjectPropertyValue -Object $Record -Name 'identityDetails'
+    if ($null -ne $identDetails) {
+        foreach ($k in @('service Principal Oid', 'servicePrincipalOid', 'objectId', 'oid')) {
+            $v = Get-ObjectPropertyValue -Object $identDetails -Name $k
+            if (-not [string]::IsNullOrWhiteSpace([string]$v)) { return (ConvertTo-NormalizedGuid -Value ([string]$v)) }
+        }
+    }
     $props = Get-ObjectPropertyValue -Object $Record -Name 'properties'
     if ($null -ne $props) {
         $pOid = Get-ObjectPropertyValue -Object $props -Name 'callerObjectId'
         if (-not [string]::IsNullOrWhiteSpace([string]$pOid)) { return (ConvertTo-NormalizedGuid -Value ([string]$pOid)) }
     }
     return ''
+}
+
+function Get-SignTransactionDetails {
+    param($Record)
+    $resType = ([string](Get-ObjectPropertyValue -Object $Record -Name 'resultType')).Trim()
+    $resSig = ([string](Get-ObjectPropertyValue -Object $Record -Name 'resultSignature')).Trim()
+    $topStatus = ([string](Get-ObjectPropertyValue -Object $Record -Name 'status')).Trim()
+    $nestedStatus = ''
+    $fileHash = ''
+    $props = Get-ObjectPropertyValue -Object $Record -Name 'properties'
+    if ($null -ne $props) {
+        $signOp = Get-ObjectPropertyValue -Object $props -Name 'SignOperation'
+        if ($null -ne $signOp) {
+            $signSt = Get-ObjectPropertyValue -Object $signOp -Name 'SignStatus'
+            if ($null -ne $signSt) {
+                $nestedStatus = ([string](Get-ObjectPropertyValue -Object $signSt -Name 'Status')).Trim()
+            }
+            $signReq = Get-ObjectPropertyValue -Object $signOp -Name 'SignRequest'
+            if ($null -ne $signReq) {
+                $fileHash = ([string](Get-ObjectPropertyValue -Object $signReq -Name 'FileHashList')).Trim()
+            }
+        }
+    }
+    $effective = if ($resType) { $resType } elseif ($topStatus) { $topStatus } elseif ($nestedStatus) { $nestedStatus } else { $resSig }
+    $ok = ($effective -match '^(?i)(Succeeded|Success|OK|200)$')
+    if ($ok -and -not [string]::IsNullOrWhiteSpace($nestedStatus) -and $nestedStatus -notmatch '^(?i)(Succeeded|Success|OK|200)$') {
+        $ok = $false
+        $effective = $nestedStatus
+    }
+    return @{
+        Result    = $effective
+        Succeeded = $ok
+        FileHash  = $fileHash
+    }
 }
 
 function Get-SecretNameFromAuditRecord {
@@ -393,16 +469,14 @@ function Test-SignTransactionsWindow {
             $callerOid = Get-RecordCallerOid -Record $r
 
             if ([string]::Equals($cat, 'SignTransactions', [System.StringComparison]::OrdinalIgnoreCase)) {
-                $ok = $false
-                if ($resType -match '^(?i)(Succeeded|Success|OK|200)$' -or
-                    ([string]::IsNullOrWhiteSpace($resType) -and $resSig -match '^(?i)(OK|200|Succeeded|Success)$')) {
-                    $ok = $true
-                }
+                $st = Get-SignTransactionDetails -Record $r
+                $ok = $st.Succeeded
                 $ev = @{
                     TimeUtc   = $ts.ToString('yyyy-MM-ddTHH:mm:ssZ')
                     Operation = $op
-                    Result    = if ($resType) { $resType } else { $resSig }
+                    Result    = $st.Result
                     CallerOid = $callerOid
+                    FileHash  = $st.FileHash
                     Succeeded = $ok
                 }
                 $signEvents.Add($ev)

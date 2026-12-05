@@ -135,8 +135,9 @@ build script takes the version as its argument and reads no file. The CI workflo
   newer one (design 7.4). This is a rollback, by design.
 - Accepted by the build: `0.1.0`, `0.1.0.7`, `0.0.0.0`. Refused with exit 64 and `wren-pkg: bad version`:
   `01.1.0`, `1.2.3.4.5`, `1.0`, `1234567890.0.0`, and an empty version.
-- Notarisation may not accept a fourth field in `CFBundleVersion`. Step 11 checks it; the fallback is
-  `CFBundleVersion` of `X.Y.Z`.
+- Four-field `CFBundleVersion` (`X.Y.Z.N`, e.g. `0.1.0.1`) was verified accepted by Apple's notary
+  service on macOS 27.2.1 (`notarytool 1.1.4`, `statusCode 0`, both `arm64` and `x86_64` cdhashes
+  in the ticket). No three-field fallback is needed.
 
 ## Test
 
@@ -251,9 +252,10 @@ timestamp, the program is native code with no JIT and links only system librarie
 not part of this step: it probably needs a provisioning profile in the bundle, which changes the file list.
 
 The package is built again from the signed files and compared with the unsigned input: the scripts are
-equal, `PackageInfo` and `Distribution` differ only in the size lines, and every payload file is equal
-except `MacOS/wren` and the new `_CodeSignature` (`test/expected-files-signed.txt` lists the two entries
-that signing adds). The signed program must equal the unsigned program slice by slice in everything but
+equal, `PackageInfo` differs only in its `<payload>` size line and (when signing a package built on
+another macOS version) the `<pkg-info>` `generator-version="InstallCmds-..."` attribute, `Distribution`
+differs only in the `installKBytes` lines, and every payload file is equal except `MacOS/wren` and the
+new `_CodeSignature` (`test/expected-files-signed.txt` lists the two entries that signing adds). The signed program must equal the unsigned program slice by slice in everything but
 the signature: the header differs only in the two load command counts (the signature command is new, or
 the linker's own signature command is replaced), every raw byte of every other load command is equal
 except the two `__LINKEDIT` sizes (which are verified by value: `filesize` reaches the end of the file
@@ -266,7 +268,7 @@ The check reads the raw Mach-O bytes directly with `od` and `awk` (`slice_signat
 
 | Step | Tool | PIN prompts | Touches |
 |---|---|---|---|
-| 1 | `codesign` of `Wren.app` | 1 | 2 (one per architecture; not yet measured on the universal program) |
+| 1 | `codesign` of `Wren.app` | 1 | 2 (measured on universal `x86_64` + `arm64`: one touch per architecture) |
 | 2 | `productsign` | 2 | 2 |
 
 The summary before step 1 states these counts, the SHA-256 of the input, of the program and of each sealed
@@ -385,16 +387,17 @@ file, to test the summary, the call order, the options of each call and the fail
   byte-equal; the Distribution file comes from the checkout's template. The icon needs `rustc` to rebuild, so
   its hash is only shown in summary 1: CI should record it and `sign.sh` compare it (design 8.3).
 - Done now: `sign.sh` signs the app and the package, notarises, staples and checks; the content test has
-  `--signature` and `--pkg-unsigned`; `test/sign-tests.sh` runs it against stubs; CI signs ad-hoc. No token
-  run has happened: the touch count of the universal program (2) is derived, not measured.
+  `--signature` and `--pkg-unsigned`; `test/sign-tests.sh` runs it against stubs; CI signs ad-hoc; and
+  the first live Developer ID hardware-token + Apple notarisation run passed on macOS 27.2.1
+  (`notarytool 1.1.4`): universal `codesign` took 1 PIN / 2 touches, `productsign` took 2 PINs / 2
+  touches, four-field `CFBundleVersion` (`0.1.0.1`) was accepted (`statusCode 0`), `pkgutil --check-signature`
+  printed `Notarization: trusted by the Apple notary service`, `spctl --assess` accepted both the `.pkg`
+  and extracted `Wren.app` (`source=Notarized Developer ID`), and `run-tests.sh content --signature developer-id`
+  passed 253/253 checks.
 - The keychain access group entitlement (`<TEAM_ID>.com.wrendns.wren`) and the provisioning profile it
   probably needs (design 6) are not in the bundle yet; the file list and the signing call change with them.
 - The release-tag check (a run only from a tag signed by the owner's tag key), the separation of the build,
   signing and notarisation accounts, and the notary key held in memory instead of a file (design 8.3, 8.6).
-- The four-field `CFBundleVersion` under notarisation (the fallback is `X.Y.Z`), and which version a release
-  uses.
-- The exact texts of `pkgutil --check-signature` after stapling, of `spctl` and of `security find-certificate`
-  on macOS 13 to 27 are checked loosely until the first real run.
 
 ## Uninstall
 

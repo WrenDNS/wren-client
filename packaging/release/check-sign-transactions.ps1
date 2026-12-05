@@ -32,6 +32,7 @@ param(
     [int]$MaxSecretReads = -1,
     [string]$LogDir = '',
     [string]$StorageAccount = '',
+    [ValidateSet('login', 'key')][string]$AuthMode = 'login',
     [string[]]$Containers = @('insights-logs-signtransactions', 'insights-logs-auditevent')
 )
 
@@ -98,7 +99,7 @@ try {
                     --account-name $StorageAccount `
                     --source $c `
                     --destination $cDir `
-                    --auth-mode login `
+                    --auth-mode $AuthMode `
                     --pattern '*.json' 2>&1
                 $dlRc = $LASTEXITCODE
             } finally {
@@ -125,7 +126,8 @@ try {
     Write-Output "wren-check-sign-logs: scanned $($files.Count) file(s), $($result.RecordsScanned) record(s)"
     Write-Output "wren-check-sign-logs: SignTransactions succeeded=$($result.SignSucceeded) failed=$($result.SignFailed) (expected $ExpectedSignCount)"
     foreach ($ev in $result.SignEvents) {
-        Write-Output "  sign: $($ev.TimeUtc) op=$($ev.Operation) result=$($ev.Result) caller=$($ev.CallerOid)"
+        $hashNote = if ($ev.FileHash) { " fileHash=$($ev.FileHash)" } else { '' }
+        Write-Output "  sign: $($ev.TimeUtc) op=$($ev.Operation) result=$($ev.Result) caller=$($ev.CallerOid)$hashNote"
     }
     Write-Output "wren-check-sign-logs: Key Vault SecretGet reads=$($result.SecretReads.Count)"
     foreach ($sr in $result.SecretReads) {

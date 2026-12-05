@@ -815,8 +815,10 @@ c20() {
   if ! pkgutil --expand-full "$PKG_UNSIGNED" "$WORK/u" >"$WORK/u.out" 2>&1; then fail "C20" "pkgutil --expand-full of the unsigned package failed"; return; fi
   UP=$WORK/u/wren-component.pkg
   if cmp -s "$UP/Scripts/preinstall" "$CP/Scripts/preinstall" && cmp -s "$UP/Scripts/postinstall" "$CP/Scripts/postinstall"; then pass "C20" "the Scripts are equal"; else fail "C20" "the Scripts differ"; fi
-  diff "$UP/PackageInfo" "$CP/PackageInfo" >"$WORK/pi.diff"
-  if awk '/^[<>]/ && !/<payload / { bad = 1 } END { exit !bad }' "$WORK/pi.diff"; then fail "C20" "PackageInfo differs beyond its payload line"; else pass "C20" "PackageInfo differs only in its payload line"; fi
+  sed -E '/^<pkg-info /s/ generator-version="InstallCmds-[0-9A-Za-z._ ()-]*"/ generator-version="InstallCmds-NORMALIZED"/' "$UP/PackageInfo" >"$WORK/pi.u"
+  sed -E '/^<pkg-info /s/ generator-version="InstallCmds-[0-9A-Za-z._ ()-]*"/ generator-version="InstallCmds-NORMALIZED"/' "$CP/PackageInfo" >"$WORK/pi.s"
+  diff "$WORK/pi.u" "$WORK/pi.s" >"$WORK/pi.diff"
+  if awk '/^[<>]/ && !/<payload / { bad = 1 } END { exit !bad }' "$WORK/pi.diff"; then fail "C20" "PackageInfo differs beyond its payload line or generator-version"; else pass "C20" "PackageInfo differs only in its payload line or generator-version"; fi
   diff "$WORK/u/Distribution" "$X/Distribution" >"$WORK/dist.diff"
   if awk '/^[<>]/ && !/installKBytes/ { bad = 1 } END { exit !bad }' "$WORK/dist.diff"; then fail "C20" "Distribution differs beyond installKBytes"; else pass "C20" "Distribution differs only in installKBytes"; fi
   (cd "$UP/Payload" && find . -type f | LC_ALL=C sort) >"$WORK/files.u"

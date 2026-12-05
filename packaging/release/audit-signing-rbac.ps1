@@ -118,9 +118,13 @@ if (-not [string]::IsNullOrWhiteSpace($OfflineJsonDir)) {
         $vaultProps = [System.IO.File]::ReadAllText($kvPropsFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
     }
 } else {
-    $signingAssignments = @(Invoke-AzReadJson -AzArgs @('role', 'assignment', 'list', '--scope', $rgScope, '--include-inherited', '--output', 'json'))
+    # Query subscription-wide assignments with inheritance once so both ancestor roles (management
+    # group / subscription) and child-resource roles (e.g. certificate profile or vault secret) are
+    # included; --scope alone only walks upward and misses child scopes.
+    $allAssignments = @(Invoke-AzReadJson -AzArgs @('role', 'assignment', 'list', '--all', '--include-inherited', '--output', 'json'))
+    $signingAssignments = @(Select-AssignmentsReachingScope -Assignments $allAssignments -TargetScope $rgScope)
     if (-not $SkipKeyVault) {
-        $vaultAssignments = @(Invoke-AzReadJson -AzArgs @('role', 'assignment', 'list', '--scope', $kvScope, '--include-inherited', '--output', 'json'))
+        $vaultAssignments = @(Select-AssignmentsReachingScope -Assignments $allAssignments -TargetScope $kvScope)
         $vaultProps = Invoke-AzReadJson -AzArgs @('resource', 'show', '--ids', $kvScope, '--output', 'json')
     }
 }
