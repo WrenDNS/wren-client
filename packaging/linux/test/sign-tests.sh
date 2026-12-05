@@ -219,9 +219,9 @@ chmod 0644 %{buildroot}/usr/share/doc/wren/copyright
 EOF
     local side
     for side in 16 22 24 32 48 64 128 256; do
-      echo "mkdir -p %{buildroot}/usr/share/icons/hicolor/${side}x${side}/apps"
-      echo "printf 'png-${side}\n' > %{buildroot}/usr/share/icons/hicolor/${side}x${side}/apps/wren.png"
-      echo "chmod 0644 %{buildroot}/usr/share/icons/hicolor/${side}x${side}/apps/wren.png"
+      printf 'mkdir -p %%{buildroot}/usr/share/icons/hicolor/%sx%s/apps\n' "$side" "$side"
+      printf "printf 'png-%s\\\\n' > %%{buildroot}/usr/share/icons/hicolor/%sx%s/apps/wren.png\n" "$side" "$side" "$side"
+      printf 'chmod 0644 %%{buildroot}/usr/share/icons/hicolor/%sx%s/apps/wren.png\n' "$side" "$side"
     done
     cat <<EOF
 

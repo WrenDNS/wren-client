@@ -240,12 +240,12 @@ if [ "$MODE" = sign ]; then
   fi
   if [ -n "${WREN_LINUX_SIGN_PUBKEY:-}" ]; then
     PUBKEY=$WREN_LINUX_SIGN_PUBKEY
-    [ -f "$PUBKEY" ] && [ -r "$PUBKEY" ] || die "cannot read WREN_LINUX_SIGN_PUBKEY: $PUBKEY"
+    if [ ! -f "$PUBKEY" ] || [ ! -r "$PUBKEY" ]; then die "cannot read WREN_LINUX_SIGN_PUBKEY: $PUBKEY"; fi
   fi
 
-  [ -f "$DEB" ] && [ -r "$DEB" ] || die "cannot read --deb: $DEB"
-  [ -f "$RPM" ] && [ -r "$RPM" ] || die "cannot read --rpm: $RPM"
-  [ -f "$CI_SUMS" ] && [ -r "$CI_SUMS" ] || die "cannot read --ci-sums: $CI_SUMS"
+  if [ ! -f "$DEB" ] || [ ! -r "$DEB" ]; then die "cannot read --deb: $DEB"; fi
+  if [ ! -f "$RPM" ] || [ ! -r "$RPM" ]; then die "cannot read --rpm: $RPM"; fi
+  if [ ! -f "$CI_SUMS" ] || [ ! -r "$CI_SUMS" ]; then die "cannot read --ci-sums: $CI_SUMS"; fi
 
   case $DEB$RPM$CI_SUMS$OUT_GIVEN in *[[:cntrl:]]*) die "a path holds a control character" ;; esac
 
@@ -277,9 +277,9 @@ else
     SUBKEY_FPR=$(check_fpr "$SUBKEY_FPR_ARG" --subkey-fingerprint)
   fi
   [ -d "$REPO_DIR" ] || die "no such --repo-dir: $REPO_DIR"
-  [ -f "$PUBKEY" ] && [ -r "$PUBKEY" ] || die "cannot read --pubkey: $PUBKEY"
+  if [ ! -f "$PUBKEY" ] || [ ! -r "$PUBKEY" ]; then die "cannot read --pubkey: $PUBKEY"; fi
   if [ -n "$CI_SUMS" ]; then
-    [ -f "$CI_SUMS" ] && [ -r "$CI_SUMS" ] || die "cannot read --ci-sums: $CI_SUMS"
+    if [ ! -f "$CI_SUMS" ] || [ ! -r "$CI_SUMS" ]; then die "cannot read --ci-sums: $CI_SUMS"; fi
   fi
   case $REPO_DIR$PUBKEY$CI_SUMS in *[[:cntrl:]]*) die "a path holds a control character" ;; esac
 fi
@@ -921,7 +921,9 @@ fi
 step P3 "verify pinned OpenPGP key"
 EXPORTED_PUB=$WORK/exported-pub.asc
 capture env GNUPGHOME="$GPG_HOME" "$GPG" --batch --no-tty --armor --export "$FPR"
-[ "$RC" -eq 0 ] && [ -n "$OUTTXT" ] || die "primary OpenPGP key $FPR not found in GNUPGHOME"
+if [ "$RC" -ne 0 ] || [ -z "$OUTTXT" ]; then
+  die "primary OpenPGP key $FPR not found in GNUPGHOME"
+fi
 printf '%s\n' "$OUTTXT" >"$EXPORTED_PUB"
 
 PREP_GPG=$WORK/prep.gpg
