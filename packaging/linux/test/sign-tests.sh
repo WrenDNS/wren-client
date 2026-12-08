@@ -503,7 +503,8 @@ expect_run "tamper: keyring swapped to Key B fails gpgv signature check" 1 "gpgv
   --pubkey "$WORK/pub-b.asc" --fingerprint "$OTHER_FPR"
 
 make_tamper_copy
-sed -i '1s/^./0/; 1s/^0/1/' "$WORK/tamper/SHA256SUMS"
+# Change the first hex digit for certain: 0 becomes 1, anything else becomes 0.
+sed -i '1s/^0/x/; 1s/^[^x]/0/; 1s/^x/1/' "$WORK/tamper/SHA256SUMS"
 expect_run "tamper: modified SHA256SUMS fails verify" 1 "SHA256SUMS mismatch" \
   bash "$SIGN_TEST" verify --repo-dir "$WORK/tamper" --version "$VERSION" \
   --pubkey "$WORK/pub-a.asc" --fingerprint "$PRIMARY_FPR"
