@@ -814,6 +814,9 @@ fn a_random_walk_of_the_machine_never_drops_the_notice_or_offers_quit_wrongly() 
             let notify = match rng.below(20) {
                 0 | 1 => Some(Answer::Shown),
                 2 => Some(Answer::Refused),
+                3 | 4 => Some(Answer::Withheld {
+                    showed: rng.below(2) == 0,
+                }),
                 _ => None,
             };
             let reads_before = files.presence_reads.get();

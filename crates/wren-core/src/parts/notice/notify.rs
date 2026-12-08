@@ -18,19 +18,37 @@ use crate::status::{Outcome, WhenHidden};
 
 /// The notification waits this long after the icon was added (design 4.4).
 pub const SIGN_IN_DELAY: Duration = Duration::from_secs(5);
-/// Windows: the balloon's "shown" message is waited for this long (design 4.4).
-pub const BALLOON_WAIT: Duration = Duration::from_secs(10);
+/// The system's answer to a notification is waited for this long (design 4.4). On Windows the answer
+/// is synchronous, so the wait only guards against a lost message, a dropped re-entrant request or a
+/// panic; on macOS it covers the authorisation round trip.
+pub const ANSWER_WAIT: Duration = Duration::from_secs(10);
 /// An unconfirmed notification is tried again this long after the wait ends (design 2.4, 4.4).
 pub const RETRY_EVERY: Duration = Duration::from_secs(300);
+/// The most unconfirmed tries in which a notification may have been shown, in one run (design 4.4):
+/// a `Withheld` answer that says `showed`, or an [`ANSWER_WAIT`] that ran out. About 30 minutes of
+/// retries. All of them go out under one tag, so the system holds at most one.
+pub const MAX_SHOWS: u8 = 6;
+/// The most unconfirmed tries of any kind in one run (design 4.4): about 24 hours of five-minute
+/// checks. It bounds the polling for a switch that stays off, a do-not-disturb mode, quiet time, an
+/// absent user and an app identity the system does not know.
+pub const MAX_CHECKS: u16 = 288;
 
 /// What the system said about a notification the tray asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
-    /// The system reports it shown: Windows `NIN_BALLOONSHOW`, or macOS and Linux accepted it
-    /// under their rules (design 2.4). `notified_at` is written.
+    /// Windows: the toast was accepted while no known suppression was in force; macOS and Linux:
+    /// accepted under their rules (design 2.4). `notified_at` is written.
     Shown,
     /// The system refused it, or there is no service for it. Nothing is shown; nothing is retried.
+    /// macOS and Linux only: Windows never refuses (design 2.4).
     Refused,
+    /// Windows: not shown now, and it may be tried again later (design 2.4). `showed` is true when
+    /// the system may have been asked to show it (a show call was made), and counts toward
+    /// [`MAX_SHOWS`]. The state moves from waiting to the retry at once.
+    Withheld {
+        /// A show call was made in this try.
+        showed: bool,
+    },
 }
 
 /// The notification settings macOS reports for the app (design 2.4, V5).
@@ -69,12 +87,6 @@ pub fn answer_linux(notify_id: Option<u32>) -> Answer {
     }
 }
 
-/// What counts as shown on Windows (design 2.4): only the balloon's shown message
-/// (`NIN_BALLOONSHOW`). Without it there is no answer yet, and the wait and the retry run.
-pub fn answer_windows(balloon_show_message_seen: bool) -> Option<Answer> {
-    balloon_show_message_seen.then_some(Answer::Shown)
-}
-
 /// The facts of the sign-in decision, at the moment it is taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OfferFacts {
@@ -109,8 +121,44 @@ pub fn second_instance_offer(outcome: &Outcome) -> bool {
     }
 }
 
+/// The unconfirmed tries of one run (design 4.4), carried by the waiting and retry states.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tries {
+    /// Tries in which a show call may have been made, against [`MAX_SHOWS`].
+    pub shows: u8,
+    /// Tries of every kind, against [`MAX_CHECKS`].
+    pub checks: u16,
+}
+
+impl Tries {
+    /// No try yet.
+    pub const NONE: Self = Self {
+        shows: 0,
+        checks: 0,
+    };
+
+    /// The count after one more unconfirmed try; `showed` is true when a show call may have been
+    /// made in it.
+    #[must_use]
+    pub fn after(self, showed: bool) -> Self {
+        Self {
+            shows: if showed {
+                self.shows.saturating_add(1)
+            } else {
+                self.shows
+            },
+            checks: self.checks.saturating_add(1),
+        }
+    }
+
+    /// Whether a cap is reached: no further try is made in this run.
+    pub fn exhausted(self) -> bool {
+        self.shows >= MAX_SHOWS || self.checks >= MAX_CHECKS
+    }
+}
+
 /// The sign-in notification's state for one run (design sections 2.4 and 4.4). It is shown once
-/// per run; it is tried again while the system has not confirmed it.
+/// per run; it is tried again while the system has not confirmed it, up to the caps of [`Tries`].
 ///
 /// The timers are on the steady clock: `now` and the times it stores are steady times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,12 +167,12 @@ pub enum SignIn {
     Idle,
     /// The icon was added; the decision is taken at this steady time.
     Due(Duration),
-    /// Shown; waiting for the system's answer until this steady time.
-    Waiting(Duration),
+    /// Asked; waiting for the system's answer until this steady time.
+    Waiting(Duration, Tries),
     /// Not confirmed; tried again at this steady time.
-    Retry(Duration),
+    Retry(Duration, Tries),
     /// Decided for this run. `Some` carries the wall time of the confirmation, the presence file's
-    /// `notified_at`. `None` means no notification is shown in this run.
+    /// `notified_at`. `None` means no notification is confirmed in this run.
     Done(Option<UtcTime>),
 }
 
@@ -144,12 +192,12 @@ impl SignIn {
     }
 
     /// The machine was asleep and woke at steady time `now`. Each running timer starts again
-    /// from the wake (design 4.4).
+    /// from the wake (design 4.4); the counters are kept.
     pub fn wake(&mut self, now: Duration) {
         *self = match *self {
             Self::Due(_) => Self::Due(now.saturating_add(SIGN_IN_DELAY)),
-            Self::Waiting(_) => Self::Waiting(now.saturating_add(BALLOON_WAIT)),
-            Self::Retry(_) => Self::Retry(now.saturating_add(RETRY_EVERY)),
+            Self::Waiting(_, tries) => Self::Waiting(now.saturating_add(ANSWER_WAIT), tries),
+            Self::Retry(_, tries) => Self::Retry(now.saturating_add(RETRY_EVERY), tries),
             other => other,
         };
     }
@@ -160,24 +208,24 @@ impl SignIn {
         match *self {
             Self::Due(at) if now >= at => {
                 if offer_allowed(facts) {
-                    *self = Self::Waiting(now.saturating_add(BALLOON_WAIT));
+                    *self = Self::Waiting(now.saturating_add(ANSWER_WAIT), Tries::NONE);
                     true
                 } else {
                     *self = Self::Done(None);
                     false
                 }
             }
-            Self::Waiting(until) if now >= until => {
-                // No confirmation in time: not shown as far as the tray knows. Try again later.
-                *self = Self::Retry(now.saturating_add(RETRY_EVERY));
+            Self::Waiting(until, tries) if now >= until => {
+                // No answer in time: whether a show call ran is not known, so it counts as one.
+                *self = self.unconfirmed(now, tries.after(true));
                 false
             }
-            Self::Retry(at) if now >= at => {
+            Self::Retry(at, tries) if now >= at => {
                 if offer_allowed(facts) {
-                    *self = Self::Waiting(now.saturating_add(BALLOON_WAIT));
+                    *self = Self::Waiting(now.saturating_add(ANSWER_WAIT), tries);
                     true
                 } else {
-                    *self = Self::Retry(now.saturating_add(RETRY_EVERY));
+                    *self = Self::Retry(now.saturating_add(RETRY_EVERY), tries);
                     false
                 }
             }
@@ -185,12 +233,27 @@ impl SignIn {
         }
     }
 
-    /// The system's answer for the notification shown. `Shown` confirms it at wall time `wall`,
-    /// also when it arrives late in the retry state. `Refused` ends it, unshown, for this run.
-    pub fn answer(&mut self, answer: Answer, wall: UtcTime) {
+    /// The state after an unconfirmed try at steady time `now`: the retry, or, when a cap of
+    /// [`Tries`] is reached, none for the rest of the run.
+    fn unconfirmed(&self, now: Duration, tries: Tries) -> Self {
+        if tries.exhausted() {
+            Self::Done(None)
+        } else {
+            Self::Retry(now.saturating_add(RETRY_EVERY), tries)
+        }
+    }
+
+    /// The system's answer for the notification asked for, at wall time `wall` and steady time
+    /// `now`. `Shown` confirms it, also when it arrives late in the retry state. `Refused` ends it
+    /// for this run. `Withheld` moves the waiting state to the retry at once, and ends the run's
+    /// tries when a cap is reached. Any other answer outside its state is ignored.
+    pub fn answer(&mut self, answer: Answer, wall: UtcTime, now: Duration) {
         match (answer, *self) {
-            (Answer::Shown, Self::Waiting(_) | Self::Retry(_)) => *self = Self::Done(Some(wall)),
-            (Answer::Refused, Self::Waiting(_)) => *self = Self::Done(None),
+            (Answer::Shown, Self::Waiting(..) | Self::Retry(..)) => *self = Self::Done(Some(wall)),
+            (Answer::Refused, Self::Waiting(..)) => *self = Self::Done(None),
+            (Answer::Withheld { showed }, Self::Waiting(_, tries)) => {
+                *self = self.unconfirmed(now, tries.after(showed));
+            }
             _ => {}
         }
     }
@@ -206,7 +269,7 @@ impl SignIn {
     /// The steady time of this timer's next step, when one is running.
     pub fn next_wake(&self) -> Option<Duration> {
         match *self {
-            Self::Due(at) | Self::Waiting(at) | Self::Retry(at) => Some(at),
+            Self::Due(at) | Self::Waiting(at, _) | Self::Retry(at, _) => Some(at),
             Self::Idle | Self::Done(_) => None,
         }
     }

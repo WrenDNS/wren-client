@@ -110,6 +110,9 @@ pub struct Report {
     pub panel: Option<Vec<Row>>,
     /// Show the sign-in notification now.
     pub show_notification: bool,
+    /// The notification's tries ran out on this step: a cap of [`Tries`](crate::parts::notice::notify::Tries)
+    /// was reached, and no notification is confirmed for the rest of this run (design 4.4).
+    pub notify_gave_up: bool,
     /// What the presence file did on this step.
     pub presence: PresenceStep,
 }
@@ -278,8 +281,9 @@ impl NoticePart {
 
         // The system's answer first: a confirmed notification changes `notified_at`, which is a
         // reason to write between polls.
+        let sign_in_before = self.sign_in;
         if let Some(answer) = input.notify {
-            self.sign_in.answer(answer, wall);
+            self.sign_in.answer(answer, wall, now);
         }
         let current = (input.icon, self.sign_in.notified_at());
         // A write for a change between polls is a write like any other: the yield rule is read
@@ -313,6 +317,11 @@ impl NoticePart {
             icon: input.icon,
         };
         let show_notification = self.sign_in.tick(now, &facts);
+        // A try that was waiting or due again and now has no future: the caps ended it, unless the
+        // system itself refused it.
+        let notify_gave_up = matches!(sign_in_before, SignIn::Waiting(..) | SignIn::Retry(..))
+            && self.sign_in == SignIn::Done(None)
+            && input.notify != Some(Answer::Refused);
 
         let changed = self.written != Some(current);
         if self.notice_on() && self.role.is_some_and(Role::writes) && (presence_work || changed) {
@@ -327,6 +336,7 @@ impl NoticePart {
             icon: icon_now,
             panel: rows,
             show_notification,
+            notify_gave_up,
             presence: presence_step,
         }
     }
