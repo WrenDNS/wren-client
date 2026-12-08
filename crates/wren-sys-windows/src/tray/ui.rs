@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The user interface thread of the tray (design 2.2, 2.3, 2.4, 2.6, 3.4, 10.4): the hidden window and
-//! its message loop, the notification-area icon and its tooltip, the menu, the balloon, and the
+//! its message loop, the notification-area icon and its tooltip, the menu, the sign-in toast, and the
 //! messages the system sends (the taskbar's re-creation, power, session end, DPI and settings).
 //!
 //! This thread opens no file and asks no process anything (design 3.4). Every decision comes from
-//! wren-core: what a menu row does, what the balloon says, which icon is wanted and with which rows.
+//! wren-core: what a menu row does, what the toast says, which icon is wanted and with which rows.
 //! What is answered goes back to the driver's thread as a message.
 //!
 //! The state lives in a thread-local, because the window procedure runs on this thread only. No
 //! borrow of it is held across a call that can run a nested message loop (the menu).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
@@ -29,9 +29,8 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONSHOW, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
-    Shell_NotifyIconW, ShellExecuteW,
+    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+    NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
@@ -47,13 +46,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use wren_core::art::{self, Style};
 use wren_core::driver::Msg;
 use wren_core::panel::Row;
-use wren_core::parts::notice::notify::Answer;
 use wren_core::tray::{
     Choice, TaskbarStep, after_taskbar_created, balloon, callback_is_for, choose, first_chars,
-    icon_check_due, shuts_out_lower_senders, tooltip, windows_menu_text,
+    icon_check_due, shuts_out_lower_senders, toast_xml, tooltip, windows_menu_text,
 };
 
 use super::launch::Opener;
+use super::toast;
 use super::worker::Inbound;
 
 /// The window message the notification-area icon sends (design 3.4).
@@ -94,7 +93,7 @@ const FALLBACK_SIDE: u32 = 16;
 pub enum UiCmd {
     /// The icon is wanted with these panel rows, or not wanted (`None`).
     Icon(Option<Vec<Row>>),
-    /// Show the sign-in balloon on the icon.
+    /// Show the sign-in toast (design 2.4). It needs no icon.
     Balloon,
 }
 
@@ -106,6 +105,9 @@ pub struct Channels {
     pub commands: Receiver<UiCmd>,
     /// The driver's answer that it has stopped.
     pub acks: Receiver<()>,
+    /// The application ID the toast is sent under, or none (design 2.4): the product's and a test run's
+    /// are different; a run with none shows no toast.
+    pub app_id: Option<String>,
 }
 
 /// The state of the user interface thread.
@@ -114,6 +116,8 @@ struct Ui {
     inbound: Sender<Inbound>,
     commands: Receiver<UiCmd>,
     acks: Receiver<()>,
+    /// The application ID of the toast, or none.
+    app_id: Option<String>,
     opener: Opener,
     taskbar_created: u32,
     show_notice: u32,
@@ -140,6 +144,9 @@ struct Ui {
 
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+    /// True while a toast try runs on this thread. A single-threaded apartment can run messages during
+    /// an outgoing call, so a second request that arrives then is dropped (design 3.4).
+    static IN_TOAST: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Runs `f` on the state, when it exists and no other borrow is held.
@@ -234,6 +241,7 @@ pub fn create(
         inbound: channels.inbound,
         commands: channels.commands,
         acks: channels.acks,
+        app_id: channels.app_id,
         opener,
         taskbar_created,
         show_notice,
@@ -425,8 +433,6 @@ fn send(msg: Msg) {
 /// What an event of the notification-area callback asks for (design 3.4, 2.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Callback {
-    /// The system showed the balloon.
-    BalloonShown,
     /// Open the menu: a mouse select, a keyboard select, or the context menu (right click, menu key).
     OpenMenu,
     /// Nothing is done.
@@ -437,7 +443,6 @@ enum Callback {
 /// right click and the menu key arrive as `WM_CONTEXTMENU` in that word, not as a window message.
 fn callback_of(event: u32) -> Callback {
     match event {
-        NIN_BALLOONSHOW => Callback::BalloonShown,
         NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU => Callback::OpenMenu,
         _ => Callback::Ignore,
     }
@@ -460,7 +465,6 @@ fn on_callback(wparam: WPARAM, lparam: LPARAM) {
         return;
     }
     match callback_of(event) {
-        Callback::BalloonShown => send(Msg::Answer(Answer::Shown)),
         Callback::OpenMenu => show_menu(Some(anchor_of(wparam))),
         Callback::Ignore => {}
     }
@@ -474,9 +478,7 @@ fn drain_commands() {
             UiCmd::Icon(rows) => {
                 with_ui(|ui| apply_icon(ui, rows));
             }
-            UiCmd::Balloon => {
-                with_ui(balloon_now);
-            }
+            UiCmd::Balloon => toast_now(),
         }
     }
 }
@@ -632,20 +634,28 @@ pub fn remove_icon_of(window: usize) {
     unsafe { Shell_NotifyIconW(NIM_DELETE, &record) };
 }
 
-/// Shows the sign-in balloon on the icon, when the icon is on the taskbar (design 2.4). The system's
-/// answer comes back as `NIN_BALLOONSHOW`.
-fn balloon_now(ui: &mut Ui) {
-    if !ui.icon_present {
+/// Sends the sign-in toast (design 2.4, 3.4) and reports what came of it.
+///
+/// It runs with no borrow of the user interface state held: an outgoing call of the single-threaded
+/// apartment can run window messages, and one that found the state borrowed would be dropped. A request
+/// that arrives while a try runs is dropped; the driver's answer wait counts it as an unanswered try. A
+/// panic gives no answer, which the wait counts the same way. The log lines and then the answer go to
+/// the driver, which stays the only writer of the sign-in state and the presence file.
+fn toast_now() {
+    if IN_TOAST.replace(true) {
         return;
     }
+    let app_id = with_ui(|ui| ui.app_id.clone()).flatten();
     let (title, body) = balloon();
-    let mut record = icon_record(ui, NIF_INFO | NIF_MESSAGE | NIF_ICON);
-    copy_wide(&mut record.szInfoTitle, &first_chars(&title, 63));
-    copy_wide(&mut record.szInfo, &first_chars(&body, 255));
-    record.dwInfoFlags = NIIF_INFO;
-    // SAFETY: `record` is a complete record of this process's icon, alive for the call.
-    unsafe { Shell_NotifyIconW(NIM_MODIFY, &record) };
-    shut_out_lower_senders(ui);
+    let xml = toast_xml(&title, &body);
+    let tried = super::panic::guarded(|| toast::run(app_id.as_deref(), &xml));
+    IN_TOAST.set(false);
+    if let Some((answer, events)) = tried {
+        for event in events {
+            send(Msg::Note(event));
+        }
+        send(Msg::Answer(answer));
+    }
 }
 
 /// The icon's picture for the system's small-icon size and the high-contrast setting, made again when
@@ -979,17 +989,8 @@ fn stop() {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, MutexGuard, PoisonError};
-
+    use super::super::test_lock::gui_lock;
     use super::*;
-
-    /// The tests that make system objects take this lock, so a count of the process's objects is not
-    /// moved by another test's objects.
-    static GUI_LOCK: Mutex<()> = Mutex::new(());
-
-    fn gui_lock() -> MutexGuard<'static, ()> {
-        GUI_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
-    }
 
     #[test]
     fn a_wide_copy_keeps_the_terminator_and_never_splits_a_pair() {
@@ -1011,12 +1012,15 @@ mod tests {
     }
 
     #[test]
-    fn the_right_click_the_keyboard_and_the_select_open_the_menu_and_the_balloon_answers() {
+    fn the_right_click_the_keyboard_and_the_select_open_the_menu_and_the_old_balloon_message_does_nothing()
+     {
         assert_eq!(callback_of(WM_CONTEXTMENU), Callback::OpenMenu);
         assert_eq!(callback_of(NIN_SELECT), Callback::OpenMenu);
         assert_eq!(callback_of(NIN_KEYSELECT), Callback::OpenMenu);
-        assert_eq!(callback_of(NIN_BALLOONSHOW), Callback::BalloonShown);
-        // A mouse move, a balloon timeout and a click on the balloon do nothing (design 2.4).
+        // The toast sends no icon callback: the old balloon's shown message does nothing (design 2.4,
+        // `NIN_BALLOONSHOW` is `WM_USER` + 2).
+        assert_eq!(callback_of(0x402), Callback::Ignore);
+        // A mouse move and the other balloon events do nothing.
         for other in [0x200_u32, 0x405, 0x406, 0x407, 0] {
             assert_eq!(callback_of(other), Callback::Ignore, "{other:#x}");
         }
@@ -1143,6 +1147,7 @@ mod tests {
                 inbound: to_driver,
                 commands,
                 acks,
+                app_id: None,
             };
             let window = create(&class_name, &show_name, Opener::Shell, channels)
                 .expect("the test window is made");

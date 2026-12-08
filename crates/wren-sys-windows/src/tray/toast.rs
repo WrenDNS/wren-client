@@ -722,7 +722,10 @@ mod tests {
     }
 
     /// The platform on a thread of its own, so the test's apartment does not leak into another test.
+    /// An apartment makes a hidden window, so the test holds the lock of the tests that count the
+    /// process's user objects.
     fn on_a_thread<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> R {
+        let _lock = super::super::test_lock::gui_lock();
         std::thread::spawn(work)
             .join()
             .expect("the platform test thread does not panic")

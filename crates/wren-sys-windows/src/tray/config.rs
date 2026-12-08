@@ -26,6 +26,14 @@ use crate::stop::STOP_NAME;
 pub const WINDOW_CLASS: &str = "Wren.Tray";
 /// The registered window message that a second instance posts to the running tray.
 pub const SHOW_MESSAGE: &str = "Wren.ShowNotice";
+/// The application ID of the product: the one the MSI's Start-menu shortcut carries, under which the
+/// sign-in toast is sent, so the switch the person sees under Settings is the one the tray reads
+/// (design 2.4, 6).
+pub const APP_ID: &str = "Wren.Client";
+/// The application ID of a test run (test hooks only): no shortcut carries it, so a test run shows no
+/// toast on a system and makes no change to the product's switch.
+#[cfg(feature = "test-hooks")]
+pub const TEST_APP_ID: &str = "Wren.Client.Test";
 
 /// Where the log file goes: the system's place, or a folder of a test.
 #[derive(Debug, Clone)]
@@ -51,8 +59,11 @@ impl LogSite {
 /// Everything the tray needs to start.
 #[derive(Debug)]
 pub struct Config {
-    /// True for the product configuration; the application ID is set only then.
+    /// True for the product configuration; the process's application ID is set only then.
     pub product: bool,
+    /// The application ID the sign-in toast is sent under, or none: a run with none shows no toast
+    /// and the sign-in machine keeps `notified_at` out (design 2.4).
+    pub app_id: Option<&'static str>,
     /// The instance mutex name (design 5.2).
     pub instance_name: String,
     /// The stop event name (design 5.3).
@@ -77,6 +88,7 @@ impl Config {
     pub fn product() -> Self {
         Self {
             product: true,
+            app_id: Some(APP_ID),
             instance_name: INSTANCE_NAME.to_owned(),
             stop_name: STOP_NAME.to_owned(),
             window_class: WINDOW_CLASS.to_owned(),
@@ -137,6 +149,7 @@ mod test_hooks {
         let local = root.join("data");
         Ok(Config {
             product: false,
+            app_id: Some(super::TEST_APP_ID),
             instance_name: instance,
             stop_name: stop,
             window_class: class,
