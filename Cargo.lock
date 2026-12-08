@@ -258,7 +258,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wren"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "wren-core",
  "wren-sys-linux",
@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "wren-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -276,14 +276,14 @@ dependencies = [
 
 [[package]]
 name = "wren-msi-ca"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "wren-sys-linux"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "libc",
  "wren-core",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "wren-sys-macos"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "block2",
  "libc",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "wren-sys-windows"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "windows-sys",
  "wren-core",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "wren-testwriter"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "serde_json",
 ]
