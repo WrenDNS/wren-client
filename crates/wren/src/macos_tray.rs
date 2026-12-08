@@ -278,7 +278,7 @@ fn run_driver(context: DriverContext, reader: Sender<()>) {
     let clock = SystemClock::new();
     let local = MacosLocalTime;
     let procs = MacosProcessInfo;
-    let mut driver = Driver::with_balloon_needs_icon(me, false);
+    let mut driver = Driver::new(me);
     loop {
         let wait = driver.wait_for(clock.steady());
         let received = match inbox.recv_timeout(wait) {
