@@ -220,6 +220,9 @@ pub struct ToastFacts {
     pub mode: Option<Result<Mode, i32>>,
     /// The app's switch before showing, or the `HRESULT` of a failed read.
     pub before: Result<Setting, i32>,
+    /// The `HRESULT` of building the toast (document, XML, notification) after `pre_show` said
+    /// show, when that failed; `None` when it worked or was not tried.
+    pub build: Option<i32>,
     /// The `HRESULT` of the show call, or `None` when it was not made.
     pub show: Option<i32>,
     /// The switch read again right after a show call.
@@ -253,6 +256,8 @@ pub enum HoldReason {
     Away,
     /// A busy or full-screen state, held for at most [`BUSY_HOLDS`] checks.
     Busy,
+    /// Building the toast failed after the rules said show (counted as a show).
+    BuildFailed,
     /// The show call failed, or the show was not made.
     ShowFailed,
 }
@@ -273,6 +278,7 @@ impl HoldReason {
             Self::QuietTime => "quiet-time",
             Self::Away => "away",
             Self::Busy => "busy",
+            Self::BuildFailed => "build-failed",
             Self::ShowFailed => "show-failed",
         }
     }
@@ -356,6 +362,9 @@ pub fn toast_verdict(facts: &ToastFacts, busy_streak: u8) -> ToastVerdict {
     if let PreShow::Hold(reason) = pre_show(facts, busy_streak) {
         return held(reason, false);
     }
+    if facts.build.is_some_and(|hr| hr < 0) {
+        return held(HoldReason::BuildFailed, true);
+    }
     let Some(show) = facts.show else {
         // A show was due and not made: nothing was shown.
         return held(HoldReason::ShowFailed, false);
@@ -369,7 +378,9 @@ pub fn toast_verdict(facts: &ToastFacts, busy_streak: u8) -> ToastVerdict {
             hold: None,
             busy_streak: 0,
         },
-        Some(Ok(Setting::Other(_))) => held(HoldReason::SettingUnknown, true),
+        Some(Ok(Setting::Other(_) | Setting::DisabledByManifest)) => {
+            held(HoldReason::SettingUnknown, true)
+        }
         Some(Ok(_)) => held(HoldReason::SwitchedOff, true),
         Some(Err(_)) | None => held(HoldReason::Unregistered, true),
     }
@@ -575,6 +586,7 @@ mod tests {
             user: Ok(UserState::Accepts),
             mode: Some(Ok(Mode::Unrestricted)),
             before: Ok(Setting::Enabled),
+            build: None,
             show: Some(0),
             after: Some(Ok(Setting::Enabled)),
         }
@@ -815,7 +827,18 @@ mod tests {
                     ..base
                 },
                 0,
-                SwitchedOff,
+                SettingUnknown,
+                true,
+            ),
+            (
+                ToastFacts {
+                    build: Some(-2_147_024_809),
+                    show: None,
+                    after: None,
+                    ..base
+                },
+                0,
+                BuildFailed,
                 true,
             ),
             (
@@ -872,6 +895,7 @@ mod tests {
             user: Ok(UserState::QuietTime),
             mode: Some(Ok(Mode::PriorityOnly)),
             before: Ok(Setting::DisabledForApplication),
+            build: None,
             show: None,
             after: None,
         };
@@ -1006,6 +1030,7 @@ mod tests {
             HoldReason::QuietTime,
             HoldReason::Away,
             HoldReason::Busy,
+            HoldReason::BuildFailed,
             HoldReason::ShowFailed,
         ];
         let mut seen = std::collections::HashSet::new();
@@ -1068,6 +1093,7 @@ mod tests {
                                         user,
                                         mode,
                                         before,
+                                        build: None,
                                         show,
                                         after,
                                     });

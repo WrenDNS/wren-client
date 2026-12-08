@@ -472,8 +472,10 @@ fn on_callback(wparam: WPARAM, lparam: LPARAM) {
 
 /// The driver's commands, in order.
 fn drain_commands() {
-    let commands: Vec<UiCmd> = with_ui(|ui| ui.commands.try_iter().collect()).unwrap_or_default();
-    for command in commands {
+    // One command at a time, each taken just before it runs: the toast's outgoing call can run a
+    // nested drain, which then takes the commands that came after, in order. A batch taken up front
+    // would let this loop apply an older icon command after the nested one applied a newer one.
+    while let Some(command) = with_ui(|ui| ui.commands.try_recv().ok()).flatten() {
         match command {
             UiCmd::Icon(rows) => {
                 with_ui(|ui| apply_icon(ui, rows));

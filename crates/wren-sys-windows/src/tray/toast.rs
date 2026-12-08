@@ -297,7 +297,11 @@ unsafe fn slot(object: *mut c_void, index: usize) -> usize {
 
 impl Com {
     /// Takes the object a successful call returned, or reports `E_POINTER` when it returned none.
-    fn from_out(raw: *mut c_void, status: HRESULT) -> Result<Self, HRESULT> {
+    ///
+    /// # Safety
+    /// `raw` must be null or a COM object pointer holding one reference that the caller hands over
+    /// (the out value of a call that returned `status`).
+    unsafe fn from_out(raw: *mut c_void, status: HRESULT) -> Result<Self, HRESULT> {
         if status < 0 {
             return Err(status);
         }
@@ -320,7 +324,8 @@ impl Com {
             ));
             call(self.this(), iid, &mut raw)
         };
-        Self::from_out(raw, status)
+        // SAFETY: `raw` is the out value of the call above, which hands over one reference or none.
+        unsafe { Self::from_out(raw, status) }
     }
 
     /// Calls a method of the shape `HRESULT M(this, T** out)` at `index`.
@@ -334,7 +339,8 @@ impl Com {
             let call = std::mem::transmute::<usize, GetOutFn>(slot(self.this(), index));
             call(self.this(), &mut raw)
         };
-        Self::from_out(raw, status)
+        // SAFETY: `raw` is the out value of the call above, which hands over one reference or none.
+        unsafe { Self::from_out(raw, status) }
     }
 
     /// Calls a method of the shape `HRESULT M(this, void* arg, T** out)` at `index`.
@@ -348,7 +354,8 @@ impl Com {
             let call = std::mem::transmute::<usize, GetWithArgFn>(slot(self.this(), index));
             call(self.this(), arg, &mut raw)
         };
-        Self::from_out(raw, status)
+        // SAFETY: `raw` is the out value of the call above, which hands over one reference or none.
+        unsafe { Self::from_out(raw, status) }
     }
 
     /// Calls a method of the shape `HRESULT M(this, void* arg)` at `index`.
@@ -408,7 +415,8 @@ impl Combase {
         let mut raw: *mut c_void = null_mut();
         // SAFETY: `name` is a live HSTRING, the IID is valid, and `raw` is written on success.
         let status = unsafe { (self.get_factory)(name.raw, iid, &mut raw) };
-        Com::from_out(raw, status)
+        // SAFETY: `raw` is the out value of the call above, which hands over one reference or none.
+        unsafe { Com::from_out(raw, status) }
     }
 
     /// A new instance of `class` (an `IInspectable`).
@@ -417,7 +425,8 @@ impl Combase {
         let mut raw: *mut c_void = null_mut();
         // SAFETY: `name` is a live HSTRING and `raw` is written on success.
         let status = unsafe { (self.activate)(name.raw, &mut raw) };
-        Com::from_out(raw, status)
+        // SAFETY: `raw` is the out value of the call above, which hands over one reference or none.
+        unsafe { Com::from_out(raw, status) }
     }
 }
 
@@ -441,7 +450,9 @@ enum ComState {
 /// The toast state of the user interface thread (design 3.4).
 struct ToastState {
     com: ComState,
-    combase: Option<Combase>,
+    /// `None` until the entry points were looked for; `Some(None)` when that failed (it is not
+    /// repeated, so no module reference is added by each try).
+    combase: Option<Option<Combase>>,
     /// Consecutive busy holds, for `toast_verdict`.
     busy_streak: u8,
     /// The reason of the last hold that was logged, so a reason is logged when it changes.
@@ -469,10 +480,10 @@ fn platform(state: &mut ToastState) -> Result<Combase, PlatformStep> {
     if matches!(state.com, ComState::Failed(_)) {
         return Err(PlatformStep::ComInit);
     }
-    if state.combase.is_none() {
-        state.combase = load_combase();
-    }
-    state.combase.ok_or(PlatformStep::WinrtMissing)
+    state
+        .combase
+        .get_or_insert_with(load_combase)
+        .ok_or(PlatformStep::WinrtMissing)
 }
 
 /// The user's state, from `SHQueryUserNotificationState`.
@@ -560,6 +571,7 @@ fn gather(app_id: Option<&str>, xml: &str, state: &mut ToastState) -> ToastFacts
         user: Err(0),
         mode: None,
         before: Err(0),
+        build: None,
         show: None,
         after: None,
     };
@@ -598,12 +610,17 @@ fn gather(app_id: Option<&str>, xml: &str, state: &mut ToastState) -> ToastFacts
     if pre_show(&facts, state.busy_streak) != PreShow::Show {
         return facts;
     }
-    // From here a failure is a failed show: the person's toast was due and did not go out.
-    let shown = build_toast(&combase, xml).map(|toast| {
-        // SAFETY: slot 6 of `IToastNotifier` is `Show(IToastNotification*)`; `toast` is one.
-        unsafe { notifier.put_ptr(SLOT_NOTIFIER_SHOW, toast.this()) }
-    });
-    facts.show = Some(shown.unwrap_or_else(|status| status));
+    // From here the person's toast is due. A failure to build it is its own hold; one of the show
+    // call is another. Both count as a show (design 2.4).
+    let toast = match build_toast(&combase, xml) {
+        Ok(toast) => toast,
+        Err(status) => {
+            facts.build = Some(status);
+            return facts;
+        }
+    };
+    // SAFETY: slot 6 of `IToastNotifier` is `Show(IToastNotification*)`; `toast` is one.
+    facts.show = Some(unsafe { notifier.put_ptr(SLOT_NOTIFIER_SHOW, toast.this()) });
     if facts.show.is_some_and(|status| status >= 0) {
         facts.after = Some(setting(&notifier));
     }
@@ -625,9 +642,12 @@ pub fn run(app_id: Option<&str>, xml: &str) -> (Answer, Vec<Event>) {
                     events.push(Event::NotifyHeld(reason.code()));
                 }
                 state.last_hold = Some(reason);
-                if reason == HoldReason::ShowFailed
-                    && let Some(status) = facts.show.filter(|status| *status < 0)
-                {
+                let failed = match reason {
+                    HoldReason::BuildFailed => facts.build,
+                    HoldReason::ShowFailed => facts.show,
+                    _ => None,
+                };
+                if let Some(status) = failed.filter(|status| *status < 0) {
                     events.push(Event::NotifyShowFailed(status as u32));
                 }
             }
@@ -796,7 +816,9 @@ mod tests {
                 unsafe { statics.get_with_arg(SLOT_STATICS_CREATE_NOTIFIER_WITH_ID, id.raw) }
                     .expect("a notifier is made for any id");
             let _ = setting(&notifier);
-            assert!(user_state().is_ok() || user_state().is_err());
+            if let Ok(state) = user_state() {
+                assert!(!matches!(state, UserState::Other(_)), "{state:?}");
+            }
         });
     }
 
