@@ -14,6 +14,7 @@ mod config;
 mod files;
 mod launch;
 mod panic;
+mod toast;
 mod ui;
 mod worker;
 
