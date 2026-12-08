@@ -8,8 +8,9 @@
 #                       localtime_r; design 3.5 lists it; MIT OR Apache-2.0)
 #   windows-sys         wren-msi-ca (the custom actions of the MSI: the task and the tray stop; design 7.1,
 #                       the same crate and version as wren-sys-windows, so no new crate enters the tree)
-#   windows-sys         wren-sys-windows (the Win32 and NT calls of the notice files; design 3.5, step 7;
-#                       MIT OR Apache-2.0, with its windows_* import-library crates)
+#   windows-sys         wren-sys-windows (the Win32 and NT calls of the notice files, and the WinRT
+#                       sign-in toast reached through combase.dll by GetProcAddress; design 3.5, 2.4,
+#                       step 7; no new crate; MIT OR Apache-2.0, with its windows_* import-library crates)
 #   (none)              wren-sys-linux has no D-Bus crate: the Linux tray speaks D-Bus itself (wren-core's
 #                       dbus module over std's unix stream, design 3.5), so no crate is allowed for it
 # The macOS crates (objc2 family) and the tray crates are not in the tree yet. Each is added
