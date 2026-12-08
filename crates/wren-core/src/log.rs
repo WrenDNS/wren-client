@@ -59,6 +59,15 @@ pub enum Event {
     /// Another program holds the stop event's name; this program does not use it. The installer
     /// falls back to ending the process.
     StopNameNotOurs,
+    /// The Windows sign-in toast was held, or its reason changed; the fixed reason code of
+    /// `HoldReason` (design 2.4, 10.5).
+    NotifyHeld(&'static str),
+    /// The show call of the Windows sign-in toast failed; the `HRESULT` of the call. The log
+    /// writes it as eight hexadecimal digits (design 10.5).
+    NotifyShowFailed(u32),
+    /// The sign-in notification's tries ran out for this run: a cap was reached and no
+    /// notification is confirmed until the next run (design 4.4).
+    NotifyGaveUp,
     /// A panic: the source file's name and the line, never the panic's message (design 10.2, 10.5).
     Panic {
         /// The source file's own name, without its folders (see [`panic_site`]).
@@ -87,7 +96,9 @@ impl Event {
     fn words_are_plain(self) -> bool {
         match self {
             Self::Start { version, system } => plain_word(version) && plain_word(system),
-            Self::Untrusted(code) | Self::PresenceFailed(code) => plain_word(code),
+            Self::Untrusted(code) | Self::PresenceFailed(code) | Self::NotifyHeld(code) => {
+                plain_word(code)
+            }
             Self::Panic { file, .. } => plain_word(file),
             _ => true,
         }
@@ -109,6 +120,9 @@ impl Event {
             Self::BecameWriter => "writer on".to_owned(),
             Self::CeasedWriter => "writer off".to_owned(),
             Self::StopNameNotOurs => "stop name not ours".to_owned(),
+            Self::NotifyHeld(code) => format!("notify held reason={code}"),
+            Self::NotifyShowFailed(hr) => format!("notify show failed hr={hr:08x}"),
+            Self::NotifyGaveUp => "notify gave up".to_owned(),
             Self::Panic { file, line } => format!("panic file={file} line={line}"),
         }
     }
@@ -208,6 +222,9 @@ mod tests {
             Event::BecameWriter,
             Event::CeasedWriter,
             Event::StopNameNotOurs,
+            Event::NotifyHeld("setting-unknown"),
+            Event::NotifyShowFailed(u32::MAX),
+            Event::NotifyGaveUp,
             Event::Panic {
                 file: "driver.rs",
                 line: u32::MAX,
@@ -219,6 +236,28 @@ mod tests {
             assert_eq!(text.matches('\n').count(), 1, "{event:?}");
             assert!(text.len() <= LINE_MAX_BYTES, "{event:?}");
         }
+    }
+
+    #[test]
+    fn the_toast_events_have_fixed_words_and_a_show_failure_is_eight_hex_digits() {
+        let time = UtcTime::new(1_800_000_000, 0).unwrap_or(UtcTime::EPOCH);
+        assert_eq!(
+            line(time, Event::NotifyHeld("switched-off")).as_deref(),
+            Some("2027-01-15T08:00:00Z notify held reason=switched-off\n")
+        );
+        assert_eq!(
+            line(time, Event::NotifyShowFailed(0x8000_4005)).as_deref(),
+            Some("2027-01-15T08:00:00Z notify show failed hr=80004005\n")
+        );
+        assert_eq!(
+            line(time, Event::NotifyShowFailed(0x5)).as_deref(),
+            Some("2027-01-15T08:00:00Z notify show failed hr=00000005\n")
+        );
+        assert_eq!(
+            line(time, Event::NotifyGaveUp).as_deref(),
+            Some("2027-01-15T08:00:00Z notify gave up\n")
+        );
+        assert_eq!(line(time, Event::NotifyHeld("a b")), None);
     }
 
     #[test]

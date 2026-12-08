@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The Windows tray (design sections 2, 3.4, 5.2 and 5.3): one process per user session, with a hidden
-//! window, a notification-area icon, a menu, the sign-in balloon, and the notice files.
+//! window, a notification-area icon, a menu, the sign-in toast, and the notice files.
 //!
 //! Threads (design 3.4): the user interface thread (this function's caller: the window, the icon, the
 //! menu), the reader (one status read at a time, with the 5-second deadline kept by wren-core), the
@@ -14,10 +14,12 @@ mod config;
 mod files;
 mod launch;
 mod panic;
+mod toast;
 mod ui;
 mod worker;
 
-pub use config::{Config, LogSite};
+pub use config::{APP_ID, Config, LogSite};
+
 pub use launch::Opener;
 
 use std::sync::mpsc::channel;
@@ -79,6 +81,7 @@ pub fn run_tray() -> u8 {
             inbound: to_driver.clone(),
             commands,
             acks,
+            app_id: config.app_id.map(str::to_owned),
         },
     ) {
         Ok(window) => window as usize,
@@ -133,10 +136,20 @@ pub fn ask_running_tray(class: &str, show_message: &str) -> bool {
 /// product sets it; a test does not.
 fn set_application_id() {
     use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
-    let id: Vec<u16> = "Wren.Client"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let id: Vec<u16> = APP_ID.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: the identifier is NUL-terminated and lives for the call.
     unsafe { SetCurrentProcessExplicitAppUserModelID(id.as_ptr()) };
+}
+
+/// The lock of the tests that make system objects (windows, menus, apartments), so a count of the
+/// process's objects is not moved by another test's objects.
+#[cfg(test)]
+mod test_lock {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    static GUI_LOCK: Mutex<()> = Mutex::new(());
+
+    pub fn gui_lock() -> MutexGuard<'static, ()> {
+        GUI_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }

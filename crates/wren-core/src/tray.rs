@@ -22,21 +22,52 @@ use crate::texts::text;
 
 /// Windows: the tooltip holds at most this many characters (design 10.4).
 pub const TOOLTIP_MAX_CHARS: usize = 127;
-/// Windows: the balloon title holds at most this many characters (design 10.4).
-pub const BALLOON_TITLE_MAX_CHARS: usize = 63;
-/// Windows: the balloon text holds at most this many characters (design 10.4).
-pub const BALLOON_TEXT_MAX_CHARS: usize = 255;
 
 /// The tooltip and the accessible name of the icon: the fixed sentence (design 2.2, 2.6).
 pub fn tooltip() -> String {
     text("notice.monitored-1").unwrap_or_default().to_owned()
 }
 
-/// The sign-in notification's title and body (design 2.4), as the tray shows them.
+/// The sign-in notification's title and body (design 2.4), as the tray shows them. The words are
+/// fixed and short, so no length cut is needed: Windows builds a toast from them with [`toast_xml`],
+/// and macOS and Linux use them as they are.
 pub fn balloon() -> (String, String) {
     (
         text("notice.signin-title").unwrap_or_default().to_owned(),
         text("notice.signin-body").unwrap_or_default().to_owned(),
+    )
+}
+
+/// `text` made safe for XML text and attribute values: `& < > " '` become entities, and a character
+/// XML 1.0 does not allow (a control character other than tab, line feed and carriage return) is
+/// dropped, so the result always loads.
+pub fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(ch),
+            c if c < ' ' || c == '\u{7f}' || c == '\u{fffe}' || c == '\u{ffff}' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The XML of the Windows sign-in toast (design 2.4, "Content"): the generic template with two
+/// text lines. No launch argument, scenario, action, input, image or address, so nothing is
+/// fetched and a click does nothing; no audio element, so the default sound plays.
+/// `duration="long"` keeps it on screen for about 25 seconds.
+pub fn toast_xml(title: &str, body: &str) -> String {
+    format!(
+        "<toast duration=\"long\"><visual><binding template=\"ToastGeneric\">\
+         <text>{}</text><text>{}</text></binding></visual></toast>",
+        xml_escape(title),
+        xml_escape(body)
     )
 }
 
@@ -156,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tooltip_and_balloon_texts_fit_the_windows_limits() {
+    fn the_tooltip_and_balloon_texts_fit_the_windows_limits_and_the_toast_is_made_of_them() {
         assert_eq!(
             tooltip(),
             "This computer is monitored by WrenXDR for your household's security."
@@ -164,9 +195,67 @@ mod tests {
         assert!(tooltip().chars().count() <= TOOLTIP_MAX_CHARS);
         let (title, body) = balloon();
         assert_eq!(title, "Wren");
-        assert!(title.chars().count() <= BALLOON_TITLE_MAX_CHARS);
-        assert!(body.chars().count() <= BALLOON_TEXT_MAX_CHARS);
         assert!(body.contains("Open Wren to see what is recorded."));
+    }
+
+    #[test]
+    fn the_toast_xml_is_the_fixed_generic_template_with_the_two_texts() {
+        let (title, body) = balloon();
+        let xml = toast_xml(&title, &body);
+        assert_eq!(
+            xml,
+            format!(
+                "<toast duration=\"long\"><visual><binding template=\"ToastGeneric\">\
+                 <text>{}</text><text>{}</text></binding></visual></toast>",
+                xml_escape(&title),
+                xml_escape(&body)
+            )
+        );
+        // Nothing that fetches, launches, adds a control or changes the scenario or the sound.
+        for forbidden in [
+            "launch",
+            "scenario",
+            "<actions",
+            "<input",
+            "<image",
+            "appLogoOverride",
+            "http",
+            "file:",
+            "<audio",
+            "activationType",
+        ] {
+            assert!(!xml.contains(forbidden), "{forbidden}: {xml}");
+        }
+        assert_eq!(xml.matches("<text>").count(), 2);
+        assert!(xml.is_ascii() || !xml.contains('\u{0}'));
+    }
+
+    #[test]
+    fn xml_text_is_escaped_and_cannot_close_an_element_or_start_a_tag() {
+        assert_eq!(
+            xml_escape("a&b<c>d\"e'f"),
+            "a&amp;b&lt;c&gt;d&quot;e&apos;f"
+        );
+        let xml = toast_xml("</text><image src=\"x\"/>", "&lt;");
+        assert!(!xml.contains("<image"), "{xml}");
+        assert!(
+            xml.contains("&lt;/text&gt;&lt;image src=&quot;x&quot;/&gt;"),
+            "{xml}"
+        );
+        assert!(xml.contains("<text>&amp;lt;</text>"), "{xml}");
+        // Whatever the text is, the markup around it is the same: two text elements, no more.
+        assert_eq!(
+            toast_xml("<<<>>>", "&&&").matches('<').count(),
+            xml.matches('<').count()
+        );
+    }
+
+    #[test]
+    fn characters_xml_does_not_allow_are_dropped_and_others_are_kept() {
+        assert_eq!(xml_escape("a\u{0}b\u{1b}c\u{7f}d"), "abcd");
+        assert_eq!(xml_escape("tab\there\nline\r"), "tab\there\nline\r");
+        assert_eq!(xml_escape("caf\u{e9} \u{1f512}"), "caf\u{e9} \u{1f512}");
+        assert_eq!(xml_escape(""), "");
     }
 
     #[test]

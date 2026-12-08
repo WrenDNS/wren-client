@@ -9,8 +9,8 @@ use std::time::Duration;
 use common::{at, now_plus};
 use wren_core::ifaces::IconState;
 use wren_core::parts::notice::notify::{
-    Answer, BALLOON_WAIT, MacAuthorization, OfferFacts, RETRY_EVERY, SIGN_IN_DELAY, SignIn,
-    answer_linux, answer_macos, answer_windows, offer_allowed, second_instance_offer,
+    ANSWER_WAIT, Answer, MAX_CHECKS, MAX_SHOWS, MacAuthorization, OfferFacts, RETRY_EVERY,
+    SIGN_IN_DELAY, SignIn, Tries, answer_linux, answer_macos, offer_allowed, second_instance_offer,
 };
 use wren_core::parts::notice::quit::{LinkFacts, Stops, stops};
 use wren_core::status::{Outcome, WhenHidden, check};
@@ -182,7 +182,7 @@ fn a_notification_is_shown_once_per_run_and_a_confirmed_one_writes_its_time() {
     let mut sign_in = SignIn::Idle;
     sign_in.icon_added(Duration::ZERO);
     assert!(sign_in.tick(SIGN_IN_DELAY, &facts(IconState::Unknown)));
-    sign_in.answer(Answer::Shown, now_plus(5));
+    sign_in.answer(Answer::Shown, now_plus(5), Duration::from_secs(5));
     assert_eq!(sign_in.notified_at(), Some(now_plus(5)));
     // Once confirmed, the icon being removed and added again does not show it again.
     sign_in.icon_removed();
@@ -208,14 +208,14 @@ fn an_unconfirmed_notification_is_tried_again_after_five_minutes_and_notified_at
     sign_in.icon_added(Duration::ZERO);
     assert!(sign_in.tick(SIGN_IN_DELAY, &facts(IconState::Hidden)));
     // No confirmation within the balloon wait: not shown as far as the tray knows.
-    assert!(!sign_in.tick(SIGN_IN_DELAY + BALLOON_WAIT, &facts(IconState::Hidden)));
+    assert!(!sign_in.tick(SIGN_IN_DELAY + ANSWER_WAIT, &facts(IconState::Hidden)));
     assert_eq!(sign_in.notified_at(), None);
-    let retry = SIGN_IN_DELAY + BALLOON_WAIT + RETRY_EVERY;
+    let retry = SIGN_IN_DELAY + ANSWER_WAIT + RETRY_EVERY;
     assert_eq!(sign_in.next_wake(), Some(retry));
     assert!(!sign_in.tick(retry - Duration::from_secs(1), &facts(IconState::Hidden)));
     assert!(sign_in.tick(retry, &facts(IconState::Hidden)));
     // A confirmation then writes the time, and the run is decided.
-    sign_in.answer(Answer::Shown, now_plus(400));
+    sign_in.answer(Answer::Shown, now_plus(400), Duration::from_secs(400));
     assert_eq!(sign_in.notified_at(), Some(now_plus(400)));
 }
 
@@ -224,7 +224,7 @@ fn a_refused_notification_is_not_retried_and_writes_no_time() {
     let mut sign_in = SignIn::Idle;
     sign_in.icon_added(Duration::ZERO);
     assert!(sign_in.tick(SIGN_IN_DELAY, &facts(IconState::Hidden)));
-    sign_in.answer(Answer::Refused, now_plus(5));
+    sign_in.answer(Answer::Refused, now_plus(5), Duration::from_secs(5));
     assert_eq!(sign_in.notified_at(), None);
     assert_eq!(sign_in.next_wake(), None);
     assert!(!sign_in.tick(Duration::from_secs(3600), &facts(IconState::Hidden)));
@@ -235,8 +235,8 @@ fn a_retry_that_finds_the_conditions_gone_is_tried_again_five_minutes_later() {
     let mut sign_in = SignIn::Idle;
     sign_in.icon_added(Duration::ZERO);
     assert!(sign_in.tick(SIGN_IN_DELAY, &facts(IconState::Hidden)));
-    assert!(!sign_in.tick(SIGN_IN_DELAY + BALLOON_WAIT, &facts(IconState::Hidden)));
-    let retry = SIGN_IN_DELAY + BALLOON_WAIT + RETRY_EVERY;
+    assert!(!sign_in.tick(SIGN_IN_DELAY + ANSWER_WAIT, &facts(IconState::Hidden)));
+    let retry = SIGN_IN_DELAY + ANSWER_WAIT + RETRY_EVERY;
     let yielded = OfferFacts {
         yielded: true,
         ..facts(IconState::Hidden)
@@ -250,8 +250,8 @@ fn a_late_shown_answer_in_the_retry_state_still_confirms_it() {
     let mut sign_in = SignIn::Idle;
     sign_in.icon_added(Duration::ZERO);
     assert!(sign_in.tick(SIGN_IN_DELAY, &facts(IconState::Hidden)));
-    assert!(!sign_in.tick(SIGN_IN_DELAY + BALLOON_WAIT, &facts(IconState::Hidden)));
-    sign_in.answer(Answer::Shown, now_plus(20));
+    assert!(!sign_in.tick(SIGN_IN_DELAY + ANSWER_WAIT, &facts(IconState::Hidden)));
+    sign_in.answer(Answer::Shown, now_plus(20), Duration::from_secs(20));
     assert_eq!(sign_in.notified_at(), Some(now_plus(20)));
 }
 
@@ -303,12 +303,6 @@ fn an_icon_only_setting_never_notifies() {
 }
 
 #[test]
-fn windows_counts_a_notification_as_shown_only_on_the_balloon_shown_message() {
-    assert_eq!(answer_windows(true), Some(Answer::Shown));
-    assert_eq!(answer_windows(false), None);
-}
-
-#[test]
 fn macos_counts_a_notification_as_shown_only_for_an_added_request_and_authorized_settings() {
     assert_eq!(
         answer_macos(true, MacAuthorization::Authorized),
@@ -344,11 +338,167 @@ fn a_refused_answer_from_the_system_ends_the_run_with_no_time_and_a_shown_one_wr
     let mut refused = SignIn::Idle;
     refused.icon_added(Duration::ZERO);
     assert!(refused.tick(SIGN_IN_DELAY, &facts(IconState::Hidden)));
-    refused.answer(answer_macos(true, MacAuthorization::Denied), now_plus(5));
+    refused.answer(
+        answer_macos(true, MacAuthorization::Denied),
+        now_plus(5),
+        Duration::from_secs(5),
+    );
     assert_eq!(refused.notified_at(), None);
     let mut shown = SignIn::Idle;
     shown.icon_added(Duration::ZERO);
     assert!(shown.tick(SIGN_IN_DELAY, &facts(IconState::Hidden)));
-    shown.answer(answer_linux(Some(3)), now_plus(5));
+    shown.answer(answer_linux(Some(3)), now_plus(5), Duration::from_secs(5));
     assert_eq!(shown.notified_at(), Some(now_plus(5)));
+}
+
+/// A sign-in machine that has asked once, at `SIGN_IN_DELAY`.
+fn asked() -> SignIn {
+    let mut sign_in = SignIn::Idle;
+    sign_in.icon_added(Duration::ZERO);
+    assert!(sign_in.tick(SIGN_IN_DELAY, &facts(IconState::Hidden)));
+    sign_in
+}
+
+#[test]
+fn a_withheld_answer_moves_waiting_to_the_retry_at_once_and_counts() {
+    let mut sign_in = asked();
+    let at = SIGN_IN_DELAY + Duration::from_secs(1);
+    sign_in.answer(Answer::Withheld { showed: false }, now_plus(6), at);
+    assert_eq!(
+        sign_in,
+        SignIn::Retry(
+            at + RETRY_EVERY,
+            Tries {
+                shows: 0,
+                checks: 1
+            }
+        )
+    );
+    assert_eq!(sign_in.notified_at(), None);
+    // A try that showed counts toward the show cap as well.
+    assert!(sign_in.tick(at + RETRY_EVERY, &facts(IconState::Hidden)));
+    let at2 = at + RETRY_EVERY + Duration::from_secs(1);
+    sign_in.answer(Answer::Withheld { showed: true }, now_plus(300), at2);
+    assert_eq!(
+        sign_in,
+        SignIn::Retry(
+            at2 + RETRY_EVERY,
+            Tries {
+                shows: 1,
+                checks: 2
+            }
+        )
+    );
+}
+
+#[test]
+fn a_withheld_answer_outside_waiting_changes_nothing() {
+    let mut idle = SignIn::Idle;
+    idle.answer(
+        Answer::Withheld { showed: true },
+        now_plus(1),
+        Duration::ZERO,
+    );
+    assert_eq!(idle, SignIn::Idle);
+    let mut retry = SignIn::Retry(Duration::from_secs(50), Tries::NONE);
+    retry.answer(
+        Answer::Withheld { showed: true },
+        now_plus(1),
+        Duration::ZERO,
+    );
+    assert_eq!(retry, SignIn::Retry(Duration::from_secs(50), Tries::NONE));
+}
+
+#[test]
+fn a_shown_answer_after_withheld_tries_confirms_and_ends_the_tries() {
+    let mut sign_in = asked();
+    sign_in.answer(
+        Answer::Withheld { showed: true },
+        now_plus(6),
+        Duration::from_secs(6),
+    );
+    let retry = Duration::from_secs(6) + RETRY_EVERY;
+    assert!(sign_in.tick(retry, &facts(IconState::Hidden)));
+    sign_in.answer(Answer::Shown, now_plus(400), retry);
+    assert_eq!(sign_in.notified_at(), Some(now_plus(400)));
+    assert_eq!(sign_in.next_wake(), None);
+}
+
+#[test]
+fn six_unconfirmed_shows_end_the_tries_for_the_run() {
+    let mut sign_in = asked();
+    let mut now = SIGN_IN_DELAY;
+    for n in 1..=MAX_SHOWS {
+        now += Duration::from_secs(1);
+        sign_in.answer(Answer::Withheld { showed: true }, now_plus(0), now);
+        if n < MAX_SHOWS {
+            now += RETRY_EVERY;
+            assert!(sign_in.tick(now, &facts(IconState::Hidden)), "try {n}");
+        }
+    }
+    assert_eq!(sign_in, SignIn::Done(None));
+    assert_eq!(sign_in.notified_at(), None);
+    assert!(!sign_in.tick(now + RETRY_EVERY * 10, &facts(IconState::Hidden)));
+}
+
+#[test]
+fn answers_that_time_out_count_as_shows_and_end_after_six() {
+    let mut sign_in = asked();
+    let mut now = SIGN_IN_DELAY;
+    for n in 1..=MAX_SHOWS {
+        now += ANSWER_WAIT;
+        assert!(!sign_in.tick(now, &facts(IconState::Hidden)), "wait {n}");
+        if n < MAX_SHOWS {
+            now += RETRY_EVERY;
+            assert!(sign_in.tick(now, &facts(IconState::Hidden)), "try {n}");
+        }
+    }
+    assert_eq!(sign_in, SignIn::Done(None));
+}
+
+#[test]
+fn two_hundred_eighty_eight_checks_without_a_show_end_the_tries() {
+    let mut sign_in = asked();
+    let mut now = SIGN_IN_DELAY;
+    for n in 1..=MAX_CHECKS {
+        now += Duration::from_secs(1);
+        sign_in.answer(Answer::Withheld { showed: false }, now_plus(0), now);
+        if n < MAX_CHECKS {
+            assert!(matches!(sign_in, SignIn::Retry(_, tries) if tries.checks == n));
+            now += RETRY_EVERY;
+            assert!(sign_in.tick(now, &facts(IconState::Hidden)), "check {n}");
+        }
+    }
+    assert_eq!(sign_in, SignIn::Done(None));
+}
+
+#[test]
+fn a_sleep_keeps_the_counters() {
+    let tries = Tries {
+        shows: 2,
+        checks: 9,
+    };
+    let mut waiting = SignIn::Waiting(Duration::from_secs(5), tries);
+    waiting.wake(Duration::from_secs(100));
+    assert_eq!(
+        waiting,
+        SignIn::Waiting(Duration::from_secs(100) + ANSWER_WAIT, tries)
+    );
+    let mut retry = SignIn::Retry(Duration::from_secs(5), tries);
+    retry.wake(Duration::from_secs(100));
+    assert_eq!(
+        retry,
+        SignIn::Retry(Duration::from_secs(100) + RETRY_EVERY, tries)
+    );
+}
+
+#[test]
+fn the_caps_are_the_owner_decision_values() {
+    assert_eq!(MAX_SHOWS, 6);
+    assert_eq!(MAX_CHECKS, 288);
+    assert_eq!(ANSWER_WAIT, Duration::from_secs(10));
+    assert_eq!(
+        RETRY_EVERY * u32::from(MAX_CHECKS),
+        Duration::from_secs(86_400)
+    );
 }

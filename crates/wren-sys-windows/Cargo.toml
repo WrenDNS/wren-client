@@ -22,7 +22,8 @@ test-hooks = []
 [dev-dependencies]
 wren-testwriter = { path = "../../tools/wren-testwriter" }
 
-# The Win32 and NT calls of the native layer. Only the feature sets the calls need are listed.
+# The Win32 and NT calls of the native layer, and the WinRT toast, whose four combase entry points are
+# found at run time (design 3.5). Only the feature sets the calls need are listed.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", default-features = false, features = [
     "Wdk_Foundation",
